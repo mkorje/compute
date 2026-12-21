@@ -86,7 +86,7 @@ fn profile() -> String {
 
 pub fn command(choice: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     if !enabled() {
-        return Err("enable services.compute.queue.automatic on this worker".into());
+        return Err("enable services.compute.worker.automatic on this worker".into());
     }
     if let Some(choice) = choice {
         match choice {

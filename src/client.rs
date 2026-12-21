@@ -153,6 +153,9 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     if queue::scheduling() && crate::scheduler::route(action, name, &args)? {
         return Ok(());
     }
+    if queue::scheduling() && action == "status" {
+        return queue::status(name);
+    }
     if action == "mode" {
         return crate::pressure::command(name);
     }

@@ -179,8 +179,7 @@ fn choose(candidates: &[(String, Option<Load>)]) -> Option<&str> {
         .map(|(host, _)| host.as_str())
 }
 
-fn candidates() -> Result<Vec<(String, Option<Load>)>> {
-    let hosts = crate::scheduler::workers()?;
+fn candidates(hosts: &[String]) -> Vec<(String, Option<Load>)> {
     let loads: Vec<_> = thread::scope(|scope| {
         let probes: Vec<_> = hosts
             .iter()
@@ -191,12 +190,12 @@ fn candidates() -> Result<Vec<(String, Option<Load>)>> {
             .map(|probe| probe.join().unwrap_or(None))
             .collect()
     });
-    Ok(hosts.into_iter().zip(loads).collect())
+    hosts.iter().cloned().zip(loads).collect()
 }
 
-pub fn nodes() -> Result<()> {
+pub fn nodes(hosts: &[String]) -> Result<()> {
     println!("HOST STATE CPUS LOAD RAM-GiB VRAM-GiB CRIU QUEUED ARCH ACCELERATOR KERNEL");
-    for (host, load) in candidates()? {
+    for (host, load) in candidates(hosts) {
         let Some(l) = load else {
             println!("{host} unreachable");
             continue;
@@ -220,10 +219,10 @@ pub fn nodes() -> Result<()> {
 }
 
 pub fn schedule(job: &Submission, hosts: &[String]) -> Option<String> {
-    let candidates: Vec<_> = hosts
-        .iter()
-        .map(|host| (host.clone(), probe(host).filter(|l| l.fits(job).is_ok())))
-        .collect();
+    let mut candidates = candidates(hosts);
+    for (_, load) in &mut candidates {
+        *load = load.take().filter(|l| l.fits(job).is_ok());
+    }
     choose(&candidates).map(str::to_owned)
 }
 

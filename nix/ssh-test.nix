@@ -105,7 +105,7 @@ pkgs.testers.runNixOSTest {
         worker1.fail("runuser -u compute-worker -- cat /run/dispatch-key")
         worker1.fail(f"runuser -u compute-worker -- ls {central}")
         worker1.fail(f"runuser -u compute-scheduler -- ls {queue}")
-        client.fail("su -l alice -c 'ssh -o BatchMode=yes compute-worker@worker1 true'" )
+        client.fail("su -l alice -c 'ssh -o BatchMode=yes compute-worker@worker1 true'")
 
     with subtest("inputs and outputs travel over SSH"):
         alice("mkdir project && echo data > project/input")
@@ -129,9 +129,9 @@ pkgs.testers.runNixOSTest {
         key = client.succeed("cat /root/public").strip()
         for machine in [worker1, worker2]:
             machine.succeed(
-            f"echo extra-trusted-public-keys = {key} > /etc/compute-test-signing.conf",
-            "systemctl restart nix-daemon.service",
-        )
+                f"echo extra-trusted-public-keys = {key} > /etc/compute-test-signing.conf",
+                "systemctl restart nix-daemon.service",
+            )
         job = alice("compute submit --host worker2 --package ${demo} --no-checkpoint -- compute-demo 'a b'").strip()
         worker2.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=60)
         t.assertEqual("a b", worker2.succeed(f"cat {queue}/{job}/work/answer").strip())
@@ -244,6 +244,7 @@ pkgs.testers.runNixOSTest {
         worker2.succeed("systemctl stop sshd.service")
         worker1.succeed(tick, f"test ! -e {central}/{held}/result")
         worker1.fail(f"test -e {queue}/{held}/started")
+        t.assertIn("assigned to worker2",alice(f"compute status {held}"))
         worker2.succeed("systemctl start sshd.service")
         worker2.wait_until_succeeds(f"test -e {queue}/{held}/result", timeout=30)
         worker1.succeed(tick, tick, f"grep -qx completed {central}/{held}/result")
@@ -264,5 +265,17 @@ pkgs.testers.runNixOSTest {
         worker1.wait_until_succeeds(
             f"grep -qx completed {queue}/{chosen}/result", timeout=60
         )
+    with subtest("a scheduler reboot leaves a running remote job alone"):
+        worker2.succeed("systemctl start sshd.service")
+        job = alice("compute submit --host worker2 --no-checkpoint -- sh -c 'echo once >> runs; while ! test -e finish; do sleep 1; done'").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/{job}/work/runs", timeout=60)
+        worker1.shutdown()
+        worker2.succeed(f"touch {queue}/{job}/work/finish")
+        worker2.wait_until_succeeds(f"test -e {queue}/{job}/result", timeout=30)
+        worker1.start()
+        worker1.wait_for_unit("sshd.service")
+        worker1.wait_until_succeeds(f"grep -qx completed {central}/{job}/result", timeout=60)
+        alice(f"compute fetch {job} recovered")
+        t.assertEqual("once", alice("cat recovered/runs").strip())
   '';
 }

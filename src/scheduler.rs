@@ -251,7 +251,7 @@ pub fn route(action: &str, name: Option<&str>, args: &[std::ffi::OsString]) -> R
     let inventory = workers()?;
     match action {
         "nodes" => {
-            select::nodes()?;
+            select::nodes(&inventory)?;
             return Ok(true);
         }
         "wake" => {
@@ -302,11 +302,24 @@ pub fn route(action: &str, name: Option<&str>, args: &[std::ffi::OsString]) -> R
                 return Err("assigned worker removed".into());
             }
             token(key)?;
-            return Err(ssh(host)
-                .args(["worker-control", id, key])
-                .args(args)
-                .exec()
-                .into());
+            // The assignment is durable before the worker receives the command.
+            // A follower started at submission may arrive in that window.
+            if action == "follow" && read(&dir, "progress").is_empty() {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            let mut command = ssh(host);
+            command.args(["worker-control", id, key]).args(args);
+            if matches!(action, "status" | "inspect") {
+                let output = command.output()?;
+                if !output.status.success() {
+                    eprintln!("live state unavailable on {host}, showing scheduler record");
+                    return Ok(false);
+                }
+                std::io::stdout().write_all(&output.stdout)?;
+                return Ok(true);
+            }
+            return Err(command.exec().into());
         }
         if action != "follow" {
             return Ok(false);
