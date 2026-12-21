@@ -1,0 +1,137 @@
+use std::env;
+use std::error::Error;
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, File};
+use std::num::NonZeroU32;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+
+const HELP: &str = "Usage:
+  compute local run NAME [--interval SECONDS] -- COMMAND [ARG...]
+  compute local resume NAME
+
+Runs a single CPU process in the foreground at nice 19.
+Checkpoints every 3600 seconds by default. Use a fresh name for each run.";
+
+fn job_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err("use letters, digits, hyphens or underscores for NAME".into());
+    }
+    let state = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .ok_or("set HOME or XDG_STATE_HOME")?;
+    Ok(state.join("compute/jobs").join(name))
+}
+
+fn run() -> Result<ExitCode, Box<dyn Error>> {
+    let mut args = env::args_os().skip(1);
+    let first = args.next().unwrap_or_default();
+    if first.is_empty() || first == "--help" || first == "-h" {
+        println!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first != "local" {
+        return Err(HELP.into());
+    }
+    let action = args.next().ok_or(HELP)?;
+    let name = args.next().ok_or(HELP)?;
+    let dir = job_dir(name.to_str().ok_or(HELP)?)?;
+    let mut command = Command::new("nice");
+    command.args(["-n", "19"]);
+    let lock;
+    match action.to_str() {
+        Some("run") => {
+            let mut separator = args.next().ok_or(HELP)?;
+            let mut interval = NonZeroU32::new(3600).unwrap();
+            if separator == "--interval" {
+                interval = args.next().ok_or(HELP)?.to_str().ok_or(HELP)?.parse()?;
+                separator = args.next().ok_or(HELP)?;
+            }
+            if separator != "--" || args.len() == 0 {
+                return Err(HELP.into());
+            }
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir.parent().unwrap())?;
+            DirBuilder::new().mode(0o700).create(&dir)?;
+            lock = File::open(&dir)?;
+            lock.try_lock()?;
+            fs::write(dir.join("interval"), interval.to_string())?;
+            fs::write(
+                dir.join("cwd"),
+                env::current_dir()?.as_os_str().as_encoded_bytes(),
+            )?;
+            command
+                .args([
+                    "dmtcp_launch",
+                    "--new-coordinator",
+                    "--coord-port",
+                    "0",
+                    "--interval",
+                ])
+                .arg(interval.to_string())
+                .arg("--ckptdir")
+                .arg(&dir)
+                .args(args);
+        }
+        Some("resume") if args.len() == 0 => {
+            lock = File::open(&dir)?;
+            lock.try_lock()?;
+            if dir.join("finished").exists() {
+                return Err("job already completed".into());
+            }
+            let mut images = Vec::new();
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "dmtcp") {
+                    images.push(path);
+                }
+            }
+            let [image] = images.as_slice() else {
+                return Err("resume requires exactly one checkpoint image (single process)".into());
+            };
+            use std::os::unix::ffi::OsStringExt;
+            let cwd = OsString::from_vec(fs::read(dir.join("cwd"))?);
+            command
+                .current_dir(cwd)
+                .args([
+                    "dmtcp_restart",
+                    "--new-coordinator",
+                    "--coord-port",
+                    "0",
+                    "--interval",
+                ])
+                .arg(fs::read_to_string(dir.join("interval"))?)
+                .arg("--ckptdir")
+                .arg(&dir)
+                .arg(image);
+        }
+        _ => return Err(HELP.into()),
+    }
+    eprintln!("Job directory: {}", dir.display());
+    let status = command.status()?;
+    if status.success() {
+        File::create(dir.join("finished"))?;
+    }
+    Ok(ExitCode::from(
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8,
+    ))
+}
+
+fn main() -> ExitCode {
+    run().unwrap_or_else(|error| {
+        eprintln!("compute: {error}");
+        ExitCode::FAILURE
+    })
+}
