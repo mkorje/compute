@@ -143,7 +143,8 @@ def run_arm(build, steps, name):
     with open(out, "a") as stdout, open(err, "a") as stderr:
         def start(command):
             process = subprocess.Popen(
-                command, stdout=stdout, stderr=stderr, start_new_session=True, env=ENV
+                command, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                start_new_session=True, env=ENV,
             )
             processes.append(process)
             return process
@@ -208,9 +209,9 @@ def criu(work, action, *args, drop=(), attempt=""):
     )
     if result.returncode != 0:
         lines = log.read_text().splitlines() if log.exists() else []
-        # Raising RLIMIT_NOFILE needs CAP_SYS_RESOURCE. CRIU carries on without it.
-        errors = [line for line in lines if "Error" in line and "RLIMIT_NOFILE" not in line]
-        detail = errors[:2] or result.stderr.strip().splitlines()[-3:] or lines[-1:]
+        # The cause comes last. Earlier errors are often ones CRIU tolerates.
+        errors = [line for line in lines if "Error" in line]
+        detail = errors[-2:] or result.stderr.strip().splitlines()[-3:] or lines[-1:]
         raise RuntimeError(f"criu {action}: " + " | ".join(detail))
 
 
@@ -229,8 +230,9 @@ def run_criu(build, steps):
     out, err = work / "out", work / "err"
     restored = None
     with open(out, "a") as stdout, open(err, "a") as stderr:
+        # CRIU cannot dump a terminal without its master, so give no stdin.
         counter = subprocess.Popen(
-            [build / "counter", str(steps)], stdout=stdout, stderr=stderr,
+            [build / "counter", str(steps)], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
             start_new_session=True, env=ENV, preexec_fn=unprivileged,
         )
         try:
