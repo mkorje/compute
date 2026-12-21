@@ -27,9 +27,30 @@ unsafe extern "C" {
     fn setsid() -> std::ffi::c_int;
 }
 
+// CRIU restores a job under its original PIDs, which fail if taken. After a
+// reboot, new processes take low PIDs again, so start the job high up.
+// Writing ns_last_pid needs CAP_CHECKPOINT_RESTORE, which the worker holds.
+fn pick_high_pid() {
+    let Some(max) = fs::read_to_string("/proc/sys/kernel/pid_max")
+        .ok()
+        .and_then(|max| max.trim().parse::<u64>().ok())
+        .filter(|&max| max / 2 > 65536)
+    else {
+        return;
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| u64::from(time.subsec_nanos()));
+    let random = (nanos ^ u64::from(std::process::id())).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // Leave room for the job's own children and threads below pid_max.
+    let start = max / 2 + random % (max / 2 - 65536);
+    let _ = fs::write("/proc/sys/kernel/ns_last_pid", start.to_string());
+}
+
 /// Start JOB under DIR and supervise it until it exits.
 pub fn launch(dir: &Path, job: Vec<OsString>) -> Result<ExitStatus> {
     supervise::adopt_orphans()?;
+    pick_high_pid();
     let mut command = Command::new("nice");
     command.args(["-n", "19"]).args(job).stdin(Stdio::null());
     // SAFETY: both only make system calls. CRIU dumps a whole session, so
