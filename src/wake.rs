@@ -13,8 +13,8 @@ fn packet(address: &str) -> Result<[u8; 102], Box<dyn Error>> {
         return Err("long MAC address".into());
     }
     let mut packet = [0xff; 102];
-    for chunk in packet[6..].chunks_exact_mut(6) {
-        chunk.copy_from_slice(&mac);
+    for chunk in packet[6..].as_chunks_mut::<6>().0 {
+        *chunk = mac;
     }
     Ok(packet)
 }
