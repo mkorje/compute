@@ -43,6 +43,7 @@ let
         StateDirectoryMode = "0700";
         WorkingDirectory = "/var/lib/${state}";
         Slice = "batch.slice";
+        RemainAfterExit = true;
         Nice = 19;
         IOSchedulingClass = "idle";
         PrivateDevices = true;
@@ -102,6 +103,7 @@ in
       isSystemUser = true;
       group = "compute";
     };
+    environment.etc."compute/jobs".text = lib.concatStringsSep "\n" (builtins.attrNames cfg.jobs);
     environment.systemPackages = [ cfg.package ];
     systemd.slices.batch.sliceConfig = {
       CPUWeight = "idle";

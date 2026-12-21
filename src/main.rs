@@ -1,3 +1,5 @@
+mod client;
+
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
@@ -11,11 +13,14 @@ use std::process::{Command, ExitCode};
 const HELP: &str = "Usage:
   compute local run NAME [--interval SECONDS] -- COMMAND [ARG...]
   compute local resume NAME
+  compute [--host SSH_ALIAS|local] status [NAME]
+  compute [--host SSH_ALIAS|local] start NAME
+  compute [--host SSH_ALIAS|local] logs NAME
 
 Runs a single CPU process in the foreground at nice 19.
 Checkpoints every 3600 seconds by default. Use a fresh name for each run.";
 
-fn job_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+fn validate_name(name: &str) -> Result<(), Box<dyn Error>> {
     if name.is_empty()
         || !name
             .bytes()
@@ -23,6 +28,11 @@ fn job_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
     {
         return Err("use letters, digits, hyphens or underscores for NAME".into());
     }
+    Ok(())
+}
+
+fn job_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    validate_name(name)?;
     let state = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -39,7 +49,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::SUCCESS);
     }
     if first != "local" {
-        return Err(HELP.into());
+        client::manage(env::args_os().skip(1).collect())?;
+        return Ok(ExitCode::SUCCESS);
     }
     let action = args.next().ok_or(HELP)?;
     let name = args.next().ok_or(HELP)?;

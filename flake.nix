@@ -9,6 +9,7 @@
       pkgs = nixpkgs.legacyPackages.${system};
     in
     {
+      homeManagerModules.default = import ./nix/home-manager.nix { compute = self; };
       nixosModules.default = import ./nix/nixos.nix { compute = self; };
       checks.${system}.module = import ./nix/check.nix {
         inherit nixpkgs system;
@@ -34,6 +35,7 @@
                 pkgs.coreutils
                 pkgs.dmtcp
                 pkgs.gzip
+                pkgs.openssh
               ]
             }
         '';
