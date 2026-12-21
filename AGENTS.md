@@ -108,17 +108,18 @@ sibling dotfiles input.
   state into host memory, and a restarted image cannot restore GPU state.
   CRIU restored a CUDA process on auseklis when the user granted a
   transient unit CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE. The user
-  accepted this route if it stays safely scoped. Only the dump may hold
-  CAP_SYS_PTRACE. Jobs start with empty ambient and inheritable sets. The
-  restore runs as CRIU's child with CAP_CHECKPOINT_RESTORE alone, and a
-  pre-resume check kills any restored task that holds a capability. CRIU
-  restores capabilities from images unchecked.
+  accepted this route if it stays safely scoped, and src/criu.rs follows
+  it. The experiment's compute arm drives the real queue with the CUDA
+  counter, but it has not run on a GPU yet. Ask the user to run it with
+  the command in experiments/cuda/README.md.
 - The driver's suspend alone frees the GPU without a checkpoint. A pause
   that releases the GPU for Frigate or AI is a possible follow-up.
   Coordinate any real suspend, reboot or deployment with the user.
 
 At handoff, every item from the earlier follow-up list is done: GC roots,
 cancel, pause, automatic machine selection and the CUDA/CRIU experiments.
-The VM test found unsynced job metadata after a crash and refused stop
-checkpoints during a periodic checkpoint. Both are fixed. The commit adding
-machine selection passed nix flake check, including both VM tests.
+Queued jobs can now use CRIU, which also keeps CUDA state. nix/criu-test.nix
+found that PrivateDevices blocks CRIU and that a reboot reuses job PIDs.
+Both are handled. nix flake check passed with all three VM tests. Neither
+queue.criu nor queue.gpu is enabled on a real host. Decide that with the
+user after the compute arm passes on auseklis.

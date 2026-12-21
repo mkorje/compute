@@ -8,13 +8,15 @@ restart   As in-place, but everything is killed and DMTCP restarts the
           the driver to restore the GPU state under the original PID.
 criu      The driver suspends the counter. CRIU dumps and kills it, then
           restores it under the same PID, and the driver resumes it.
+compute   compute's own queue runs the counter with --criu, checkpoints it
+          periodically, stops it as ExecStop would, and resumes it.
 
 A run passes only if the counter verifies its device memory at every
 step, prints each step exactly once and exits successfully.
 
 Usage: python3 run.py BUILD_DIR [STEPS] [ARM...]
 
-The default arms need no privileges. The criu arm needs the ambient
+The default arms need no privileges. The criu and compute arms need the ambient
 capabilities CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE, and only the dump
 receives both. Yama lets a process without CAP_SYS_PTRACE trace only its
 descendants, and the counter is CRIU's sibling. The restore keeps only
@@ -29,7 +31,7 @@ that runs as you:
     -p NoNewPrivileges=yes \
     -p AmbientCapabilities="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE" \
     -p CapabilityBoundingSet="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE" \
-    "$PWD/result-cuda/bin/cuda-experiment" 100 criu
+    "$PWD/result-cuda/bin/cuda-experiment" 100 criu compute
 """
 
 import ctypes
@@ -310,20 +312,90 @@ def run_criu(build, steps):
     return report
 
 
+def run_compute(build, steps):
+    report = {"arm": "compute", "passed": False}
+    if CRIU_CAPS & ~capabilities(kind="CapAmb"):
+        report["error"] = "needs ambient CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE"
+        return report
+    work = Path(tempfile.mkdtemp(prefix="cuda-compute-"))
+    queue, runtime = work / "queue", work / "run"
+    (queue / "pending").mkdir(parents=True)
+    runtime.mkdir()
+    # Like the worker service. The binaries find the driver themselves.
+    env = dict(os.environ, COMPUTE_QUEUE_DIR=str(queue), COMPUTE_RUNTIME=str(runtime))
+    env.pop("LD_LIBRARY_PATH", None)
+    drains = []
+
+    def drain():
+        drains.append(subprocess.Popen(
+            ["compute", "queue-drain"], env=env, stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        ))
+
+    try:
+        submitted = subprocess.run(
+            ["compute", "--host", "local", "submit", "--criu", "--interval", "2", "--",
+             build / "counter", str(steps)],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        job = queue / submitted.stdout.strip()
+        task = job / "compute/jobs/task"
+        log = job / "log"
+        drain()
+        wait("a checkpoint", lambda: (task / "current").is_symlink(), 120)
+        wait("progress", lambda: len(steps_in(log)) >= 30, 120)
+        report["job caps"] = held(int((task / "pid").read_text()))
+        stop = subprocess.run(["compute", "checkpoint-active"], env=env,
+                              capture_output=True, text=True, timeout=300)
+        if stop.returncode != 0:
+            raise RuntimeError(f"stop: {stop.stderr.strip()}")
+        os.killpg(drains[-1].pid, signal.SIGKILL)
+        drains[-1].wait()
+        report["steps at stop"] = len(steps_in(log))
+        for name in runtime.iterdir():
+            name.unlink()
+        drain()
+        report["exit"] = drains[-1].wait(timeout=300)
+        report["result"] = (job / "result").read_text()
+        printed = steps_in(log)
+        report["steps printed"] = f"{len(printed)} of {steps}"
+        report["passed"] = (report["result"] == "completed"
+                            and printed == [str(i) for i in range(1, steps + 1)])
+        notes = [line for line in log.read_text().splitlines() if line.startswith("compute")]
+        report["notes"] = " / ".join(notes)[:300]
+    except (TimeoutError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+        report["error"] = f"{type(error).__name__}: {error}"
+    finally:
+        for process in drains:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+    if report["passed"]:
+        shutil.rmtree(work)
+    else:
+        report["logs kept in"] = str(work)
+    return report
+
+
+def steps_in(log):
+    return [line for line in log.read_text().split() if line.isdigit()] if log.exists() else []
+
+
 def main():
     build = Path(sys.argv[1]).resolve()
     steps = int(sys.argv[2]) if len(sys.argv) > 2 else 100
     arms = sys.argv[3:] or ["control", "in-place", "restart"]
-    unknown = set(arms) - {"control", "in-place", "restart", "criu"}
+    special = {"criu": run_criu, "compute": run_compute}
+    unknown = set(arms) - {"control", "in-place", "restart", *special}
     if unknown:
         sys.exit(f"unknown arms: {' '.join(sorted(unknown))}")
-    results = [run_criu(build, steps) if name == "criu" else run_arm(build, steps, name)
+    results = [special[name](build, steps) if name in special else run_arm(build, steps, name)
                for name in arms]
     for report in results:
         print("; ".join(f"{key}: {value}" for key, value in report.items()))
     # Suspending must make an in-place checkpoint harmless, or the harness is
     # broken. The criu arm passes only if GPU state survives a restore.
-    expected = [r["passed"] for r in results if r["arm"] in ("in-place", "criu")]
+    expected = [r["passed"] for r in results if r["arm"] in ("in-place", "criu", "compute")]
     sys.exit(0 if expected and all(expected) else 1)
 
 

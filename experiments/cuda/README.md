@@ -85,10 +85,39 @@ and PID namespace, where Yama applies in the same way.
 - CRIU's CUDA plugin was not used (`--libdir /var/empty`). It runs NVIDIA's
   cuda-checkpoint binary, and toggle does the same work explicitly.
 
+## Integration
+
+compute now follows this route for jobs submitted with `--criu` to a
+worker with `services.compute.queue.criu`. Run the `compute` arm to drive
+the real queue with the counter, through a periodic checkpoint, a kill and
+a restore. Grant the same capabilities as for the `criu` arm:
+
+```sh
+sudo systemd-run --uid="$USER" --pipe --wait --collect --same-dir \
+  -p NoNewPrivileges=yes \
+  -p AmbientCapabilities="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE" \
+  -p CapabilityBoundingSet="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE" \
+  "$PWD/result-cuda/bin/cuda-experiment" 100 criu compute
+```
+
+Integrating it found more constraints:
+
+- CRIU dumps whole sessions, so the job leads its own.
+- systemd's `PrivateDevices` installs a seccomp filter, and CRIU cannot
+  suspend seccomp without CAP_SYS_ADMIN. A CRIU worker uses
+  `DevicePolicy=closed` instead, which keeps the device restriction.
+- A restore reuses the job's PIDs, which a fresh boot hands out again.
+  compute starts the job high in the PID range.
+- The Nix linker wrapper drops runpaths outside the store, so the helper
+  that calls the CUDA driver adds /run/opengl-driver/lib with patchelf.
+- Unprivileged namespaces were not enough. In a user namespace alone,
+  CRIU cannot choose PIDs. With a PID namespace as well, the dump of the
+  CUDA counter failed on shared memory.
+
 ## What remains
 
 The CRIU route works for a single CUDA process. A worker that offers it
 must grant the queue service these two capabilities, so it is opt-in per
-worker and per job. Workers keep `PrivateDevices` by default. The residual
-risk is CRIU's dump, which holds CAP_SYS_PTRACE while it parses state from
-the job it is dumping.
+worker and per job. The residual risk is CRIU's dump, which holds
+CAP_SYS_PTRACE while it parses state from the job it is dumping. The
+compute arm has not yet run on a GPU host.

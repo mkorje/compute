@@ -93,6 +93,7 @@
               pkgs.criu
               pkgs.dmtcp
               pkgs.python3
+              self.packages.${system}.default
             ];
             text = ''exec python3 -I ${./experiments/cuda/run.py} ${binaries} "$@"'';
           };
