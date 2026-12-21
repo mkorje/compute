@@ -19,6 +19,16 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     } else {
         env::var_os("COMPUTE_HOST")
     };
+    if args.first().is_some_and(|a| a == "logs") && args.get(1).is_some_and(|a| a == "-f") {
+        args.remove(1);
+        args[0] = "follow".into();
+    }
+    if args.first().is_some_and(|a| a == "inspect")
+        && args.get(1).is_some_and(|a| a == "--json")
+        && args.len() == 3
+    {
+        args.swap(1, 2);
+    }
     let action = args
         .first()
         .and_then(|s| s.to_str())
@@ -121,15 +131,23 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         .get(1)
         .map(|arg| arg.to_str().ok_or(HELP))
         .transpose()?;
-    if args.len() > 2
-        || !matches!(
-            (action, name),
-            ("status", _)
-                | ("pause" | "resume" | "load", None)
-                | ("pause", Some("--gpu"))
-                | ("start" | "logs" | "wake" | "cancel", Some(_))
-        )
-    {
+    let extra = args.get(2).map(|s| s.to_str().ok_or(HELP)).transpose()?;
+    let queued = name.is_some_and(queue::is_id);
+    let valid = match (action, name, extra) {
+        ("clean", Some("--older-than"), Some(age)) => {
+            crate::jobs::seconds(age).is_ok() && age.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
+        ("priority", _, Some("high" | "normal" | "low")) => queued,
+        ("inspect", _, None | Some("--json")) => queued,
+        ("follow" | "wait" | "checkpoint" | "retry", _, None) => queued,
+        ("status", _, None)
+        | ("pause" | "resume" | "load", None, None)
+        | ("pause", Some("--gpu"), None)
+        | ("start" | "logs" | "wake" | "cancel", Some(_), None) => true,
+        ("pause" | "resume", Some(_), None) => queued,
+        _ => false,
+    };
+    if args.len() > 3 || !valid {
         return Err(HELP.into());
     }
     if let Some(name) = name {
@@ -147,6 +165,9 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             .into());
     }
 
+    if action == "clean" {
+        return crate::jobs::clean(extra.ok_or(HELP)?);
+    }
     if let ("wake", Some(target)) = (action, name) {
         return crate::wake::send(target);
     }
@@ -156,7 +177,7 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             "status" => queue::status(Some(id)),
             "logs" => queue::logs(id),
             "cancel" => queue::cancel(id),
-            _ => Err("queued jobs start automatically".into()),
+            _ => crate::jobs::action(action, id, extra),
         };
     }
     match (action, name) {

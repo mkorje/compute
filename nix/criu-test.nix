@@ -108,6 +108,8 @@ pkgs.testers.runNixOSTest {
         t.assertGreater(int(pid), int(worker.succeed("cat /proc/sys/kernel/pid_max")) // 2)
         t.assertEqual(caps(worker.succeed(f"cat {runtime}/criu").strip()), criu_caps)
         wait_for_numbers(20)
+        as_tester(f"compute checkpoint {job_id}")
+        wait(f"grep -q 'manual checkpoint complete' {job}/log")
 
     with subtest("a planned stop saves the job, which resumes without repeating output"):
         before = worker.succeed(f"readlink {task}/current")

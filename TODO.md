@@ -104,15 +104,15 @@ compute priority 42 high
 compute clean --older-than 30d
 ```
 
-- [ ] Wait for completion and propagate the exit status.
-- [ ] Stream logs live and expose JSON output for scripting.
-- [ ] Inspect runtime, CPU time, memory, peak memory, checkpoint age and size, restore count and transfer sizes.
-- [ ] Support job names, descriptions and time limits.
-- [ ] Pause and resume individual jobs alongside queue-wide controls.
-- [ ] Trigger a manual checkpoint.
-- [ ] Retry explicitly and automatically with a configurable limit.
-- [ ] Reorder the queue and set priorities.
-- [ ] Clean completed jobs and apply retention policies.
+- [x] Wait for completion and propagate the exit status.
+- [x] Stream logs live and expose JSON output for scripting.
+- [x] Inspect runtime, CPU time, memory, peak memory, checkpoint age and size, restore count and transfer sizes.
+- [x] Support job names, descriptions and time limits.
+- [x] Pause and resume individual jobs alongside queue-wide controls.
+- [x] Trigger a manual checkpoint.
+- [x] Retry explicitly and automatically with a configurable limit.
+- [x] Reorder the queue and set priorities.
+- [x] Clean completed jobs and apply retention policies.
 
 ```text
 Job             simulation-42

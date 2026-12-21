@@ -41,19 +41,21 @@ pub struct Submission {
     pub environment: Option<String>,
     pub request: crate::resources::Request,
     // Seconds between checkpoints, or zero for none.
-    interval: u32,
+    pub interval: u32,
+    pub meta: crate::jobs::Metadata,
     pub criu: bool,
     pub args: Vec<OsString>,
 }
 
 // The first field holds the interval and optional checkpoint and resource flags.
-fn decode(data: &[u8]) -> Result<Submission> {
+pub fn decode(data: &[u8]) -> Result<Submission> {
     let data = data.strip_suffix(&[0]).ok_or("incomplete submission")?;
     let mut fields = data.split(|b| *b == 0);
     let header = std::str::from_utf8(fields.next().unwrap())?;
     let mut parts = header.split(' ');
     let interval = parts.next().unwrap().parse()?;
     let mut environment = None;
+    let mut meta = crate::jobs::Metadata::default();
     let mut criu = false;
     let mut request = crate::resources::Request::default();
     for field in parts {
@@ -64,6 +66,11 @@ fn decode(data: &[u8]) -> Result<Submission> {
                 let (key, value) = field.split_once('=').ok_or("unknown submission field")?;
                 if matches!(key, "flake" | "devshell" | "package") && environment.is_none() {
                     environment = Some(field.to_owned());
+                } else if matches!(
+                    key,
+                    "name" | "description" | "retries" | "priority" | "time-limit"
+                ) {
+                    meta.decode(key, value)?;
                 } else {
                     request.set(key, value)?;
                 }
@@ -81,6 +88,7 @@ fn decode(data: &[u8]) -> Result<Submission> {
         return Err("CRIU jobs need checkpoints".into());
     }
     Ok(Submission {
+        meta,
         environment,
         interval,
         request,
@@ -100,6 +108,7 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
     let mut args = args.iter();
     let mut job = Submission {
         interval: 3600,
+        meta: Default::default(),
         environment: None,
         criu: false,
         request: Default::default(),
@@ -113,6 +122,9 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
         let mut value = || args.next().ok_or(crate::HELP);
         match flag {
             "--" => break,
+            "--name" | "--description" | "--priority" | "--retries" | "--time-limit" => job
+                .meta
+                .set(&flag[2..], value()?.to_str().ok_or(crate::HELP)?)?,
             "--criu" => job.criu = true,
             "--devshell" | "--flake" | "--package" if nix.is_none() => {
                 nix = Some((flag[2..].to_owned(), value()?.clone()))
@@ -153,10 +165,11 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
 impl Submission {
     pub fn encode(&self) -> Vec<u8> {
         let mut data = format!(
-            "{}{}{}{}\0",
+            "{}{}{}{}{}\0",
             self.interval,
             if self.criu { " criu" } else { "" },
             self.request.header(),
+            self.meta.header(),
             self.environment
                 .as_ref()
                 .map(|s| format!(" {s}"))
@@ -221,6 +234,20 @@ pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<String> {
     } else {
         crate::roots::try_protect(&dir, &args);
     }
+    publish(
+        &dir,
+        "input_bytes",
+        crate::jobs::size(&dir.join("work")).to_string().as_bytes(),
+    )?;
+    publish(
+        &dir,
+        "priority",
+        if job.meta.priority.is_empty() {
+            b"normal"
+        } else {
+            job.meta.priority.as_bytes()
+        },
+    )?;
     publish(&dir, "command", data)?;
     File::open(root)?.sync_all()?;
     fs::hard_link(dir.join("command"), pending.join(&id))?;
@@ -254,7 +281,7 @@ pub fn gpu_pause(root: &Path) -> bool {
         && manual.iter().chain(&automatic).all(|mode| mode == b"--gpu")
 }
 
-fn paused(root: &Path) -> bool {
+pub fn paused(root: &Path) -> bool {
     root.join("paused").exists() || automatic_pause().is_some()
 }
 
@@ -276,6 +303,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         criu,
         environment,
         mut args,
+        meta,
     } = decode(&fs::read(dir.join("command"))?)?;
     if let Some(env) = environment {
         crate::nix::wrap(dir, &env, &mut args);
@@ -309,7 +337,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         cmd
     };
     request.apply(&mut command, cores)?;
-    let _budget = crate::resources::Budget::attach(&mut command, request.memory)?;
+    let budget = crate::resources::Budget::attach(&mut command, request.memory)?;
     // Only the CRIU supervisor keeps a CRIU worker's capabilities.
     if !criu {
         // SAFETY: drop_all only makes system calls.
@@ -333,13 +361,18 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     } else {
         dir.join("work")
     };
+    let restoring = state.exists();
     let mut child = command
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
-    let outcome = watch(root, dir, &mut child, interval != 0, criu);
+    let mut usage = crate::jobs::Usage::new(dir, budget.as_ref(), meta.limit, restoring);
+    let outcome = watch(root, dir, &mut child, interval != 0, criu, &mut usage);
+    if outcome.is_err() {
+        let _ = supervise::kill_all(&mut child);
+    }
     // A killed job cannot remove its coordinator port itself.
     crate::shutdown::unregister();
     supervise::reap();
@@ -352,18 +385,39 @@ fn watch(
     child: &mut Child,
     checkpointed: bool,
     criu: bool,
+    usage: &mut crate::jobs::Usage<'_>,
 ) -> Result<Outcome> {
     loop {
         if let Some(status) = child.try_wait()? {
+            let code = status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+            publish(dir, "exit", code.to_string().as_bytes())?;
             return Ok(finished(status));
+        }
+        if usage.tick(false) {
+            supervise::kill_all(child)?;
+            return Ok(Outcome::Finished("timed out".into()));
+        }
+        if checkpointed
+            && !criu
+            && dir.join("checkpoint").exists()
+            && let Some(runtime) = crate::shutdown::runtime()
+            && crate::shutdown::registered(&runtime)
+        {
+            let _ = fs::remove_file(dir.join("checkpoint"));
+            match crate::shutdown::request(&runtime) {
+                Ok(()) => note(dir, "manual checkpoint complete"),
+                Err(e) => note(dir, &format!("manual checkpoint failed: {e}")),
+            }
         }
         if dir.join("cancel").exists() {
             return cancel_running(dir, child);
         }
-        if paused(root)
+        if (paused(root)||dir.join("paused").exists())
             && !crate::shutdown::stopping()
             // CRIU must serialize the GPU transition with its own periodic dumps.
-            && !(criu && gpu_pause(root))
+            && !(criu && gpu_pause(root) && !dir.join("paused").exists())
             && let Some(outcome) = pause_running(root, dir, child, checkpointed)?
         {
             return Ok(outcome);
@@ -389,7 +443,7 @@ fn pause_running(
     child: &mut Child,
     checkpointed: bool,
 ) -> Result<Option<Outcome>> {
-    let gpu = gpu_pause(root);
+    let gpu = gpu_pause(root) && !dir.join("paused").exists();
     if checkpointed
         && !gpu
         && let Some(runtime) = crate::shutdown::runtime()
@@ -418,7 +472,10 @@ fn pause_running(
     supervise::signal_all(supervise::SIGSTOP)?;
     note(dir, "suspended in memory");
     // ExecStop needs a running job to checkpoint it.
-    while paused(root) && (!gpu || gpu_pause(root)) && !crate::shutdown::stopping() {
+    while (paused(root) || dir.join("paused").exists())
+        && (!gpu || gpu_pause(root))
+        && !crate::shutdown::stopping()
+    {
         if dir.join("cancel").exists() {
             return cancel_running(dir, child).map(Some);
         }
@@ -433,7 +490,7 @@ fn pause_running(
     Ok(None)
 }
 
-fn ids(dir: &Path) -> io::Result<Vec<String>> {
+pub fn ids(dir: &Path) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
@@ -511,6 +568,13 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     if paused(root) || crate::shutdown::stopping() {
         return Ok(None);
     }
+    waiting.sort_by_cached_key(|(id, _)| {
+        match crate::jobs::read(&root.join(id), "priority").as_str() {
+            "high" => 0,
+            "low" => 2,
+            _ => 1,
+        }
+    });
     for (id, r) in waiting {
         if active
             && (r.cpus == 0
@@ -571,6 +635,28 @@ pub fn drain() -> Result<()> {
         };
         let pending = File::open(root.join("pending"))?;
         pending.lock()?;
+        if result.starts_with("failed") && !dir.join("cancel").exists() {
+            let retries = crate::jobs::read(&dir, "retries")
+                .parse::<u32>()
+                .unwrap_or(0);
+            let job = decode(&fs::read(dir.join("command"))?)?;
+            if retries < job.meta.retries {
+                publish(&dir, "retries", (retries + 1).to_string().as_bytes())?;
+                let state = dir.join("compute");
+                if state.exists() {
+                    crate::roots::release(&state.join("jobs/task"))?;
+                    fs::rename(&state, dir.join(format!("failed-{retries}")))?;
+                }
+                for name in ["started", "was_started", "exit", "checkpoint"] {
+                    let _ = fs::remove_file(dir.join(name));
+                }
+                note(
+                    &dir,
+                    &format!("{result}, retrying in the existing working directory"),
+                );
+                continue;
+            }
+        }
         finish(&root, &claim.id, &result)?;
     }
     Ok(())
@@ -661,6 +747,8 @@ pub fn status(name: Option<&str>) -> Result<()> {
         } else if root.join("pending").join(&id).exists() {
             if dir.join("cancel").exists() {
                 "cancelling"
+            } else if dir.join("paused").exists() {
+                "paused"
             } else if !dir.join("started").exists() {
                 "queued"
             } else if paused {
@@ -675,7 +763,12 @@ pub fn status(name: Option<&str>) -> Result<()> {
             continue;
         };
         let command = decode(&fs::read(dir.join("command"))?)?;
-        println!("{id}  {result}  {:?}", command.args[0]);
+        let label = if command.meta.name.is_empty() {
+            format!("{:?}", command.args[0])
+        } else {
+            format!("{:?}", command.meta.name)
+        };
+        println!("{id}  {result}  {label}");
     }
     Ok(())
 }

@@ -156,6 +156,12 @@ in
         description = "Seconds of continuous quiet before automatic resume.";
       };
     };
+    queue.retention = mkOption {
+      type = types.nullOr (types.strMatching "[1-9][0-9]*[smhd]");
+      default = null;
+      example = "30d";
+      description = "Remove terminal jobs and their outputs older than this age daily. Null keeps them.";
+    };
     queue.parallelism = mkOption {
       type = types.ints.between 1 64;
       default = 1;
@@ -250,6 +256,19 @@ in
     );
     systemd.services =
       lib.mapAttrs' jobService cfg.jobs
+      // lib.optionalAttrs (hasQueue && cfg.queue.retention != null) {
+        compute-retention = {
+          startAt = "daily";
+          serviceConfig = {
+            Type = "oneshot";
+            User = queueUser;
+            ExecStart = "${lib.getExe' cfg.package "compute"} --host local clean --older-than ${cfg.queue.retention}";
+            ProtectSystem = "strict";
+            ReadWritePaths = [ queueDir ];
+            ProtectHome = true;
+          };
+        };
+      }
       // lib.optionalAttrs policy.enable {
         compute-pressure = {
           description = "Pause compute jobs for foreground workloads";

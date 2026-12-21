@@ -114,6 +114,8 @@ pkgs.testers.runNixOSTest {
         worker.wait_for_unit("compute-queue.service")
         worker.wait_until_succeeds(f"test -L {task}/current", timeout=60)
         count = wait_for_lines(20)
+        as_tester(f"compute checkpoint {job_id}")
+        worker.wait_until_succeeds(f"grep -q 'manual checkpoint complete' {job}/log", timeout=60)
         worker.succeed(f"nix-store -q --roots ${queued} | grep -F {job}/roots/")
         worker.succeed(f"nix-store -q --roots ${python} | grep -F {task}/roots/")
         worker.succeed(f"test -L {demo}/compute/jobs/demo/roots/path")
@@ -225,7 +227,7 @@ pkgs.testers.runNixOSTest {
     with subtest("cancelling a paused job finishes it without resuming"):
         stopped = as_tester("compute submit -- sleep 600").strip()
         worker.wait_until_succeeds(f"test -e {port}", timeout=60)
-        as_tester("compute pause")
+        as_tester(f"compute pause {stopped}")
         worker.wait_until_succeeds(
             f"grep -q 'paused after a checkpoint' {queue}/{stopped}/log", timeout=90
         )

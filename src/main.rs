@@ -1,6 +1,7 @@
 mod caps;
 mod client;
 mod criu;
+mod jobs;
 mod nix;
 mod pressure;
 mod queue;
@@ -29,6 +30,12 @@ const HELP: &str = "Usage:
   compute [--host SSH_ALIAS|local|auto] submit [--input DIR] [--criu] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
     [--cpus N] [--memory SIZE] [--threads N] [--gpu] [--vram SIZE] (before --)
     [--devshell FLAKE | --package INSTALLABLE | --flake INSTALLABLE]
+    [--name TEXT] [--description TEXT] [--time-limit 2h] [--retries N] [--priority high|normal|low]
+  compute [--host HOST] wait|checkpoint|retry|pause|resume ID
+  compute [--host HOST] inspect ID [--json]
+  compute [--host HOST] logs [-f] ID
+  compute [--host HOST] priority ID high|normal|low
+  compute [--host HOST] clean --older-than 30d
   compute nodes
   compute [--host SSH_ALIAS|local] wake TARGET
   compute [--host SSH_ALIAS|local] fetch ID NEW_DIR

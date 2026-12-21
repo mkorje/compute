@@ -139,6 +139,47 @@ or DMTCP for CPU jobs. It doesn't inspect the executable.
 and RAYON_NUM_THREADS. Applications may change these settings or need
 their own flags. Neither option changes the worker's idle priority.
 
+### Managing jobs
+
+Use the full queue ID or the HOST:ID returned by automatic submission.
+
+```sh
+id=$(compute submit --host auto --name trial --description "first run" \
+  --priority normal --time-limit 8h --retries 1 --input . -- ./trial)
+compute inspect "$id" --json
+compute logs -f "$id"
+compute checkpoint "$id"
+compute pause "$id"
+compute resume "$id"
+compute priority "$id" high
+compute wait "$id"
+compute retry "$id"
+compute --host local clean --older-than 30d
+```
+
+Priority orders eligible pending work (high, normal, low), with FIFO ties.
+It never preempts running jobs or raises OS priority. A job pause is
+independent of queue-wide holds. Manual checkpoints are asynchronous.
+Check the log for completion. Wait returns the job exit code, 124 for
+a time limit, 130 for cancellation or 1 for a worker failure.
+
+Time limits count elapsed execution time across restores and attempts,
+including suspension in memory. Enforcement occurs in the supervisor loop
+and can be delayed during pauses or checkpoints. Durations accept integer
+seconds or s, m, h and d suffixes. The default has no deadline or retries.
+Automatic retries restart failed commands under the same ID in the existing
+working tree. Manual retry creates a new job from the terminal job's final
+working tree and original command. Use retries only when replay is safe.
+External side effects are not rolled back. Store dependencies must still
+exist on the worker for manual retry.
+
+Inspect reports logical work-tree bytes (including staged inputs), image
+bytes and age, restore attempts, runtime and per-cgroup CPU and memory.
+Stats are sampled and may lag. Standalone drains without delegated cgroups
+report zero for cgroup metrics. Cleaning deletes terminal jobs including
+outputs. Set `services.compute.queue.retention = "30d";` for daily cleanup.
+By default completed jobs remain available.
+
 ### Pause and cancel
 
 Run `compute pause` to free the worker and `compute resume` to continue.

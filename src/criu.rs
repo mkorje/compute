@@ -413,7 +413,11 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
         }
         let requested = parked.is_some() || stop_requested();
         refused &= requested;
-        if (requested && !refused) || Instant::now() >= due {
+        let manual = dir
+            .ancestors()
+            .nth(3)
+            .is_some_and(|job| fs::remove_file(job.join("checkpoint")).is_ok());
+        if manual || (requested && !refused) || Instant::now() >= due {
             let stop = requested && !refused;
             match checkpoint(dir, pid, !stop, parked) {
                 Ok(Saved::Yes) if stop => {
@@ -424,7 +428,11 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
                         std::thread::sleep(Duration::from_millis(200));
                     }
                 }
-                Ok(Saved::Yes) => {}
+                Ok(Saved::Yes) => {
+                    if manual {
+                        eprintln!("compute: manual checkpoint complete");
+                    }
+                }
                 Ok(Saved::No(err)) => {
                     eprintln!("compute: checkpoint failed: {err}");
                     if stop {

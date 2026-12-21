@@ -249,3 +249,47 @@ if [ "$1" = suspend ]; then echo "$2"; fi
     assert!(calls.ends_with(&format!("resume {pid}")));
     assert_eq!(read(&dir.join("result")), "completed");
 }
+
+#[test]
+fn management() {
+    let q = Queue::new("manage");
+    let (a, da) = q.submit(&[
+        "--name",
+        "example",
+        "--description",
+        "x \"y\"",
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        "echo hello; exit 7",
+    ]);
+    q.run(&["pause", &a]);
+    let (b, db) = q.submit(&[
+        "--retries",
+        "1",
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        "if ! test -f ran; then touch ran; exit 5; fi",
+    ]);
+    q.run(&["priority", &b, "high"]);
+    let drain = q.drain();
+    wait_for("automatic retry", || db.join("result").exists());
+    assert_eq!(read(&db.join("result")), "completed");
+    assert!(!da.join("started").exists());
+    q.run(&["resume", &a]);
+    assert_eq!(q.compute(&["wait", &a]).status().unwrap().code(), Some(7));
+    exits(drain);
+    let info = String::from_utf8(q.run(&["inspect", "--json", &a]).stdout).unwrap();
+    assert!(info.contains(r#""description":"x \"y\"""#), "{info}");
+    assert!(String::from_utf8_lossy(&q.run(&["logs", "-f", &a]).stdout).contains("hello"));
+    let retry = String::from_utf8(q.run(&["retry", &a]).stdout).unwrap();
+    let (c, _) = q.submit(&["--time-limit", "1s", "--no-checkpoint", "--", "sleep", "5"]);
+    exits(q.drain());
+    assert_eq!(q.compute(&["wait", &c]).status().unwrap().code(), Some(124));
+    assert_ne!(retry.trim(), a);
+    q.run(&["clean", "--older-than", "1s"]);
+    assert!(!da.exists());
+}
