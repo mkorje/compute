@@ -61,21 +61,33 @@ management, rsync and Nix transfers. It never needs a forwarded client agent.
 For an optional wake target, put the Ethernet MAC and IPv4 broadcast address
 on one line in wakeFile, e.g. `02:00:00:00:00:02 192.168.1.255`.
 
-On each client, import the Home Manager module:
+On each client, choose an SSH alias for the scheduler. Home Manager installs
+the CLI and sets `COMPUTE_SCHEDULER`. Configure SSH independently, including
+the login identity, host verification and connection sharing.
 
 ```nix
 {
-  imports = [ inputs.compute.homeManagerModules.default ];
+  imports = [ inputs.compute.homeModules.default ];
   programs.compute = {
     enable = true;
-    scheduler = {
-      hostName = "server.example.org";
-      publicKey = serverHostKey;
-      identityFile = "~/.ssh/compute-client";
-    };
+    scheduler = "compute-server";
+  };
+
+  programs.ssh.enable = true;
+  programs.ssh.settings.compute-server = {
+    HostName = "server.example.org";
+    User = "compute-scheduler";
+    IdentityFile = "~/.ssh/compute-client";
+    IdentitiesOnly = true;
   };
 }
 ```
+
+SSH, rsync and Nix use the same alias. A hardware key can authenticate
+interactive commands. Without an existing shared connection, noninteractive
+tools may fail to prompt. Run `compute status` first with SSH multiplexing
+enabled to open a connection. After submission returns an ID, the scheduler
+uses its own dispatch key and the client can disconnect.
 
 Alternatively, set `COMPUTE_SCHEDULER` to an SSH alias configured for the
 scheduler account. Clients have no worker inventory. All submissions wait

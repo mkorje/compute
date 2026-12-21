@@ -116,7 +116,7 @@ ephemeral test key. tests/nix.py uses the live daemon and packaged binary
 to run all three Nix modes with DMTCP. nix/criu-test.nix enables worker.criu.enable with Yama at 1 and covers
 CRIU jobs without a GPU: capabilities, stops, a crash, a reboot, pause,
 cancel and a tampered image. Nix may warn about the custom
-homeManagerModules output. Evaluate Home Manager separately with the
+homeModules output. Evaluate Home Manager separately with the
 sibling dotfiles input.
 
 ## Host context and follow-up
