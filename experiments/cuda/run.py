@@ -58,9 +58,28 @@ def prctl(*args):
         raise OSError(ctypes.get_errno(), "cannot change ambient capabilities")
 
 
+class CapHeader(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+
+
+class CapData(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in ("effective", "permitted", "inheritable")]
+
+
 def unprivileged():
-    """Run before exec, so that the program starts without capabilities."""
+    """Run before exec, so that the program starts without capabilities.
+
+    systemd puts ambient capabilities in the inheritable set too. CRIU
+    restores that set from the image, so clear it as well.
+    """
     prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0)
+    header, data = CapHeader(0x20080522, 0), (CapData * 2)()
+    if LIBC.capget(ctypes.byref(header), data) != 0:
+        raise OSError(ctypes.get_errno(), "capget")
+    for half in data:
+        half.inheritable = 0
+    if LIBC.capset(ctypes.byref(header), data) != 0:
+        raise OSError(ctypes.get_errno(), "cannot clear inheritable capabilities")
 
 
 def without(*caps):
@@ -76,6 +95,12 @@ def capabilities(pid="self", kind="CapEff"):
         if line.startswith(f"{kind}:"):
             return int(line.split()[1], 16)
     raise RuntimeError(f"no {kind} for {pid}")
+
+
+def held(pid):
+    """Every capability set of PID that is not empty."""
+    sets = {kind: capabilities(pid, kind) for kind in ("CapInh", "CapPrm", "CapEff", "CapAmb")}
+    return " ".join(f"{kind}={value:#x}" for kind, value in sets.items() if value) or "none"
 
 
 def find_counter(session):
@@ -242,7 +267,7 @@ def run_criu(build, steps):
         )
         try:
             wait("progress", lambda: len(lines(out)) >= 20)
-            report["counter caps"] = hex(capabilities(counter.pid))
+            report["counter caps"] = held(counter.pid)
             toggle(build, "suspend", counter.pid)
             report["suspended"] = toggle(build, "state", counter.pid)
             criu(work, "dump", "--tree", str(counter.pid))
@@ -255,7 +280,7 @@ def run_criu(build, steps):
             criu(work, "restore", "--restore-detached",
                  "--action-script", build / "pre-resume", drop=(CAP_SYS_PTRACE,))
             restored = counter.pid
-            report["restored caps"] = hex(capabilities(restored))
+            report["restored caps"] = held(restored)
             report["restored state"] = toggle(build, "state", restored)
             toggle(build, "resume", restored)
             report["exit"] = wait("the restored counter", lambda: reaped(restored), 120)[0]
