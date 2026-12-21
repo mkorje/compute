@@ -1,5 +1,116 @@
 # compute
 
+Submit background jobs through one always-on scheduler. Only the scheduler
+needs to reach workers. An offline worker can keep running or recovering
+jobs independently. A scheduler outage temporarily prevents client commands.
+
+```sh
+compute nodes
+id=$(compute submit --input . -- ./simulation)
+compute status "$id"
+compute wait "$id"
+compute fetch "$id" ../results
+```
+
+## Configure the fleet
+
+Use the same flake revision everywhere. Import
+`inputs.compute.nixosModules.default` on the scheduler and each worker.
+Enable OpenSSH, allow the relevant accounts through any SSH allowlist and
+configure firewall access separately. The module manages system accounts
+with login shells. Only grant access to trusted people and run trusted code.
+SSH keys use `restrict`, which still allows arbitrary commands under that
+account. Compute uses SSH commands, rsync and optionally Nix over ssh-ng.
+
+On each worker, including the server if it should also execute jobs:
+
+```nix
+services.compute.worker = {
+  enable = true;
+  authorizedKeys = [ dispatchPublicKey ];
+  automatic.enable = true;
+};
+```
+
+Supply public keys as single lines without trailing newlines. The worker
+accepts the scheduler's login key. Its SSH server identity is a separate key.
+On the scheduler, add:
+
+```nix
+services.compute.scheduler = {
+  enable = true;
+  authorizedKeys = [ laptopPublicKey desktopPublicKey ];
+  identityFile = "/run/secrets/dispatch";
+  workers = {
+    server = { local = true; publicKey = serverHostKey; };
+    desktop = {
+      hostName = "desktop.local";
+      publicKey = desktopHostKey;
+      wakeFile = "/run/secrets/wake-desktop";
+    };
+  };
+};
+```
+
+A local target uses SSH to 127.0.0.1 with its pinned host key, through the
+same delivery protocol as a remote worker. Omit it for a dedicated scheduler.
+Each worker defaults to port 22 and user `compute-worker`. The scheduler's
+private key must be readable by `compute-scheduler` alone (0400). Keep it
+outside the store. The module writes a dedicated SSH config for its probes,
+management, rsync and Nix transfers. It never needs a forwarded client agent.
+For an optional wake target, put the Ethernet MAC and IPv4 broadcast address
+on one line in wakeFile, e.g. `02:00:00:00:00:02 192.168.1.255`.
+
+On each client, import the Home Manager module:
+
+```nix
+{
+  imports = [ inputs.compute.homeManagerModules.default ];
+  programs.compute = {
+    enable = true;
+    scheduler = {
+      hostName = "server.example.org";
+      publicKey = serverHostKey;
+      identityFile = "~/.ssh/compute-client";
+    };
+  };
+}
+```
+
+Alternatively, set `COMPUTE_SCHEDULER` to an SSH alias configured for the
+scheduler account. Clients have no worker inventory. All submissions wait
+durably for capacity. Omit `--host` for automatic selection or constrain it
+to a configured name. Shortest queue wins, then lowest load per CPU.
+Use `compute submit --host desktop --wake --gpu -- ./train` to request wake
+when nothing fits. Wake attempts are spaced at least five minutes apart
+per job. `compute wake desktop` sends one packet immediately.
+
+Persist the following directories on impermanent machines, each with mode
+0700 and the indicated owner and group:
+
+| Role | Directory | Account |
+|---|---|---|
+| Scheduler | /var/lib/compute-scheduler | compute-scheduler |
+| Worker | /var/lib/compute-queue | compute-worker |
+
+A dual-role server needs both. The worker cannot read the dispatch key or
+scheduler state. The scheduler keeps submitted files and collected results.
+Budget disk for both copies and for the worker's active tree and checkpoints.
+On upgrade, finish existing direct jobs under their original account first.
+Old queues are not imported. Replace the old queue options with worker options,
+remove client inventories and replace per-command scheduler flags with the
+single client endpoint. A job ID is now the bare `q-...` printed on submission.
+
+`compute status` lists the scheduler's records. Individual status, inspection,
+logs and controls follow an active assignment. A disconnected worker can
+delay control commands. Status and inspection fall back to the last scheduler
+record. Wait finishes after result collection. Retry creates a new scheduled
+job with the original placement constraint. Fleet pause, resume and mode
+commands report unavailable workers. Reissue them if necessary once workers
+return. Cleanup on the scheduler and retention on workers are independent.
+
+## Standalone local experiments
+
 Run a single CPU process in the foreground with periodic DMTCP checkpoints.
 On x86_64 Linux, use a fresh job name and an interval in seconds (default 3600).
 
@@ -26,7 +137,7 @@ If the wrapper alone dies, check the process has stopped before resuming.
 This prototype supports one checkpoint image per job. Only queued jobs
 submitted with `--gpu` and CRIU keep GPU state. See GPU jobs and CRIU below.
 
-## NixOS worker
+## Declared NixOS jobs
 
 Import the flake on each worker. Each job is a single run. Use a new name for a new command.
 
@@ -63,26 +174,15 @@ Abrupt power loss can only recover a previously saved checkpoint. The example li
 
 ## Persistent queue
 
-Each worker has its own queue. Enable it for one trusted login account in
-the NixOS module above. Use the same account for SSH submissions.
-
-```nix
-services.compute.queue.user = "admin";
-```
-
-On an impermanent host, persist `/var/lib/compute-queue` with owner
-`admin` and mode `0700`. This directory contains pending commands, logs,
-checkpoints and results. It must be on persistent storage before the first
-submission. Jobs run as the selected user with the same CPU, memory and
-device policy as declared jobs. They can read this account's files. Only
-submit trusted code. The queue is separate from declared jobs.
+Install the executable on each worker. The scheduler stages data and Nix
+environments before returning a durable ID. The client can then disconnect.
 
 ```sh
-id=$(compute --host meness submit --interval 300 -- python3 /srv/simulation.py)
-compute --host meness status
-compute --host meness logs "$id"
-compute --host meness cancel "$id"
-compute --host meness submit --no-checkpoint -- ffmpeg -i /srv/input.mp4 output.mkv
+id=$(compute submit --host server --interval 300 -- python3 /srv/simulation.py)
+compute status
+compute logs -f "$id"
+compute cancel "$id"
+compute submit --no-checkpoint -- ffmpeg -i /srv/input.mp4 output.mkv
 ```
 
 Install the executable on the worker's system PATH or use an absolute path.
@@ -101,11 +201,11 @@ before resubmitting. Keep completed directories or configure retention below.
 
 ```sh
 compute nodes
-compute submit --host auto --cpus 4 --memory 8G --threads 4 --input . -- ./simulate
-compute submit --host auto --gpu --vram 6G --input . -- python train.py
+compute submit --cpus 4 --memory 8G --threads 4 --input . -- ./simulate
+compute submit --gpu --vram 6G --input . -- python train.py
 ```
 
-`compute nodes` probes COMPUTE_HOSTS. RAM is the smaller of available
+`compute nodes` probes the scheduler inventory. RAM is the smaller of available
 system memory and remaining batch.slice capacity. ARCH and KERNEL identify
 the host platform. ACCELERATOR shows worker policy, while VRAM depends on
 a successful probe. VRAM is free memory on
@@ -118,20 +218,20 @@ ranking. Named workers also check requests on receipt. The NixOS queue
 enforces `--memory` with cgroup v2 memory.max inside the shared batch limit.
 Include space for checkpoint helpers and file cache. Running queue-drain
 manually outside the delegated service only checks RAM at admission.
-Set `services.compute.queue.parallelism = 2;` for two CPU workers (default
+Set `services.compute.worker.parallelism = 2;` for two CPU workers (default
 one). Jobs with both `--cpus` and `--memory` can overlap when they fit.
 The scheduler assigns disjoint logical CPUs and conservatively subtracts
 active reservations from available memory. Jobs omitting either request
 run exclusively. Each slot owns its own service, cgroup and checkpoint
 runtime. A shared lock protects admission. A job lock protects execution.
 
-Enabling queue.gpu adds a dedicated service allowed to use NVIDIA device
+Enabling worker.gpu.enable adds a dedicated service allowed to use NVIDIA device
 zero. CPU services cannot open GPU devices. Only one queued GPU job runs
 at once, reserving the whole device among queue users. Foreground programs
 can still consume VRAM. Use `--gpu` explicitly even with `--criu`.
 At launch, GPU requests check VRAM again and set
 CUDA_VISIBLE_DEVICES to a GPU UUID. A failed GPU check fails the job.
-`--vram` implies `--gpu`, which requires queue.gpu and uses CRIU unless
+`--vram` implies `--gpu`, which requires worker.gpu.enable and uses CRIU unless
 you pass `--no-checkpoint`. `--checkpoint auto` selects this default
 or DMTCP for CPU jobs. It doesn't inspect the executable.
 
@@ -142,10 +242,10 @@ their own flags. Neither option changes the worker's idle priority.
 
 ### Managing jobs
 
-Use the full queue ID or the HOST:ID returned by automatic submission.
+Use the ID printed by submit.
 
 ```sh
-id=$(compute submit --host auto --name trial --description "first run" \
+id=$(compute submit --name trial --description "first run" \
   --priority normal --time-limit 8h --retries 1 --input . -- ./trial)
 compute inspect "$id" --json
 compute logs -f "$id"
@@ -155,7 +255,7 @@ compute resume "$id"
 compute priority "$id" high
 compute wait "$id"
 compute retry "$id"
-compute --host local clean --older-than 30d
+compute clean --older-than 30d
 ```
 
 Priority orders eligible pending work (high, normal, low), with FIFO ties.
@@ -178,12 +278,12 @@ Inspect reports logical work-tree bytes (including staged inputs), image
 bytes and age, restore attempts, runtime and per-cgroup CPU and memory.
 Stats are sampled and may lag. Standalone drains without delegated cgroups
 report zero for cgroup metrics. Cleaning deletes terminal jobs including
-outputs. Set `services.compute.queue.retention = "30d";` for daily cleanup.
+outputs. Set `services.compute.worker.retention = "30d";` for daily cleanup.
 By default completed jobs remain available.
 
 ### Pause and cancel
 
-Run `compute pause` to free the worker and `compute resume` to continue.
+Run `compute pause` to pause dispatch and reachable workers and `compute resume` to continue.
 A paused worker requests a new checkpoint from a running checkpointed job,
 then stops it, releasing its memory. Other jobs, or one whose checkpoint
 fails, stay suspended in memory. The pause persists across reboots, and
@@ -214,7 +314,7 @@ For example, these desktop settings keep RAM available and react to
 pressure, CPU-heavy foreground work and named games or applications.
 
 ```nix
-services.compute.queue.automatic = {
+services.compute.worker.automatic = {
   enable = true;
   mode = "background";
   busy = 50;
@@ -228,14 +328,13 @@ services.compute.queue.automatic = {
 ```
 
 ```sh
-compute --host auseklis mode
-compute --host auseklis mode quiet
-compute --host auseklis mode default
+compute mode
+compute mode quiet
+compute mode default
 ```
 
 Overrides persist in the worker queue until `mode default` clears them.
-`mode` shows the requested mode and most recent readings. `status` shows
-the applied action, the reason and the quota. Changes take effect on the
+`mode` shows the requested mode and most recent readings. Changes take effect on the
 next samples. All modes preserve nice 19, idle scheduling, hard limits,
 manual pauses and configured temperature and memory safeguards.
 
@@ -280,8 +379,9 @@ device. The reader opens NVIDIA device nodes and polling can keep a GPU
 awake.
 
 ```nix
-services.compute.queue = {
-  gpu = true;
+services.compute.worker = {
+  enable = true;
+  gpu.enable = true;
   automatic = {
     enable = true;
     gpu = {
@@ -319,7 +419,7 @@ To copy a local directory to the worker and retrieve the working tree:
 ```sh
 id=$(compute submit --input ./project --interval 300 -- python3 simulate.py)
 compute status "$id"
-# Once the job completes, choose a new destination.
+compute wait "$id"
 compute fetch "$id" ./results
 ```
 
@@ -328,7 +428,7 @@ permissions. Use a directory containing only what you intend to send. Rsync
 skips links that point outside the tree. A failed transfer can leave a partial
 `.upload-*` directory on the worker or an incomplete local destination.
 The worker queues a job only after rsync succeeds. Fetch copies the entire
-working tree at the time of the request, including inputs.
+collected working tree, including inputs.
 
 ### GPU jobs and CRIU
 
@@ -336,10 +436,10 @@ DMTCP cannot restore CUDA state, but CRIU can when it holds two
 capabilities. Both the worker and each job opt in:
 
 ```nix
-services.compute.queue = {
-  user = "alice";
-  criu = true; # CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE for the queue
-  gpu = true; # NVIDIA devices for queued jobs
+services.compute.worker = {
+  enable = true;
+  criu.enable = true; # CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE for the queue
+  gpu.enable = true; # NVIDIA devices for queued jobs
 };
 ```
 
@@ -347,9 +447,9 @@ services.compute.queue = {
 compute submit --gpu --criu --interval 1800 -- python3 train.py
 ```
 
-`queue.gpu` opens only the NVIDIA device nodes. Leave it off on a worker
+`worker.gpu.enable` opens only the NVIDIA device nodes. Leave it off on a worker
 whose GPU serves other things. Jobs submitted with `--gpu --no-checkpoint` can use
-the GPU without `queue.criu`.
+the GPU without `worker.criu.enable`.
 
 Before each dump, compute asks the CUDA driver to move the job's GPU memory
 into host memory, then resumes it. The job pauses meanwhile. Images are
@@ -380,7 +480,7 @@ queue, run only trusted commands. experiments/cuda records the reasoning.
 Choose one environment per job. Pass `--input` separately for working files.
 
 ```sh
-compute submit --host auto --devshell . --cpus 8 --memory 16G \
+compute submit --devshell . --cpus 8 --memory 16G \
   --checkpoint auto --input . -- python experiment.py
 compute submit --flake .#simulation -- --iterations 100000
 compute submit --package nixpkgs#sage --input . -- sage calculation.sage
@@ -397,7 +497,7 @@ compute submit --package nixpkgs#sage --input . -- sage calculation.sage
 
 The client builds for its own system, so choose a compatible worker.
 It uses `nix copy` over ssh-ng with the same SSH alias before staging
-inputs, and keeps its temporary root until submission returns. The worker
+inputs, and keeps its temporary root until submission returns. The scheduler and worker
 must have Nix, nix-store and Bash available and accept the closure under
 its store trust policy. For local builds, sign missing
 paths with a key trusted by the worker before submission. Unsigned outputs
@@ -412,7 +512,7 @@ your workload's glibc compatible as well, especially for development shells.
 
 ### Signing locally built closures
 
-On the building machine enable the NixOS module and set
+On a client-only machine set `nix.settings.secret-key-files` directly. On a worker that also builds, set
 `services.compute.signingKeyFile = "/run/secrets/compute-key";`.
 Provision this root-only key outside the store before the daemon starts.
 For example, use `nix-store --generate-binary-cache-key compute-1 PRIVATE PUBLIC`
@@ -421,7 +521,7 @@ manager. On each receiving host add only the contents of PUBLIC to
 `services.compute.trustedPublicKeys`. The trust applies system-wide.
 The daemon signs new builds. Already built unsigned outputs need signing
 separately with `nix store sign --key-file PRIVATE STORE_PATH`.
-Use the same setup on a scheduler that receives locally built closures.
+Both the scheduler and worker must trust the original signer. The scheduler forwards signed paths unchanged.
 
 Run `python3 tests/recovery.py NEW_BINARY OLD_BINARY` to interrupt a job
 under the old package and restore it twice with the new package. This
@@ -439,64 +539,6 @@ paths a stopped job reaches only through environment variables or files
 are not. Name them in the command instead. A declared job keeps its roots
 until it completes. Remove its state directory to release them sooner.
 
-## Optional scheduler
-
-For a laptop that may disconnect, submit to an always-on host. Its queue
-accepts the command, staged files and any Nix environment before returning
-a job ID. It can then dispatch work while the laptop sleeps. Ordinary
-`compute submit` still goes directly to a worker.
-
-For example, on meness, assuming its queue account is admin and it has
-an SSH alias called auseklis, configure the NixOS module as follows.
-
-```nix
-services.compute = {
-  enable = true;
-  queue.user = "admin";
-  scheduler.workers = [ "local" "auseklis" ];
-  # Leave queue.gpu off here to protect Frigate.
-};
-```
-
-Use `local` for meness itself. Persist the queue as described above.
-Configure SSH keys, known hosts and aliases for the service account on
-meness. The timer runs without an interactive session or forwarded agent.
-Choose a credential suitable for unattended use. Only run trusted jobs
-under this account. For Nix submissions, both hops must accept the
-closure's signatures. Use identical compute versions on all hosts.
-
-```sh
-id=$(compute submit --scheduler meness --host auto --input . \
-  --cpus 4 --memory 8G --devshell . -- python experiment.py)
-compute status "$id"
-compute wait "$id"
-compute fetch "$id" ./results
-```
-
-For an explicit worker, set Home Manager's
-`programs.compute.scheduler = "meness";` or export
-`COMPUTE_SCHEDULER=meness`. This default applies only when using
-`--wait-for-host` or `--wake`. Explicit `--scheduler` always enables
-durable scheduling. The target defaults to COMPUTE_HOST or auto.
-
-```sh
-compute submit --host auseklis --wait-for-host --input . -- ./simulation
-compute submit --host auseklis --wake --gpu --input . -- python train.py
-```
-
-The timer runs about 15 seconds after the previous dispatch finishes.
-Automatic placement reconsiders pending work at each pass. Named targets
-wait for that specific machine. If none fits, `--wake` sends magic
-packets for matching configured wake targets, at most every five minutes
-per waiting job. Configure wakeTargets on the scheduler and use the
-same names as its SSH aliases. A magic packet cannot guarantee a wake.
-
-The returned ID names the scheduler. Use it for status, wait, inspection
-and fetching. While waiting, jobs can be paused, reprioritized or cancelled
-there. After assignment, use the worker alias with the same queue ID
-for live logs, checkpoints and cancellation. Logs and results arrive on
-the scheduler at completion. Both machines retain a copy until cleanup.
-
 ### Recovery and delivery guarantees
 
 The scheduler records the worker and a delivery identifier before sending
@@ -509,63 +551,10 @@ effects can still repeat during a restore or an explicitly enabled retry.
 The worker keeps an uncollected result until the scheduler acknowledges it.
 `compute dispatch` runs one pass locally for testing and diagnosis.
 
-## Remote management
-
-Import the Home Manager module on the laptop and use an existing SSH alias.
-
-```nix
-{
-  imports = [ inputs.compute.homeManagerModules.default ];
-  programs.compute = {
-    enable = true;
-    host = "meness";
-  };
-}
-```
-
-```sh
-compute status
-compute logs demo
-compute start demo
-compute --host local status
-```
-
-The client uses OpenSSH to invoke compute on the selected worker.
-For declared jobs the account needs journal access for logs and systemd authorization for starts.
-The modules leave these permissions to the host. Each worker manages its own
-declared jobs and queue. There is no central queue.
-
-### Choose a worker automatically
-
-List the workers and make `auto` the default host.
-
-```nix
-programs.compute = {
-  enable = true;
-  host = "auto";
-  hosts = [ "meness" "auseklis" ];
-};
-```
-
-```sh
-id=$(compute submit --input ./project -- python3 simulate.py)
-compute status
-compute logs "$id"
-compute fetch "$id" ./results
-```
-
-An automatic submission asks every listed worker for its queue length
-and load over SSH, in parallel and without prompts. It skips workers that
-are unreachable, paused or without a queue. The shortest queue wins, then
-the lowest load per CPU, then list order. It prints `HOST:ID`, and other
-commands accept that in place of `--host` and an ID. `compute status`
-then lists every worker. Probes need non-interactive SSH, such as keys in
-an agent. A sleeping worker counts as unreachable, so wake it first.
-
 ## Checkpoint the working directory
 
 For a queue on Btrfs or another filesystem with reflink support, opt in with
-`services.compute.queue.snapshotWork = true;`. This applies to new single-process
+`services.compute.worker.snapshotWork = true;`. This applies to new single-process
 DMTCP jobs. Ordinary foreground commands and jobs submitted with
 `--no-checkpoint` are unaffected.
 
@@ -585,41 +574,16 @@ To exercise two simulated shutdowns and check output consistency, run
 `nix build` followed by `python3 tests/recovery.py ./result/bin/compute`
 with a short, reflink-capable temporary directory such as a Btrfs `/tmp`.
 
-## Wake a sleeping worker
-
-Choose an always-on LAN peer as a relay. In its NixOS configuration, declare
-each target using the wired adapter's MAC and the LAN broadcast address.
-
-```nix
-services.compute = {
-  enable = true;
-  wakeTargets.desktop = {
-    mac = "02:00:00:00:00:01";
-    broadcast = "192.168.1.255";
-  };
-};
-```
-
-On the desktop, check firmware support and enable magic-packet wake for
-the wired interface, for example `networking.interfaces.enp7s0.wakeOnLan.enable = true;`.
-Verify that privileged `ethtool enp7s0` reports `g` in both the supported
-and enabled wake modes. Test suspend and wake before relying on it remotely.
-
-```sh
-compute --host relay wake desktop
-# Once the desktop accepts SSH
-compute --host desktop status
-```
-
-The relay sends a UDP magic packet on port 9. Delivery is unacknowledged.
-Use a reachable SSH alias for the desktop. A wake target alone doesn't
-configure SSH access, DNS or network routes.
-
 ## Development
 
 Use `nix develop` or review `.envrc` and run `direnv allow`. Run
 `cargo clippy --offline -- -D warnings` and `nix flake check` before committing.
-The flake check boots a NixOS VM and needs KVM. It covers queue activation,
+Use Python from `nix develop` for the DMTCP tests. On a reflink-capable
+/tmp, run `TMPDIR=/tmp python3 tests/recovery.py ./result/bin/compute`.
+The SSH check boots three machines, dispatches to both loopback and remote
+workers and reboots the scheduler while the remote worker runs a job.
+
+The flake check boots NixOS VMs and needs KVM. It covers queue activation,
 planned stops, a failed snapshot, simulated power loss and a planned reboot.
 Run it alone with `nix build -L .#checks.x86_64-linux.vm`.
 

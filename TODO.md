@@ -2,7 +2,7 @@
 
 The goal is to submit a project from a laptop at university, close the laptop
 and collect results later. Workers should yield to foreground work and retain
-progress through interruptions. Keep direct SSH submission useful on its own.
+progress through interruptions. All clients submit through one scheduler.
 Checked items are implemented. Examples here describe the intended interface.
 See [README.md](README.md) for current behaviour and limitations.
 
@@ -10,7 +10,6 @@ See [README.md](README.md) for current behaviour and limitations.
 
 ```sh
 compute submit \
-  --host auto \
   --devshell . \
   --cpus 8 \
   --memory 16G \
@@ -33,7 +32,7 @@ Sections 1, 3 and 5 have implementations and automated coverage. Section 2 still
 | 6 | Power policies and automatic wake | Medium |
 | 7 | Per-job isolation and parallel execution | Medium–high |
 | 8 | Arrays and dependencies | Medium |
-| 9 | Optional central scheduler | High |
+| 9 | Single central scheduler | High |
 | 10 | Cross-machine migration | Very high |
 
 ## 1. Resource-aware scheduling · very high
@@ -144,7 +143,7 @@ compute submit --after-all process -- ./aggregate
 - [ ] Implement named dependencies and joins across arrays.
 - [ ] Specify failure, retry, cancellation and input handoff semantics.
 
-## 5. Optional central scheduling and offline workers · high
+## 5. Single central scheduling and offline workers · high
 
 ```mermaid
 flowchart TD
@@ -153,7 +152,7 @@ flowchart TD
     M --> S{Eligible worker}
     S --> C[meness]
     S --> D[auseklis]
-    S --> E[aizsaule]
+    S --> E[laima]
     M -. Wake-on-LAN .-> D
     D -. Results .-> M
     C -. Results .-> M
@@ -163,14 +162,14 @@ flowchart TD
 - [x] Dispatch when the requested machine becomes available, even if the submitting laptop has gone to sleep.
 - [x] Wake eligible workers on demand and redistribute pending jobs.
 - [x] Detect vanished workers and avoid duplicate execution.
-- [x] Collect results centrally and retain standalone SSH mode.
+- [x] Collect results centrally and route live management through the scheduler.
 
 ```sh
-compute submit --scheduler meness --gpu --wake --input . -- python train.py
-compute submit --scheduler meness --host auseklis --wait-for-host --input . -- ./simulation
+compute submit --gpu --wake --input . -- python train.py
+compute submit --host auseklis --input . -- ./simulation
 ```
 
-The optional scheduler uses a timer and a durable assignment per job.
+The scheduler uses a timer and a durable assignment per job.
 Reconsider pending placements until dispatch. Keep uncertain assignments
 on the original worker for reconciliation. The SSH VM tests both paths.
 Real hardware wake, SSH credentials and live deployment are outstanding.

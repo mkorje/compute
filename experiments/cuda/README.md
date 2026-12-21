@@ -88,7 +88,7 @@ and PID namespace, where Yama applies in the same way.
 ## Integration
 
 compute now follows this route for jobs submitted with `--criu` to a
-worker with `services.compute.queue.criu`. Run the `compute` arm to drive
+worker with `services.compute.worker.criu.enable`. Run the `compute` arm to drive
 the real queue with the counter, through a periodic checkpoint, a kill and
 a restore. Grant the same capabilities as for the `criu` arm:
 

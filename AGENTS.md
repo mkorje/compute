@@ -16,10 +16,10 @@ practical and ordinary commands such as `compute status` over SSH.
 
 - src/roots.rs registers indirect GC roots in job directories through
   nix-store and the daemon. Declared job services need Nix on PATH.
-- src/client.rs and transfer.rs handle host selection, SSH and rsync.
+- src/client.rs and transfer.rs handle client SSH and rsync.
   Preserve argument boundaries. Submission uses a length-prefixed payload.
-  src/select.rs probes COMPUTE_HOSTS for --host auto and --host all.
-  Automatic submissions print HOST:ID, which other commands accept.
+  Clients use COMPUTE_SCHEDULER only. src/select.rs probes the scheduler inventory.
+  All submissions print a scheduler ID. --host is a placement constraint.
 - src/queue.rs owns a persistent queue per host. A systemd path unit
   watches pending links. Publish results before unlinking. Keep uncheckpointed
   jobs from replaying after an interruption. The queue runs trusted commands
@@ -48,12 +48,12 @@ practical and ordinary commands such as `compute status` over SSH.
   failure. Logs and external effects can repeat. Check glibc compatibility.
 - nix/nixos.nix defines worker limits, declared jobs, queued jobs and wake
   targets. Preserve idle CPU scheduling, nice 19, idle I/O, memory limits,
-  and GPU isolation by default. queue.criu grants the capabilities and
-  queue.gpu opens only NVIDIA devices. nix/home-manager.nix configures the
+  and GPU isolation by default. worker.criu.enable grants the capabilities and
+  worker.gpu.enable opens only NVIDIA devices. nix/home-manager.nix configures the
   client.
 - HTCondor was marked broken in the original nixpkgs pin and a scoped linker
   workaround failed. The current backend uses systemd and SSH. Central
-  scheduling remains optional. See TODO.md for the wider roadmap.
+  scheduling is required for all client jobs. See TODO.md for the wider roadmap.
 - src/resources.rs handles resource requests. src/select.rs compares them
   with availability before ranking workers. The worker checks admission
   too. The NixOS worker enforces requested RAM via a delegated cgroup
@@ -63,14 +63,14 @@ practical and ordinary commands such as `compute status` over SSH.
   running jobs. GPU jobs require --gpu and reserve device zero exclusively
   among queued jobs.
 - src/nix.rs builds one output or shell profile on the client, copies it
-  via ssh-ng, then registers roots on the worker. Keep Bash and DMTCP on
+  via ssh-ng, then registers roots on both hops. Keep Bash and DMTCP on
   the same nixpkgs pin. Remote store trust is separate from SSH login.
 
 - src/jobs.rs owns job controls, metrics and retention. Retry reuses
   the working tree. tests/control.rs covers local scheduling and controls.
-- src/scheduler.rs handles optional store-and-forward dispatch. Route
-  markers stay off the local pending list until local handoff. Never
-  reassign a job with an assignment record or a local pending link.
+- src/scheduler.rs handles durable dispatch. The scheduler owns /var/lib/compute-scheduler.
+  Loopback workers also use receipt-checked SSH under a separate account.
+  Never reassign a job with an assignment record.
   A lost receipt requires investigation. The SSH VM covers loss of
   connectivity before and after dispatch and central result collection.
 - During development the live desktop had no /etc/compute configuration
@@ -113,7 +113,7 @@ a forced crash and a planned reboot. Run it alone with
 and two workers to cover staging, fetching and automatic selection over
 real SSH. It also transfers a signed client-only Nix package with an
 ephemeral test key. tests/nix.py uses the live daemon and packaged binary
-to run all three Nix modes with DMTCP. nix/criu-test.nix enables queue.criu with Yama at 1 and covers
+to run all three Nix modes with DMTCP. nix/criu-test.nix enables worker.criu.enable with Yama at 1 and covers
 CRIU jobs without a GPU: capabilities, stops, a crash, a reboot, pause,
 cancel and a tampered image. Nix may warn about the custom
 homeManagerModules output. Evaluate Home Manager separately with the
@@ -125,11 +125,11 @@ sibling dotfiles input.
   description is stale. The SSH alias targets 172.16.1.100 and uses admin
   with a hardware-backed key. Keep the GPU available for Frigate and AI.
   Selection probes use BatchMode, so a key that prompts for a PIN makes a
-  worker look unreachable. Check this before relying on --host auto.
+  worker look unreachable. Check this before relying on automatic placement.
 - auseklis is the desktop. The user confirmed enp7s0 reports
   `Supports Wake-on: pumbg` and `Wake-on: g`. A real wake cycle is untested.
   Tailscale was stopped on the desktop. A relay on meness can broadcast
-  on the LAN. The laptop aizsaule should reach home through Tailscale.
+  on the LAN. The laptop aizsaule uses the OPNsense subnet route and is client-only.
   Verify connectivity and SSH aliases before assuming access.
 - Both main workers use impermanence. Persist /var/lib/compute-queue with
   mode 0700 and the correct user, plus any declared job state directories.
@@ -151,7 +151,7 @@ sibling dotfiles input.
 - `compute pause --gpu` parks CUDA state for CRIU and plain jobs. The
   CRIU supervisor serializes this with periodic and shutdown dumps. Keep
   the pause marker independent of the monitor in src/pressure.rs. The
-  optional queue.automatic policy samples PSI and foreground task names.
+  optional worker.automatic policy samples PSI and foreground task names.
 - `nix run .#cuda-experiment -- 100 pause` passed on the desktop with
   zero job capabilities and no disk image. `nix/gpu-test.nix` exercises
   the real queue service across guest reboot. Flake checks inject a test
