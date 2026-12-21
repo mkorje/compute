@@ -69,7 +69,9 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     if args.len() > 2
         || !matches!(
             (action, name),
-            ("status", _) | ("start" | "logs" | "wake", Some(_))
+            ("status", _)
+                | ("pause" | "resume", None)
+                | ("start" | "logs" | "wake" | "cancel", Some(_))
         )
     {
         return Err(HELP.into());
@@ -97,8 +99,20 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         return match action {
             "status" => queue::status(Some(id)),
             "logs" => queue::logs(id),
+            "cancel" => queue::cancel(id),
             _ => Err("queued jobs start automatically".into()),
         };
+    }
+    match (action, name) {
+        ("pause", None) => return queue::pause(true),
+        ("resume", None) => return queue::pause(false),
+        ("cancel", Some(_)) => {
+            return Err(
+                "only queued jobs can be cancelled. Remove declared jobs from the configuration"
+                    .into(),
+            );
+        }
+        _ => {}
     }
     let mut command = match (action, name) {
         ("status", None) => {

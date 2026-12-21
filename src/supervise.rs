@@ -1,0 +1,95 @@
+//! Keep every process a queued job starts below the drain, so the whole job
+//! can be suspended or killed. DMTCP daemonizes its coordinator, which would
+//! otherwise be adopted by init and escape a walk of the process tree.
+use std::collections::HashMap;
+use std::ffi::{c_int, c_ulong};
+use std::fs;
+use std::io;
+use std::process::{Child, ExitStatus};
+use std::time::{Duration, Instant};
+
+unsafe extern "C" {
+    fn prctl(option: c_int, ...) -> c_int;
+    fn kill(pid: c_int, signal: c_int) -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+}
+
+const PR_SET_CHILD_SUBREAPER: c_int = 36;
+const WNOHANG: c_int = 1;
+pub const SIGKILL: c_int = 9;
+pub const SIGCONT: c_int = 18;
+pub const SIGSTOP: c_int = 19;
+
+pub fn adopt_orphans() -> io::Result<()> {
+    // SAFETY: PR_SET_CHILD_SUBREAPER takes one integer argument.
+    if unsafe { prctl(PR_SET_CHILD_SUBREAPER, 1 as c_ulong) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+// Process IDs and states below this process. Entries can vanish while we scan.
+fn descendants() -> io::Result<Vec<(c_int, u8)>> {
+    let mut children: HashMap<c_int, Vec<(c_int, u8)>> = HashMap::new();
+    for entry in fs::read_dir("/proc")? {
+        let Ok(pid) = entry?.file_name().to_string_lossy().parse::<c_int>() else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // The command name is parenthesized and may contain spaces or parentheses.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let state = fields.next().map_or(b'?', |s| s.as_bytes()[0]);
+        if let Some(Ok(parent)) = fields.next().map(str::parse) {
+            children.entry(parent).or_default().push((pid, state));
+        }
+    }
+    let mut found = Vec::new();
+    let mut parents = vec![std::process::id() as c_int];
+    while let Some(parent) = parents.pop() {
+        for &(pid, state) in children.get(&parent).into_iter().flatten() {
+            found.push((pid, state));
+            parents.push(pid);
+        }
+    }
+    Ok(found)
+}
+
+pub fn signal_all(signal: c_int) -> io::Result<()> {
+    for (pid, state) in descendants()? {
+        if state != b'Z' {
+            // SAFETY: kill has no memory effects. A vanished process returns ESRCH.
+            unsafe { kill(pid, signal) };
+        }
+    }
+    Ok(())
+}
+
+/// Collect adopted orphans. Call only after waiting for the job's own child.
+pub fn reap() {
+    // SAFETY: a null status pointer is allowed.
+    while unsafe { waitpid(-1, std::ptr::null_mut(), WNOHANG) } > 0 {}
+}
+
+pub fn kill_all(child: &mut Child) -> io::Result<ExitStatus> {
+    signal_all(SIGKILL)?;
+    let status = child.wait()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        reap();
+        let alive = descendants()?;
+        if alive.is_empty() {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other("job processes survived SIGKILL"));
+        }
+        signal_all(SIGKILL)?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

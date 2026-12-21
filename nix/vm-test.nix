@@ -83,6 +83,10 @@ pkgs.testers.runNixOSTest {
         )
 
 
+    def as_tester(command):
+        return worker.succeed(f"runuser -u tester -- {command}")
+
+
     def stopped_cleanly(unit):
         # A failed ExecStop leaves Result=exit-code even though the unit stops.
         result = worker.succeed(f"systemctl show -P Result {unit}").strip()
@@ -169,6 +173,22 @@ pkgs.testers.runNixOSTest {
         worker.wait_for_unit("compute-demo.service")
         count = wait_for_lines(count + 20)
 
+    with subtest("pausing checkpoints and stops the job, also across a reboot"):
+        as_tester("compute pause")
+        worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {job}/log", timeout=90)
+        worker.fail("pgrep -u tester -f ${queued}")
+        t.assertIn(f"{job_id}  paused", as_tester("compute status"))
+        count = lines()
+        worker.succeed(f"echo stale >> {numbers}", f"touch {job}/work/extra2")
+        worker.shutdown()
+        worker.start()
+        worker.wait_for_unit("compute-queue.service")
+        worker.sleep(3)
+        worker.fail("pgrep -u tester -f ${queued}")
+        as_tester("compute resume")
+        worker.wait_until_succeeds(f"test -e {task}/interrupted/extra2", timeout=60)
+        count = wait_for_lines(count + 20)
+
     with subtest("released jobs complete with consistent output"):
         worker.succeed(f"touch {release} {demo}/release")
         worker.wait_until_succeeds(f"grep -qx completed {job}/result", timeout=60)
@@ -187,14 +207,31 @@ pkgs.testers.runNixOSTest {
 
     with subtest("queued store paths survive garbage collection until the job ends"):
         payload = worker.succeed("echo hello > /tmp/payload && nix-store --add /tmp/payload").strip()
-        worker.succeed("systemctl stop compute-queue.path")
-        held = worker.succeed(
-            f"runuser -u tester -- compute submit --no-checkpoint -- cat {payload}"
-        ).strip()
+        as_tester("compute pause")
+        held = as_tester(f"compute submit --no-checkpoint -- cat {payload}").strip()
         worker.fail(f"nix-store --delete {payload}")
-        worker.succeed("systemctl start compute-queue.path")
+        as_tester("compute resume")
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{held}/result", timeout=60)
         t.assertEqual(worker.succeed(f"cat {queue}/{held}/log"), "hello\n")
         worker.succeed(f"nix-store --delete {payload}")
+
+    with subtest("cancelling stops a checkpointed job and its coordinator"):
+        port = "/run/compute/compute-queue/port"
+        running = as_tester("compute submit -- sleep 600").strip()
+        worker.wait_until_succeeds(f"test -e {port}", timeout=60)
+        t.assertIn("cancelled", as_tester(f"compute cancel {running}"))
+        worker.wait_until_fails("pgrep -u tester -f 'dmtcp_coordinator|sleep 600'", timeout=30)
+
+    with subtest("cancelling a paused job finishes it without resuming"):
+        stopped = as_tester("compute submit -- sleep 600").strip()
+        worker.wait_until_succeeds(f"test -e {port}", timeout=60)
+        as_tester("compute pause")
+        worker.wait_until_succeeds(
+            f"grep -q 'paused after a checkpoint' {queue}/{stopped}/log", timeout=90
+        )
+        t.assertIn("cancelled", as_tester(f"compute cancel {stopped}"))
+        as_tester("compute resume")
+        worker.wait_until_fails("systemctl is-active compute-queue.service", timeout=30)
+        worker.fail("pgrep -u tester -f 'sleep 600'")
   '';
 }

@@ -21,7 +21,10 @@ practical and ordinary commands such as `compute status` over SSH.
 - src/queue.rs owns a persistent, serial queue per host. A systemd path unit
   watches pending links. Publish results before unlinking. Keep uncheckpointed
   jobs from replaying after an interruption. The queue runs trusted commands
-  as the configured login user.
+  as the configured login user. Pause and cancel are marker files, so they
+  need no systemd privileges. src/supervise.rs makes the drain a child
+  subreaper so that they reach daemonized processes such as DMTCP's
+  coordinator.
 - src/main.rs launches or resumes single-process DMTCP jobs. DMTCP syncs
   compressed images, but compute must sync its own job metadata before
   launch. src/shutdown.rs requests a fresh image before planned stops.
@@ -79,9 +82,8 @@ sibling dotfiles input.
   the real hosts remain unverified. The VM test covers systemd stops,
   crashes and reboots on a single machine.
 - While jobs are pending, compute-queue.path restarts a stopped worker.
-  Stop the path unit first to pause the queue.
-- Next, consider cancellation, a pause
-  command, machine selection, and later optional CUDA/CRIU experiments.
+  A paused drain therefore waits rather than exiting.
+- Next, consider machine selection, and later optional CUDA/CRIU experiments.
   GPU recovery is unimplemented. Coordinate any real suspend, reboot or
   deployment with the user.
 

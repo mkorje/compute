@@ -3,6 +3,7 @@ mod queue;
 mod roots;
 mod shutdown;
 mod snapshot;
+mod supervise;
 mod transfer;
 mod wake;
 
@@ -25,6 +26,8 @@ const HELP: &str = "Usage:
   compute [--host SSH_ALIAS|local] status [NAME]
   compute [--host SSH_ALIAS|local] start NAME
   compute [--host SSH_ALIAS|local] logs NAME
+  compute [--host SSH_ALIAS|local] cancel ID
+  compute [--host SSH_ALIAS|local] pause|resume
 
 Runs a single CPU process in the foreground at nice 19.
 Checkpoints every 3600 seconds by default. Use a fresh name for each run.";

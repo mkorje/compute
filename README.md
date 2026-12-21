@@ -81,6 +81,7 @@ submit trusted code. The queue is separate from declared jobs.
 id=$(compute --host meness submit --interval 300 -- python3 /srv/simulation.py)
 compute --host meness status
 compute --host meness logs "$id"
+compute --host meness cancel "$id"
 compute --host meness submit --no-checkpoint -- ffmpeg -i /srv/input.mp4 output.mkv
 ```
 
@@ -90,14 +91,27 @@ holds relative outputs. The service sees the home directory read-only.
 Standard input is closed. Logs combine stdout and stderr.
 
 A systemd path unit activates the worker when jobs arrive and after boot.
-It runs one queued job at a time. While jobs are pending, the path unit
-restarts a stopped worker. To pause the queue, stop both units with
-`systemctl stop compute-queue.path compute-queue.service`. Start the
-path unit to resume. Checkpointing defaults to once an hour.
+It runs one queued job at a time. Checkpointing defaults to once an hour.
 An interruption before the first checkpoint can leave the job failed.
 `--no-checkpoint` runs without DMTCP and marks interrupted commands instead
 of replaying them. If SSH disconnects before an ID comes back, check status
 before resubmitting. Completed job directories remain until manually removed.
+
+### Pause and cancel
+
+Run `compute pause` to free the worker and `compute resume` to continue.
+A paused worker requests a new checkpoint from a running checkpointed job,
+then stops it, releasing its memory. Other jobs, or one whose checkpoint
+fails, stay suspended in memory. The pause persists across reboots, and
+no queued job starts until you resume. Stopping compute-queue.service is
+not a pause: while jobs are pending, its path unit starts it again.
+
+`compute cancel ID` stops a queued or running job and records it as
+cancelled. Processes the job started, including daemons, are killed. The
+working tree remains for `compute fetch`. Declared jobs are removed from
+the configuration instead.
+
+### Inputs and outputs
 
 To copy a local directory to the worker and retrieve the working tree:
 

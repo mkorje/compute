@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-fn runtime() -> Option<PathBuf> {
+pub fn runtime() -> Option<PathBuf> {
     env::var_os("COMPUTE_RUNTIME").map(PathBuf::from)
 }
 
@@ -46,9 +46,15 @@ fn image(dir: &Path) -> std::io::Result<Option<(PathBuf, u64)>> {
     Ok(None)
 }
 
+/// ExecStop: keep the drain from starting more work, then save the running job.
 pub fn checkpoint() -> Result<(), Box<dyn Error>> {
     let runtime = runtime().ok_or("missing worker runtime directory")?;
     File::create(runtime.join("stopping"))?;
+    request(&runtime)
+}
+
+/// Request a checkpoint from the job registered in RUNTIME and wait until it is published.
+pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
     let port_file = runtime.join("port");
     if !port_file.exists() {
         return Ok(());

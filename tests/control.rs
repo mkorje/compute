@@ -1,0 +1,128 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+struct Queue(PathBuf);
+
+impl Queue {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("compute-{name}-{}", std::process::id()));
+        fs::create_dir_all(root.join("pending")).unwrap();
+        Self(root)
+    }
+
+    fn compute(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_compute"));
+        cmd.env("COMPUTE_QUEUE_DIR", &self.0)
+            .env("COMPUTE_HOST", "local")
+            .env_remove("COMPUTE_RUNTIME")
+            .args(args);
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let output = self.compute(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        output
+    }
+
+    fn submit(&self, args: &[&str]) -> (String, PathBuf) {
+        let output = self.run(&[&["submit"], args].concat());
+        let id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        let dir = self.0.join(&id);
+        (id, dir)
+    }
+
+    fn drain(&self) -> Child {
+        self.compute(&["queue-drain"]).spawn().unwrap()
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn wait_for(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(50));
+    }
+}
+
+fn exits(mut drain: Child) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = drain.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for the drain");
+        sleep(Duration::from_millis(50));
+    };
+    assert!(status.success());
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+#[test]
+fn cancel_stops_the_whole_job_and_skips_queued_work() {
+    let queue = Queue::new("cancel");
+    // The inner shell exits at once and leaves an orphan for the drain to adopt.
+    let script = "sh -c '(sleep 2; touch escaped) &'; touch started; sleep 30";
+    let (running, running_dir) = queue.submit(&["--no-checkpoint", "--", "sh", "-c", script]);
+    let (queued, queued_dir) = queue.submit(&["--no-checkpoint", "--", "touch", "ran"]);
+    let drain = queue.drain();
+    wait_for("the job to start", || {
+        running_dir.join("work/started").exists()
+    });
+
+    let output = queue.run(&["cancel", &queued]);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("cancelled"));
+    queue.run(&["cancel", &running]);
+    assert_eq!(read(&running_dir.join("result")), "cancelled");
+    exits(drain);
+    sleep(Duration::from_secs(3));
+    assert!(!running_dir.join("work/escaped").exists());
+    assert_eq!(read(&queued_dir.join("result")), "cancelled");
+    assert!(!queued_dir.join("work/ran").exists());
+    assert!(
+        !queue
+            .compute(&["cancel", &running])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn pause_suspends_a_job_without_checkpoints_until_resumed() {
+    let queue = Queue::new("pause");
+    let script = "for i in $(seq 40); do echo $i >> ticks; sleep 0.05; done";
+    let (id, dir) = queue.submit(&["--no-checkpoint", "--", "sh", "-c", script]);
+    let ticks = || read(&dir.join("work/ticks")).lines().count();
+    let drain = queue.drain();
+    wait_for("progress", || ticks() >= 3);
+
+    queue.run(&["pause"]);
+    wait_for("suspension", || {
+        read(&dir.join("log")).contains("suspended in memory")
+    });
+    let before = ticks();
+    sleep(Duration::from_millis(500));
+    assert_eq!(ticks(), before);
+    let status = String::from_utf8(queue.run(&["status"]).stdout).unwrap();
+    assert!(status.starts_with("Queue paused\n"), "{status}");
+    assert!(status.contains(&format!("{id}  paused")), "{status}");
+
+    queue.run(&["resume"]);
+    exits(drain);
+    assert_eq!(read(&dir.join("result")), "completed");
+    assert_eq!(ticks(), 40);
+    assert!(read(&dir.join("log")).ends_with("compute: resumed\n"));
+}
