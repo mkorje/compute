@@ -28,6 +28,7 @@
           ];
         };
         cargoLock.lockFile = ./Cargo.lock;
+        nativeCheckInputs = [ pkgs.rsync ];
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postInstall = ''
           wrapProgram $out/bin/compute \
@@ -37,6 +38,7 @@
                 pkgs.dmtcp
                 pkgs.gzip
                 pkgs.openssh
+                pkgs.rsync
               ]
             }
         '';
@@ -50,6 +52,7 @@
           clippy
           rust-analyzer
           dmtcp
+          rsync
           nixfmt
         ];
       };

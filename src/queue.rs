@@ -11,10 +11,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn root() -> PathBuf {
+pub const DEFAULT_ROOT: &str = "/var/lib/compute-queue";
+
+pub fn root() -> PathBuf {
     env::var_os("COMPUTE_QUEUE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/compute-queue"))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT))
 }
 
 pub fn is_id(name: &str) -> bool {
@@ -64,7 +66,7 @@ pub fn submit(args: &[OsString]) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-pub fn receive() -> Result<()> {
+pub fn receive(upload: Option<&str>) -> Result<()> {
     let mut data = Vec::new();
     let mut input = io::stdin().lock();
     let mut header = [0; 8];
@@ -73,10 +75,10 @@ pub fn receive() -> Result<()> {
     if data.len() as u64 != u64::from_be_bytes(header) {
         return Err("truncated submission".into());
     }
-    enqueue(&data)
+    enqueue(&data, upload)
 }
 
-pub fn enqueue(data: &[u8]) -> Result<()> {
+pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<()> {
     decode(data)?;
     let root = root();
     let pending = root.join("pending");
@@ -91,7 +93,18 @@ pub fn enqueue(data: &[u8]) -> Result<()> {
     );
     let dir = root.join(&id);
     fs::create_dir(&dir)?;
-    fs::create_dir(dir.join("work"))?;
+    if let Some(token) = upload {
+        if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid upload token".into());
+        }
+        let source = root.join(format!(".upload-{token}"));
+        if !source.symlink_metadata()?.is_dir() {
+            return Err("missing upload directory".into());
+        }
+        fs::rename(source, dir.join("work"))?;
+    } else {
+        fs::create_dir(dir.join("work"))?;
+    }
     publish(&dir, "command", data)?;
     File::open(root)?.sync_all()?;
     fs::hard_link(dir.join("command"), pending.join(&id))?;

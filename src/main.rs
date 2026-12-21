@@ -1,5 +1,6 @@
 mod client;
 mod queue;
+mod transfer;
 
 use std::env;
 use std::error::Error;
@@ -14,7 +15,8 @@ use std::process::{Command, ExitCode};
 const HELP: &str = "Usage:
   compute local run NAME [--interval SECONDS] -- COMMAND [ARG...]
   compute local resume NAME
-  compute [--host SSH_ALIAS|local] submit [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
+  compute [--host SSH_ALIAS|local] submit [--input DIR] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
+  compute [--host SSH_ALIAS|local] fetch ID NEW_DIR
   compute [--host SSH_ALIAS|local] status [NAME]
   compute [--host SSH_ALIAS|local] start NAME
   compute [--host SSH_ALIAS|local] logs NAME
@@ -55,7 +57,12 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-receive" {
-        queue::receive()?;
+        queue::receive(None)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "queue-import" {
+        let token = args.next().ok_or(HELP)?;
+        queue::receive(Some(token.to_str().ok_or(HELP)?))?;
         return Ok(ExitCode::SUCCESS);
     }
     if first != "local" {

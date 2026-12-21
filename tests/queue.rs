@@ -63,5 +63,29 @@ fn queue_preserves_arguments_and_never_replays_finished_or_interrupted_commands(
             .starts_with("interrupted")
     );
     assert_eq!(fs::read_dir(root.join("pending")).unwrap().count(), 0);
+    let input = root.join("my project");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("source file"), b"abc").unwrap();
+    let submission = compute()
+        .args(["submit", "--input"])
+        .arg(&input)
+        .args(["--no-checkpoint", "--", "cp", "source file", "output"])
+        .output()
+        .unwrap();
+    assert!(submission.status.success());
+    let id = String::from_utf8(submission.stdout).unwrap();
+    assert!(compute().arg("queue-drain").status().unwrap().success());
+    let output = root.join("results");
+    let fetch = || {
+        compute()
+            .args(["fetch", id.trim()])
+            .arg(&output)
+            .output()
+            .unwrap()
+            .status
+    };
+    assert!(fetch().success());
+    assert_eq!(fs::read(output.join("output")).unwrap(), b"abc");
+    assert!(!fetch().success());
     fs::remove_dir_all(root).unwrap();
 }

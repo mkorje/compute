@@ -125,7 +125,7 @@ in
       group = "compute";
     };
     environment.etc."compute/jobs".text = lib.concatStringsSep "\n" (builtins.attrNames cfg.jobs);
-    environment.systemPackages = [ cfg.package ];
+    environment.systemPackages = [ cfg.package ] ++ lib.optional hasQueue pkgs.rsync;
     systemd.slices.batch.sliceConfig = {
       CPUWeight = "idle";
       IOWeight = 1;

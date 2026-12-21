@@ -1,0 +1,63 @@
+use crate::queue;
+use std::error::Error;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+use std::process::Command;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+fn location(host: Option<&OsStr>, path: &str) -> Result<OsString> {
+    let Some(host) = host else {
+        return Ok(queue::root().join(path).into_os_string());
+    };
+    let host = host.to_str().ok_or("invalid SSH alias")?;
+    if host.is_empty() || host.starts_with('-') || host.contains([':', '/', ' ']) {
+        return Err("use an SSH alias for file transfers".into());
+    }
+    Ok(format!("{host}:{}/{path}", queue::DEFAULT_ROOT).into())
+}
+
+fn copy(source: &OsStr, destination: &OsStr) -> Result<()> {
+    let status = Command::new("rsync")
+        .args(["-rltp", "--safe-links", "--chmod=Du+rwx", "--fsync", "--"])
+        .arg(source)
+        .arg(destination)
+        .status()?;
+    if !status.success() {
+        return Err(format!("rsync failed ({status})").into());
+    }
+    Ok(())
+}
+
+pub fn stage(host: Option<&OsStr>, input: &Path) -> Result<String> {
+    let input = input.canonicalize()?;
+    if !input.is_dir() {
+        return Err("input must be a directory".into());
+    }
+    if host.is_none() && queue::root().canonicalize()?.starts_with(&input) {
+        return Err("input directory contains the worker queue".into());
+    }
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let token = format!("{:032x}", u128::from_be_bytes(bytes));
+    let dest = location(host, &format!(".upload-{token}"))?;
+    let mut source = input.into_os_string();
+    source.push("/");
+    copy(&source, &dest)?;
+    Ok(token)
+}
+
+pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path) -> Result<()> {
+    if !queue::is_id(id) {
+        return Err("expected a queue job ID".into());
+    }
+    let source = location(host, &format!("{id}/work/"))?;
+    fs::create_dir(destination)?;
+    let dest = destination.canonicalize()?;
+    if host.is_none() && dest.starts_with(queue::root().join(id).join("work")) {
+        return Err("destination is inside the source directory".into());
+    }
+    copy(&source, dest.as_os_str())
+}

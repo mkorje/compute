@@ -1,4 +1,4 @@
-use crate::queue;
+use crate::{queue, transfer};
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
@@ -21,18 +21,33 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     };
     let action = args.first().and_then(|s| s.to_str()).ok_or(HELP)?;
     let remote = host.filter(|host| host != "local");
+    if action == "fetch" && args.len() == 3 {
+        return transfer::fetch(
+            remote.as_deref(),
+            args[1].to_str().ok_or(HELP)?,
+            args[2].as_ref(),
+        );
+    }
     if action == "submit" {
-        let data = queue::submit(&args[1..])?;
-        let Some(host) = remote else {
-            return queue::enqueue(&data);
+        let (input, options) = match &args[1..] {
+            [flag, path, rest @ ..] if flag == "--input" => (Some(path), rest),
+            rest => (None, rest),
         };
-        let mut ssh = Command::new("ssh")
-            .arg("-T")
-            .arg("--")
-            .arg(host)
-            .args(["compute", "queue-receive"])
-            .stdin(Stdio::piped())
-            .spawn()?;
+        let data = queue::submit(options)?;
+        let upload = input
+            .map(|path| transfer::stage(remote.as_deref(), path.as_ref()))
+            .transpose()?;
+        let Some(host) = remote else {
+            return queue::enqueue(&data, upload.as_deref());
+        };
+        let mut ssh = Command::new("ssh");
+        ssh.arg("-T").arg("--").arg(host).arg("compute");
+        if let Some(token) = upload {
+            ssh.arg("queue-import").arg(token);
+        } else {
+            ssh.arg("queue-receive");
+        }
+        let mut ssh = ssh.stdin(Stdio::piped()).spawn()?;
         let mut stdin = ssh.stdin.take().unwrap();
         let sent = stdin
             .write_all(&(data.len() as u64).to_be_bytes())

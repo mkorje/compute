@@ -81,8 +81,7 @@ compute --host meness submit --no-checkpoint -- ffmpeg -i /srv/input.mp4 output.
 ```
 
 Install the executable on the worker's system PATH or use an absolute path.
-Arguments are transferred over SSH as data. Input files must already be on
-the worker. Each job starts in `/var/lib/compute-queue/ID/work`, which also
+Arguments are transferred over SSH as data. Use worker files or stage inputs with `--input`. Each job starts in `/var/lib/compute-queue/ID/work`, which also
 holds relative outputs. The service sees the home directory read-only.
 Standard input is closed. Logs combine stdout and stderr.
 
@@ -92,6 +91,22 @@ An interruption before the first checkpoint can leave the job failed.
 `--no-checkpoint` runs without DMTCP and marks interrupted commands instead
 of replaying them. If SSH disconnects before an ID comes back, check status
 before resubmitting. Completed job directories remain until manually removed.
+
+To copy a local directory to the worker and retrieve the working tree:
+
+```sh
+id=$(compute submit --input ./project --interval 300 -- python3 simulate.py)
+compute status "$id"
+# Once the job completes, choose a new destination.
+compute fetch "$id" ./results
+```
+
+Place `--input DIR` first. The transfer includes hidden files and executable
+permissions. Use a directory containing only what you intend to send. Rsync
+skips links that point outside the tree. A failed transfer can leave a partial
+`.upload-*` directory on the worker or an incomplete local destination.
+The worker queues a job only after rsync succeeds. Fetch copies the entire
+working tree at the time of the request, including inputs.
 
 ## Remote management
 
