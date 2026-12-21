@@ -87,25 +87,7 @@ pub fn resolve(
         _ => {}
     }
     if let Some(host) = remote {
-        let alias = host.to_str().ok_or("expected SSH alias")?;
-        if alias.is_empty()
-            || alias.starts_with('-')
-            || !alias
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b))
-        {
-            return Err("use an SSH alias for Nix transfers".into());
-        }
-        if !nix("copy")
-            .arg("--to")
-            .arg(format!("ssh-ng://{alias}"))
-            .arg(&path)
-            .stdout(Stdio::null())
-            .status()?
-            .success()
-        {
-            return Err("Nix closure transfer failed, check SSH and worker store trust".into());
-        }
+        copy(host.to_str().ok_or("expected SSH alias")?, &path)?;
     }
     Ok((root, format!("{kind}={}", path.display())))
 }
@@ -162,4 +144,27 @@ pub fn wrap(dir: &Path, env: &str, args: &mut Vec<OsString>) {
             value,
         ],
     );
+}
+
+pub fn copy(host: &str, path: &Path) -> Result<()> {
+    let alias = host;
+    if alias.is_empty()
+        || alias.starts_with('-')
+        || !alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b))
+    {
+        return Err("use an SSH alias for Nix transfers".into());
+    }
+    if !nix("copy")
+        .arg("--to")
+        .arg(format!("ssh-ng://{alias}"))
+        .arg(path)
+        .stdout(Stdio::null())
+        .status()?
+        .success()
+    {
+        return Err("Nix closure transfer failed, check SSH and worker store trust".into());
+    }
+    Ok(())
 }

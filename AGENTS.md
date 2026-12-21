@@ -66,6 +66,18 @@ practical and ordinary commands such as `compute status` over SSH.
   via ssh-ng, then registers roots on the worker. Keep Bash and DMTCP on
   the same nixpkgs pin. Remote store trust is separate from SSH login.
 
+- src/jobs.rs owns job controls, metrics and retention. Retry reuses
+  the working tree. tests/control.rs covers local scheduling and controls.
+- src/scheduler.rs handles optional store-and-forward dispatch. Route
+  markers stay off the local pending list until local handoff. Never
+  reassign a job with an assignment record or a local pending link.
+  A lost receipt requires investigation. The SSH VM covers loss of
+  connectivity before and after dispatch and central result collection.
+- During development the live desktop had no /etc/compute configuration
+  and meness rejected noninteractive hardware-key authentication. Signing
+  and offline activation were verified in VMs only. No deployment or
+  key provisioning on real hosts has been performed.
+
 ## Development and verification
 
 Use `nix develop` or the existing direnv setup. Keep nixos-unstable locked.

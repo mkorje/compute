@@ -198,6 +198,19 @@ pub fn state(dir: &Path) -> String {
     if dir.join("paused").exists() || queue::paused(&queue::root()) {
         return "paused".into();
     }
+    if dir.join("route").exists() {
+        let assigned = read(dir, "assigned");
+        return match assigned.split_once(' ') {
+            Some((h, _)) => format!("assigned to {h} ({})", read(dir, "progress")),
+            None => format!(
+                "waiting for {}",
+                read(dir, "route")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("worker")
+            ),
+        };
+    }
     if dir.join("started").exists() {
         "running / recovering"
     } else {
@@ -291,6 +304,8 @@ pub fn clean(age: &str) -> Result<()> {
         if let Ok(result) = d.join("result").metadata()
             && result.modified()?.elapsed().is_ok_and(|t| t >= age)
             && !root.join("pending").join(&id).exists()
+            && !d.join("route").exists()
+            && (!d.join("delivery").exists() || d.join("collected").exists())
             && !d.is_symlink()
         {
             let lock = File::open(&d)?;
@@ -368,6 +383,17 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
     }
     if d.join("result").exists() {
         return Err("job already finished".into());
+    }
+    let _route_lock = if d.join("route").exists() {
+        let lock = File::open(&d)?;
+        lock.try_lock()
+            .map_err(|_| "dispatch in progress, check the assignment first")?;
+        Some(lock)
+    } else {
+        None
+    };
+    if d.join("assigned").exists() {
+        return Err("control the assigned job directly on its worker".into());
     }
     match action {
         "pause" => publish(&d, "paused", b"")?,

@@ -20,6 +20,11 @@ in
         Use auto to submit to the least busy of hosts and show all of them.
       '';
     };
+    scheduler = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Default scheduler SSH alias for --wake and --wait-for-host.";
+    };
     hosts = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -40,6 +45,7 @@ in
     home.packages = [ compute.packages.${pkgs.stdenv.hostPlatform.system}.default ];
     home.sessionVariables =
       lib.optionalAttrs (cfg.host != null) { COMPUTE_HOST = cfg.host; }
+      // lib.optionalAttrs (cfg.scheduler != null) { COMPUTE_SCHEDULER = cfg.scheduler; }
       // lib.optionalAttrs (cfg.hosts != [ ]) { COMPUTE_HOSTS = lib.concatStringsSep " " cfg.hosts; };
   };
 }

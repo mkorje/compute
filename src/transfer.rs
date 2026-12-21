@@ -61,3 +61,48 @@ pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path) -> Result<()> {
     }
     copy(&source, dest.as_os_str())
 }
+
+pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
+    let source = location(Some(host.as_ref()), &format!("{id}/"))?;
+    let status = Command::new("rsync")
+        .args([
+            "-rltp",
+            "--safe-links",
+            "--fsync",
+            "--include=log",
+            "--include=result",
+            "--include=exit",
+            "--include=runtime_ms",
+            "--include=cpu_us",
+            "--include=peak_bytes",
+            "--include=restores",
+            "--include=retries",
+            "--exclude=*",
+            "--",
+        ])
+        .arg(&source)
+        .arg(dir.join("received"))
+        .status()?;
+    if !status.success() {
+        return Err("failed to collect job metadata".into());
+    }
+    for item in fs::read_dir(dir.join("received"))? {
+        let item = item?;
+        if item.file_name() != "result" {
+            queue::publish(
+                dir,
+                item.file_name().to_str().ok_or("invalid filename")?,
+                &fs::read(item.path())?,
+            )?;
+        }
+    }
+    queue::publish(
+        dir,
+        "received-result",
+        &fs::read(dir.join("received/result"))?,
+    )?;
+    copy(
+        &location(Some(host.as_ref()), &format!("{id}/work/"))?,
+        dir.join("returned").as_os_str(),
+    )
+}

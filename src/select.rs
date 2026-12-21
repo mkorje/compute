@@ -249,6 +249,14 @@ pub fn nodes() -> Result<()> {
     Ok(())
 }
 
+pub fn schedule(job: &Submission, hosts: &[String]) -> Option<String> {
+    let candidates: Vec<_> = hosts
+        .iter()
+        .map(|host| (host.clone(), probe(host).filter(|l| l.fits(job).is_ok())))
+        .collect();
+    choose(&candidates).map(str::to_owned)
+}
+
 pub fn auto(job: &Submission) -> Result<String> {
     let mut candidates = candidates()?;
     for (host, load) in &mut candidates {

@@ -100,6 +100,8 @@ pub fn decode(data: &[u8]) -> Result<Submission> {
 pub struct Options {
     pub job: Submission,
     pub input: Option<OsString>,
+    pub scheduler: Option<OsString>,
+    pub wake: bool,
     pub host: Option<OsString>,
     pub nix: Option<(String, OsString)>,
 }
@@ -116,6 +118,9 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
     };
     let mut nix = None;
     let mut input = None;
+    let mut scheduler = None;
+    let mut wait = false;
+    let mut wake = false;
     let mut host = None;
     loop {
         let flag = args.next().and_then(|a| a.to_str()).ok_or(crate::HELP)?;
@@ -131,6 +136,9 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
             }
             "--gpu" => job.request.gpu = true,
             "--input" if input.is_none() => input = Some(value()?.clone()),
+            "--scheduler" if scheduler.is_none() => scheduler = Some(value()?.clone()),
+            "--wait-for-host" => wait = true,
+            "--wake" => wake = true,
             "--host" if host.is_none() => host = Some(value()?.clone()),
             "--no-checkpoint" => job.interval = 0,
             "--checkpoint" if value()? == "auto" => {}
@@ -154,7 +162,15 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
     } else if job.interval == 0 && job.criu {
         return Err("CRIU jobs need checkpoints".into());
     }
+    if (wait || wake) && scheduler.is_none() {
+        scheduler = Some(
+            env::var_os("COMPUTE_SCHEDULER")
+                .ok_or("set COMPUTE_SCHEDULER or use --scheduler HOST for offline submission")?,
+        );
+    }
     Ok(Options {
+        scheduler,
+        wake,
         job,
         input,
         host,
@@ -184,7 +200,7 @@ impl Submission {
     }
 }
 
-pub fn receive(upload: Option<&str>) -> Result<()> {
+pub fn payload() -> Result<Vec<u8>> {
     let mut data = Vec::new();
     let mut input = io::stdin().lock();
     let mut header = [0; 8];
@@ -193,13 +209,27 @@ pub fn receive(upload: Option<&str>) -> Result<()> {
     if data.len() as u64 != u64::from_be_bytes(header) {
         return Err("truncated submission".into());
     }
-    println!("{}", enqueue(&data, upload)?);
+    Ok(data)
+}
+pub fn receive(upload: Option<&str>) -> Result<()> {
+    println!("{}", enqueue(&payload()?, upload)?);
     Ok(())
 }
 
 pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<String> {
+    store(data, upload, None, None)
+}
+
+pub fn store(
+    data: &[u8],
+    upload: Option<&str>,
+    route: Option<(&str, bool)>,
+    delivery: Option<&str>,
+) -> Result<String> {
     let job = decode(data)?;
-    crate::select::admit(&job)?;
+    if route.is_none() {
+        crate::select::admit(&job)?;
+    }
     let args = job.args;
     let root = root();
     let pending = root.join("pending");
@@ -212,6 +242,7 @@ pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<String> {
         "q-{:020}",
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     );
+    let id = delivery.map_or(id, str::to_owned);
     let dir = root.join(&id);
     fs::create_dir(&dir)?;
     if let Some(token) = upload {
@@ -250,6 +281,17 @@ pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<String> {
     )?;
     publish(&dir, "command", data)?;
     File::open(root)?.sync_all()?;
+    if let Some((target, wake)) = route {
+        publish(
+            &dir,
+            "route",
+            format!("{target} {}", u8::from(wake)).as_bytes(),
+        )?;
+        return Ok(id);
+    }
+    if delivery.is_some() {
+        publish(&dir, "delivery", upload.ok_or("expected input")?.as_bytes())?;
+    }
     fs::hard_link(dir.join("command"), pending.join(&id))?;
     lock.sync_all()?;
     Ok(id)
@@ -551,6 +593,9 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
                 }
             }
             Err(std::fs::TryLockError::WouldBlock) => {
+                if !dir.join("cores").exists() {
+                    continue;
+                }
                 if r.cpus == 0 || r.memory == 0 {
                     return Ok(None);
                 }
@@ -585,7 +630,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         {
             continue;
         }
-        if r.memory > memory {
+        if r.memory > memory || r.cpus > cores.len() {
             continue;
         }
         let dir = root.join(&id);
@@ -647,7 +692,7 @@ pub fn drain() -> Result<()> {
                     crate::roots::release(&state.join("jobs/task"))?;
                     fs::rename(&state, dir.join(format!("failed-{retries}")))?;
                 }
-                for name in ["started", "was_started", "exit", "checkpoint"] {
+                for name in ["started", "exit", "checkpoint"] {
                     let _ = fs::remove_file(dir.join(name));
                 }
                 note(
@@ -670,6 +715,21 @@ pub fn cancel(id: &str) -> Result<()> {
     }
     if dir.join("result").exists() {
         return Err("job already finished".into());
+    }
+    if dir.join("route").exists() {
+        let lock = File::open(&dir)?;
+        lock.try_lock()
+            .map_err(|_| "dispatch in progress, check status before cancelling")?;
+        if dir.join("assigned").exists() {
+            return Err("cancel the assigned job directly on its worker".into());
+        }
+        if dir.join("route").exists() {
+            publish(&dir, "result", b"cancelled")?;
+            fs::remove_file(dir.join("route"))?;
+            crate::roots::release(&dir)?;
+            println!("{id}  cancelled");
+            return Ok(());
+        }
     }
     publish(&dir, "cancel", b"")?;
     {
@@ -744,6 +804,8 @@ pub fn status(name: Option<&str>) -> Result<()> {
         let dir = root.join(&id);
         let result = if dir.join("result").exists() {
             fs::read_to_string(dir.join("result"))?
+        } else if dir.join("route").exists() {
+            crate::jobs::state(&dir)
         } else if root.join("pending").join(&id).exists() {
             if dir.join("cancel").exists() {
                 "cancelling"

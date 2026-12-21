@@ -23,7 +23,8 @@ in
 pkgs.testers.runNixOSTest {
   name = "compute-ssh";
   nodes = {
-    worker1 = worker // {
+    worker1 = pkgs.lib.recursiveUpdate worker {
+      services.compute.scheduler.workers = [ "local" ];
       virtualisation.cores = 1;
     };
     worker2 = pkgs.lib.recursiveUpdate worker {
@@ -34,6 +35,15 @@ pkgs.testers.runNixOSTest {
       imports = [ module ];
       services.compute = {
         enable = true;
+        queue.user = "alice";
+        scheduler.workers = [
+          "worker1"
+          "worker2"
+        ];
+        wakeTargets.worker2 = {
+          mac = "02:00:00:00:00:02";
+          broadcast = "255.255.255.255";
+        };
         signingKeyFile = "/run/compute-signing-key";
       };
       virtualisation.additionalPaths = [ demo ];
@@ -104,6 +114,13 @@ pkgs.testers.runNixOSTest {
         worker1.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=60)
         t.assertEqual("a b", worker1.succeed(f"cat {queue}/{job}/work/answer").strip())
 
+    with subtest("submit to a remote scheduler for its local worker"):
+        remote = alice("compute submit --scheduler worker1 --host local --no-checkpoint -- echo queued").strip()
+        t.assertTrue(remote.startswith("worker1:q-"), remote)
+        worker1.succeed("systemctl start compute-dispatch.service")
+        worker1.wait_until_succeeds(f"grep -qx completed {queue}/{job_id(remote)}/result", timeout=30)
+        t.assertEqual("queued", alice(f"compute logs {remote}").strip())
+
     with subtest("the client daemon signs a new shell profile for offline activation"):
         flake = """
         { outputs = {self}: {
@@ -158,6 +175,31 @@ pkgs.testers.runNixOSTest {
         chosen = alice(f"{hosts} compute --host auto submit --no-checkpoint -- true").strip()
         t.assertTrue(chosen.startswith("worker1:q-"), chosen)
         alice("compute --host worker2 resume")
+
+    with subtest("a durable scheduler waits for an offline worker and collects once"):
+        client.succeed("systemctl stop compute-dispatch.timer compute-dispatch.service")
+        worker2.succeed("systemctl stop sshd.service")
+        named = alice(
+            "compute submit --scheduler local --host worker2 --wake --wait-for-host --input project "
+            "--no-checkpoint -- sh -c 'echo once >> runs; cat input; sleep 3'"
+        ).strip()
+        held = job_id(named)
+        tick = "systemctl start compute-dispatch.service"
+        client.succeed(tick, f"test ! -e {queue}/{held}/assigned", f"test -e {queue}/{held}/wake")
+        client.succeed("journalctl -u compute-dispatch.service | grep -F 'Sent Wake-on-LAN packet for worker2'")
+        t.assertIn("waiting for worker2", alice(f"compute status {named}"))
+        worker2.succeed("systemctl start sshd.service")
+        client.succeed(tick, f"test -e {queue}/{held}/assigned")
+        worker2.succeed("systemctl stop sshd.service")
+        client.succeed(tick, f"test ! -e {queue}/{held}/result")
+        worker1.fail(f"test -e {queue}/{held}/started")
+        worker2.succeed("systemctl start sshd.service")
+        worker2.wait_until_succeeds(f"test -e {queue}/{held}/result", timeout=30)
+        client.succeed(tick, tick, f"grep -qx completed {queue}/{held}/result")
+        t.assertEqual("data", alice(f"compute logs {named}").strip())
+        alice(f"compute fetch {named} collected")
+        t.assertEqual("once", alice("cat collected/runs").strip())
+        worker2.succeed(f"test -e {queue}/{held}/collected")
 
     with subtest("unreachable workers are skipped and reported"):
         worker2.succeed("systemctl stop sshd.service")

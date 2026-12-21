@@ -24,7 +24,7 @@ Use disposable or replay-safe outputs. A restore can repeat writes, and
 files are not rolled back. The foreground wrapper holds an advisory lock.
 If the wrapper alone dies, check the process has stopped before resuming.
 This prototype supports one checkpoint image per job. Only queued jobs
-submitted with `--criu` keep GPU state. See GPU jobs and CRIU below.
+submitted with `--gpu` and CRIU keep GPU state. See GPU jobs and CRIU below.
 
 ## NixOS worker
 
@@ -91,11 +91,11 @@ holds relative outputs. The service sees the home directory read-only.
 Standard input is closed. Logs combine stdout and stderr.
 
 A systemd path unit activates the worker when jobs arrive and after boot.
-It runs one queued job at a time. Checkpointing defaults to once an hour.
+The default configuration runs one queued CPU job at a time. Checkpointing defaults to once an hour.
 An interruption before the first checkpoint can leave the job failed.
 `--no-checkpoint` runs without DMTCP and marks interrupted commands instead
 of replaying them. If SSH disconnects before an ID comes back, check status
-before resubmitting. Completed job directories remain until manually removed.
+before resubmitting. Keep completed directories or configure retention below.
 
 ### Resource requests
 
@@ -274,7 +274,7 @@ compute submit --gpu --criu --interval 1800 -- python3 train.py
 ```
 
 `queue.gpu` opens only the NVIDIA device nodes. Leave it off on a worker
-whose GPU serves other things. Jobs submitted with `--no-checkpoint` can use
+whose GPU serves other things. Jobs submitted with `--gpu --no-checkpoint` can use
 the GPU without `queue.criu`.
 
 Before each dump, compute asks the CUDA driver to move the job's GPU memory
@@ -364,6 +364,76 @@ queue publishes its result. Running processes are always protected, but
 paths a stopped job reaches only through environment variables or files
 are not. Name them in the command instead. A declared job keeps its roots
 until it completes. Remove its state directory to release them sooner.
+
+## Optional scheduler
+
+For a laptop that may disconnect, submit to an always-on host. Its queue
+accepts the command, staged files and any Nix environment before returning
+a job ID. It can then dispatch work while the laptop sleeps. Ordinary
+`compute submit` still goes directly to a worker.
+
+For example, on meness, assuming its queue account is admin and it has
+an SSH alias called auseklis, configure the NixOS module as follows.
+
+```nix
+services.compute = {
+  enable = true;
+  queue.user = "admin";
+  scheduler.workers = [ "local" "auseklis" ];
+  # Leave queue.gpu off here to protect Frigate.
+};
+```
+
+Use `local` for meness itself. Persist the queue as described above.
+Configure SSH keys, known hosts and aliases for the service account on
+meness. The timer runs without an interactive session or forwarded agent.
+Choose a credential suitable for unattended use. Only run trusted jobs
+under this account. For Nix submissions, both hops must accept the
+closure's signatures. Use identical compute versions on all hosts.
+
+```sh
+id=$(compute submit --scheduler meness --host auto --input . \
+  --cpus 4 --memory 8G --devshell . -- python experiment.py)
+compute status "$id"
+compute wait "$id"
+compute fetch "$id" ./results
+```
+
+For an explicit worker, set Home Manager's
+`programs.compute.scheduler = "meness";` or export
+`COMPUTE_SCHEDULER=meness`. This default applies only when using
+`--wait-for-host` or `--wake`. Explicit `--scheduler` always enables
+durable scheduling. The target defaults to COMPUTE_HOST or auto.
+
+```sh
+compute submit --host auseklis --wait-for-host --input . -- ./simulation
+compute submit --host auseklis --wake --gpu --input . -- python train.py
+```
+
+The timer runs about 15 seconds after the previous dispatch finishes.
+Automatic placement reconsiders pending work at each pass. Named targets
+wait for that specific machine. If none fits, `--wake` sends magic
+packets for matching configured wake targets, at most every five minutes
+per waiting job. Configure wakeTargets on the scheduler and use the
+same names as its SSH aliases. A magic packet cannot guarantee a wake.
+
+The returned ID names the scheduler. Use it for status, wait, inspection
+and fetching. While waiting, jobs can be paused, reprioritized or cancelled
+there. After assignment, use the worker alias with the same queue ID
+for live logs, checkpoints and cancellation. Logs and results arrive on
+the scheduler at completion. Both machines retain a copy until cleanup.
+
+### Recovery and delivery guarantees
+
+The scheduler records the worker and a delivery identifier before sending
+the command. If the connection drops, it checks that worker for a matching
+receipt. It never submits an uncertain delivery to a second worker.
+A missing receipt can therefore require manual reconciliation. Check
+`compute status`, the worker's queue and `journalctl -u compute-dispatch`
+before retrying. This protects against duplicate dispatch. Program side
+effects can still repeat during a restore or an explicitly enabled retry.
+The worker keeps an uncollected result until the scheduler acknowledges it.
+`compute dispatch` runs one pass locally for testing and diagnosis.
 
 ## Remote management
 

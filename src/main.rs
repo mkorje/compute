@@ -7,6 +7,7 @@ mod pressure;
 mod queue;
 mod resources;
 mod roots;
+mod scheduler;
 mod select;
 mod shutdown;
 mod snapshot;
@@ -31,6 +32,7 @@ const HELP: &str = "Usage:
     [--cpus N] [--memory SIZE] [--threads N] [--gpu] [--vram SIZE] (before --)
     [--devshell FLAKE | --package INSTALLABLE | --flake INSTALLABLE]
     [--name TEXT] [--description TEXT] [--time-limit 2h] [--retries N] [--priority high|normal|low]
+    [--scheduler HOST] [--wait-for-host] [--wake]
   compute [--host HOST] wait|checkpoint|retry|pause|resume ID
   compute [--host HOST] inspect ID [--json]
   compute [--host HOST] logs [-f] ID
@@ -94,6 +96,38 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     if first == "queue-drain" {
         queue::drain()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "dispatch" {
+        scheduler::tick()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "queue-hold" {
+        let target = args.next().ok_or(HELP)?;
+        let wake = args.next().ok_or(HELP)?;
+        let token = args.next();
+        println!(
+            "{}",
+            scheduler::hold(
+                &queue::payload()?,
+                token.as_deref().and_then(|s| s.to_str()),
+                target.to_str().ok_or(HELP)?,
+                wake == "1"
+            )?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if matches!(
+        first.to_str(),
+        Some("queue-deliver" | "queue-poll" | "queue-ack")
+    ) {
+        let id = args.next().ok_or(HELP)?;
+        let key = args.next().ok_or(HELP)?;
+        scheduler::worker(
+            first.to_str().unwrap(),
+            id.to_str().ok_or(HELP)?,
+            key.to_str().ok_or(HELP)?,
+        )?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-receive" {

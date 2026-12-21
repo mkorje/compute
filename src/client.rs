@@ -49,14 +49,35 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     if action == "nodes" && args.len() == 1 {
         return select::nodes();
     }
+    let mut route = None;
+    let mut prefix = String::new();
     let submission = if action == "submit" {
         let mut options = queue::submit(&args[1..])?;
         host = options.host.take().or(host);
+        if let Some(hub) = options.scheduler.take() {
+            let hub = hub.into_string().map_err(|_| HELP)?;
+            let target = host
+                .take()
+                .unwrap_or_else(|| "auto".into())
+                .into_string()
+                .map_err(|_| HELP)?;
+            for alias in [&hub, &target] {
+                validate_name(alias)?;
+                if alias.starts_with('-') {
+                    return Err(HELP.into());
+                }
+            }
+            if matches!(hub.as_str(), "auto" | "all") {
+                return Err("name a scheduler".into());
+            }
+            route = Some((target, options.wake));
+            prefix = format!("{hub}:");
+            host = Some(hub.into());
+        }
         Some(options)
     } else {
         None
     };
-    let mut prefix = String::new();
     if host
         .as_ref()
         .is_some_and(|host| host == "auto" || host == "all")
@@ -99,12 +120,22 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             .map(|path| transfer::stage(remote.as_deref(), path.as_ref()))
             .transpose()?;
         let Some(host) = remote else {
-            println!("{prefix}{}", queue::enqueue(&data, upload.as_deref())?);
+            let id = if let Some((target, wake)) = route {
+                crate::scheduler::hold(&data, upload.as_deref(), &target, wake)?
+            } else {
+                queue::enqueue(&data, upload.as_deref())?
+            };
+            println!("{prefix}{id}");
             return Ok(());
         };
         let mut ssh = Command::new("ssh");
         ssh.arg("-T").arg("--").arg(host).arg("compute");
-        if let Some(token) = upload {
+        if let Some((target, wake)) = route {
+            ssh.arg("queue-hold")
+                .arg(target)
+                .arg(if wake { "1" } else { "0" })
+                .args(upload);
+        } else if let Some(token) = upload {
             ssh.arg("queue-import").arg(token);
         } else {
             ssh.arg("queue-receive");

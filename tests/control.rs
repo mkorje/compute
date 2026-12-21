@@ -293,3 +293,51 @@ fn management() {
     q.run(&["clean", "--older-than", "1s"]);
     assert!(!da.exists());
 }
+
+#[test]
+fn durable_local_scheduler() {
+    let q = Queue::new("hub");
+    let hub = |args: &[&str]| {
+        let out = q
+            .compute(args)
+            .env("COMPUTE_WORKERS", "local")
+            .env("COMPUTE_SCHEDULER", "local")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let named = hub(&[
+        "submit",
+        "--host",
+        "auto",
+        "--wait-for-host",
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        "echo once >> runs",
+    ]);
+    let id = named.strip_prefix("local:").unwrap();
+    let dir = q.0.join(id);
+    assert!(dir.join("route").exists());
+    assert!(!q.0.join("pending").join(id).exists());
+    hub(&["pause", &named]);
+    hub(&["dispatch"]);
+    assert!(dir.join("route").exists());
+    hub(&["resume", &named]);
+    hub(&["dispatch"]);
+    hub(&["dispatch"]);
+    exits(q.drain());
+    hub(&["dispatch"]);
+    assert_eq!(read(&dir.join("work/runs")), "once\n");
+    let named = hub(&[
+        "submit",
+        "--scheduler",
+        "local",
+        "--no-checkpoint",
+        "--",
+        "false",
+    ]);
+    assert!(hub(&["cancel", &named]).contains("cancelled"));
+}

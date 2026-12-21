@@ -156,6 +156,15 @@ in
         description = "Seconds of continuous quiet before automatic resume.";
       };
     };
+    scheduler.workers = mkOption {
+      type = types.listOf (types.strMatching "[a-zA-Z0-9_][a-zA-Z0-9_-]*");
+      default = [ ];
+      example = [
+        "local"
+        "auseklis"
+      ];
+      description = "Allowed worker SSH aliases. Nonempty enables a durable scheduler for queue.user.";
+    };
     queue.retention = mkOption {
       type = types.nullOr (types.strMatching "[1-9][0-9]*[smhd]");
       default = null;
@@ -196,6 +205,12 @@ in
     assertions = [
       {
         assertion =
+          cfg.scheduler.workers == [ ]
+          || (hasQueue && lib.all (n: n != "auto" && n != "all") cfg.scheduler.workers);
+        message = "Configure a queue user and concrete worker aliases for the scheduler.";
+      }
+      {
+        assertion =
           !policy.enable
           || (
             hasQueue
@@ -223,6 +238,9 @@ in
       group = "compute";
     };
     environment.etc = {
+      "compute/workers" = lib.mkIf (cfg.scheduler.workers != [ ]) {
+        text = lib.concatStringsSep " " cfg.scheduler.workers;
+      };
       "compute/capacity".text = ''
         gpu=${if cfg.queue.gpu then "1" else "0"}
         criu=${if cfg.queue.criu then "1" else "0"}
@@ -254,6 +272,14 @@ in
         pathConfig.DirectoryNotEmpty = "${queueDir}/pending";
       })
     );
+    systemd.timers.compute-dispatch = lib.mkIf (cfg.scheduler.workers != [ ]) {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "30s";
+        OnUnitInactiveSec = "15s";
+        AccuracySec = "1s";
+      };
+    };
     systemd.services =
       lib.mapAttrs' jobService cfg.jobs
       // lib.optionalAttrs (hasQueue && cfg.queue.retention != null) {
@@ -266,6 +292,31 @@ in
             ProtectSystem = "strict";
             ReadWritePaths = [ queueDir ];
             ProtectHome = true;
+          };
+        };
+      }
+      // lib.optionalAttrs (cfg.scheduler.workers != [ ]) {
+        compute-dispatch = {
+          description = "Dispatch held compute jobs and collect completed work";
+          wants = [ "network-online.target" ];
+          after = [ "network-online.target" ];
+          path = [
+            pkgs.rsync
+            pkgs.openssh
+            config.nix.package
+          ];
+          environment = {
+            RSYNC_RSH = "ssh -o BatchMode=yes -o ConnectTimeout=5";
+            NIX_SSHOPTS = "-o BatchMode=yes -o ConnectTimeout=5";
+          };
+          serviceConfig = {
+            Type = "oneshot";
+            User = queueUser;
+            ExecStart = "${lib.getExe' cfg.package "compute"} dispatch";
+            Nice = 19;
+            IOSchedulingClass = "idle";
+            NoNewPrivileges = true;
+            UMask = "0077";
           };
         };
       }

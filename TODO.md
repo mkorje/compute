@@ -21,7 +21,7 @@ compute submit \
 
 ## Suggested order
 
-The two very-high-priority features are the current focus.
+Sections 1, 3 and 5 have implementations and automated coverage. Section 2 still needs real-host verification.
 
 | Order | Feature | Complexity |
 |---:|---|---|
@@ -46,7 +46,7 @@ compute nodes
 ```
 
 - [x] Probe workers, skip paused and unreachable hosts, prefer shorter queues and lower load per CPU.
-- [x] Run a serial queue per worker under shared idle scheduling and memory limits.
+- [x] Support a single CPU slot by default per worker under shared idle scheduling and memory limits.
 - [x] Carry explicit CPU, RAM, GPU and VRAM requests through submission.
 - [x] Advertise available CPU, memory, GPU policy, free VRAM and checkpoint support.
 - [x] Filter workers before ranking by load. Exclude meness for GPU work when its GPU is reserved for Frigate. Exclude hosts without enough memory for a 32 GiB job.
@@ -159,16 +159,21 @@ flowchart TD
     C -. Results .-> M
 ```
 
-- [ ] Accept work while every eligible worker is offline.
-- [ ] Dispatch when the requested machine becomes available, even if the submitting laptop has gone to sleep.
-- [ ] Wake eligible workers on demand and redistribute pending jobs.
-- [ ] Detect vanished workers and avoid duplicate execution.
-- [ ] Collect results centrally and retain standalone SSH mode.
+- [x] Accept work while every eligible worker is offline.
+- [x] Dispatch when the requested machine becomes available, even if the submitting laptop has gone to sleep.
+- [x] Wake eligible workers on demand and redistribute pending jobs.
+- [x] Detect vanished workers and avoid duplicate execution.
+- [x] Collect results centrally and retain standalone SSH mode.
 
 ```sh
-compute submit --gpu --wake -- python train.py
-compute submit --host auseklis --wait-for-host -- ./simulation
+compute submit --scheduler meness --gpu --wake --input . -- python train.py
+compute submit --scheduler meness --host auseklis --wait-for-host --input . -- ./simulation
 ```
+
+The optional scheduler uses a timer and a durable assignment per job.
+Reconsider pending placements until dispatch. Keep uncertain assignments
+on the original worker for reconciliation. The SSH VM tests both paths.
+Real hardware wake, SSH credentials and live deployment are outstanding.
 
 ## 6. Power-aware computing · high
 
