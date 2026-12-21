@@ -85,8 +85,9 @@ compute submit --package nixpkgs#sage -- sage calculation.sage
 - [x] Add a package's executables to the job environment.
 - [x] Use `nix copy` to transfer missing closures before enqueueing.
 - [x] Retain transferred environments for queued jobs and checkpoint recovery.
-- [ ] Configure signing for local builds and verify remote dev shells with the real workers' trust settings.
-- [ ] Verify cross-generation restores and glibc compatibility with DMTCP.
+- [x] Configure signing for local builds and verify signed dev shells over SSH in VMs.
+- [ ] Verify with the real workers after deploying public trust keys and provisioning the signing key. The desktop has no compute module deployed and meness requires interactive SSH authentication.
+- [x] Restore a DMTCP job across two compute builds with compatible glibc. See tests/recovery.py. Arbitrary glibc upgrades remain unsupported.
 - [ ] Exercise a university project with unpublished changes end to end.
 
 ## 3. Job management · high

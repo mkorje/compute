@@ -43,16 +43,16 @@ def interrupt(executable, job, runtime):
     (job / "work/extra").touch()
 
 
-def test_recovery(executable, root):
+def test_recovery(executable, root, previous=None):
     os.environ.update(
         COMPUTE_HOST="local", COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1"
     )
     (root / "pending").mkdir()
     job_id = subprocess.check_output(
-        [executable, "submit", "--", sys.executable, "-c", WORKLOAD], text=True
+        [previous or executable, "submit", "--", sys.executable, "-c", WORKLOAD], text=True
     ).strip()
     job = root / job_id
-    interrupt(executable, job, root / "first")
+    interrupt(previous or executable, job, root / "first")
     interrupt(executable, job, root / "second")
     subprocess.run([executable, "queue-drain"], check=True, timeout=30)
     assert (job / "result").read_text() == "completed", (job / "log").read_text()
@@ -62,4 +62,4 @@ def test_recovery(executable, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
-        test_recovery(sys.argv[1], Path(tmp))
+        test_recovery(sys.argv[1], Path(tmp), *sys.argv[2:])

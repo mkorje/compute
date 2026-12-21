@@ -295,6 +295,24 @@ a Git checkout can be staged as inputs while absent from the flake build.
 The packaged client includes Bash from the same nixpkgs as DMTCP. Keep
 your workload's glibc compatible as well, especially for development shells.
 
+### Signing locally built closures
+
+On the building machine enable the NixOS module and set
+`services.compute.signingKeyFile = "/run/secrets/compute-key";`.
+Provision this root-only key outside the store before the daemon starts.
+For example, use `nix-store --generate-binary-cache-key compute-1 PRIVATE PUBLIC`
+once in a private directory and persist PRIVATE through the host's secrets
+manager. On each receiving host add only the contents of PUBLIC to
+`services.compute.trustedPublicKeys`. The trust applies system-wide.
+The daemon signs new builds. Already built unsigned outputs need signing
+separately with `nix store sign --key-file PRIVATE STORE_PATH`.
+Use the same setup on a scheduler that receives locally built closures.
+
+Run `python3 tests/recovery.py NEW_BINARY OLD_BINARY` to interrupt a job
+under the old package and restore it twice with the new package. This
+checks one specific pair of builds. It cannot guarantee compatibility
+with arbitrary library, kernel or DMTCP changes.
+
 ## Store paths and garbage collection
 
 Jobs register Nix garbage collector roots for store paths in their arguments

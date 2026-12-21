@@ -95,6 +95,16 @@ in
 {
   options.services.compute = {
     enable = lib.mkEnableOption "low-priority checkpointed CPU jobs";
+    signingKeyFile = mkOption {
+      type = types.nullOr (types.strMatching "/.*");
+      default = null;
+      description = "Runtime path to a root-only Nix signing key for locally built outputs. Never put the secret in the store.";
+    };
+    trustedPublicKeys = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Additional public keys trusted by this machine's Nix daemon for imported closures.";
+    };
     package = mkOption {
       type = types.package;
       default = compute.packages.${pkgs.stdenv.hostPlatform.system}.default;
@@ -170,6 +180,13 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    nix.settings =
+      lib.optionalAttrs (cfg.signingKeyFile != null) {
+        secret-key-files = [ cfg.signingKeyFile ];
+      }
+      // lib.optionalAttrs (cfg.trustedPublicKeys != [ ]) {
+        trusted-public-keys = cfg.trustedPublicKeys;
+      };
     assertions = [
       {
         assertion =

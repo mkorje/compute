@@ -31,9 +31,17 @@ pkgs.testers.runNixOSTest {
       virtualisation.cores = 2;
     };
     client = {
+      imports = [ module ];
+      services.compute = {
+        enable = true;
+        signingKeyFile = "/run/compute-signing-key";
+      };
       virtualisation.additionalPaths = [ demo ];
       users.users.alice.isNormalUser = true;
-      environment.systemPackages = [ package ];
+      environment.systemPackages = [
+        package
+        pkgs.rsync
+      ];
       programs.ssh.extraConfig = ''
         Host worker1 worker2
           User tester
@@ -83,8 +91,9 @@ pkgs.testers.runNixOSTest {
     with subtest("transfer a client-only Nix closure"):
         worker1.fail("nix-store --query --hash ${demo}")
         client.succeed(
-            "nix-store --generate-binary-cache-key vm-test /root/secret /root/public",
-            "nix --extra-experimental-features nix-command store sign --key-file /root/secret ${demo}",
+            "nix-store --generate-binary-cache-key vm-test /run/compute-signing-key /root/public",
+            "systemctl restart nix-daemon.service",
+            "nix --extra-experimental-features nix-command store sign --key-file /run/compute-signing-key ${demo}",
         )
         key = client.succeed("cat /root/public").strip()
         worker1.succeed(
@@ -94,6 +103,28 @@ pkgs.testers.runNixOSTest {
         job = alice("compute --host worker1 submit --package ${demo} --no-checkpoint -- compute-demo 'a b'").strip()
         worker1.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=60)
         t.assertEqual("a b", worker1.succeed(f"cat {queue}/{job}/work/answer").strip())
+
+    with subtest("the client daemon signs a new shell profile for offline activation"):
+        flake = """
+        { outputs = {self}: {
+            devShells.x86_64-linux.default = builtins.derivation {
+                name = "compute-signed-shell";
+                outputs = [ "out" ];
+                system = "x86_64-linux";
+                builder = builtins.appendContext "${pkgs.bash}/bin/bash" {
+                  "${pkgs.bash}" = { path = true; };
+                };
+                PATH = builtins.appendContext "${pkgs.coreutils}/bin" {
+                  "${pkgs.coreutils}" = { path = true; };
+                };
+                shellHook = "export FROM_CLIENT=activated";
+            };
+        }; }
+        """
+        alice(f"mkdir shell && echo {shlex.quote(flake)} > shell/flake.nix")
+        job = alice("compute --host worker1 submit --devshell ./shell --no-checkpoint -- printenv FROM_CLIENT").strip()
+        worker1.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=45)
+        worker1.succeed(f"grep -qx activated {queue}/{job}/log")
 
     with subtest("requests filter workers before ranking"):
         nodes = alice(f"{hosts} compute nodes")
