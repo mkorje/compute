@@ -115,11 +115,16 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             DirBuilder::new().mode(0o700).create(&dir)?;
             lock = File::open(&dir)?;
             lock.try_lock()?;
-            fs::write(dir.join("interval"), interval.to_string())?;
-            fs::write(
-                dir.join("cwd"),
+            // DMTCP syncs its images. Without this metadata they cannot be restored.
+            queue::publish(&dir, "interval", interval.to_string().as_bytes())?;
+            queue::publish(
+                &dir,
+                "cwd",
                 env::current_dir()?.as_os_str().as_encoded_bytes(),
             )?;
+            for path in dir.ancestors().skip(1).take(3) {
+                File::open(path)?.sync_all()?;
+            }
             command
                 .args(["dmtcp_launch", "--new-coordinator", "--coord-port", "0"])
                 .args(shutdown::register(&dir)?);
@@ -127,7 +132,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 let plugin =
                     env::var_os("COMPUTE_DMTCP_PLUGIN").ok_or("missing DMTCP snapshot plugin")?;
                 snapshots = Some(open_snapshots()?);
-                File::create(dir.join("paired"))?;
+                queue::publish(&dir, "paired", b"")?;
                 command.arg("--with-plugin").arg(plugin);
             }
             command
@@ -173,7 +178,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     shutdown::unregister();
     let status = status?;
     if status.success() {
-        File::create(dir.join("finished"))?;
+        queue::publish(&dir, "finished", b"")?;
     }
     Ok(ExitCode::from(
         status

@@ -24,7 +24,7 @@ pub fn is_id(name: &str) -> bool {
         .is_some_and(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn publish(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+pub fn publish(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
     let mut file = File::create(&tmp)?;
     file.write_all(data)?;
