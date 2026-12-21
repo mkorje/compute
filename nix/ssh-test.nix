@@ -9,14 +9,26 @@ let
   worker = {
     nix.extraOptions = "!include /etc/compute-test-signing.conf";
     imports = [ module ];
-    services.openssh.enable = true;
-    users.users.tester = {
-      isNormalUser = true;
-      openssh.authorizedKeys.keys = [ keys.snakeOilPublicKey ];
-    };
-    services.compute = {
+    services.openssh = {
       enable = true;
-      queue.user = "tester";
+      hostKeys = [
+        {
+          path = "/run/host-key";
+          type = "ed25519";
+        }
+      ];
+    };
+    system.activationScripts.testKey.text = ''
+      install -m600 ${keys.snakeOilEd25519PrivateKey} /run/host-key
+    '';
+    services.compute.worker = {
+      enable = true;
+      automatic = {
+        enable = true;
+        busy = 100;
+        cooldown = 1;
+      };
+      authorizedKeys = [ keys.snakeOilEd25519PublicKey ];
     };
   };
 in
@@ -24,45 +36,46 @@ pkgs.testers.runNixOSTest {
   name = "compute-ssh";
   nodes = {
     worker1 = pkgs.lib.recursiveUpdate worker {
-      services.compute.scheduler.workers = [ "local" ];
+      services.compute.scheduler = {
+        enable = true;
+        authorizedKeys = [ keys.snakeOilPublicKey ];
+        identityFile = "/run/dispatch-key";
+        workers = {
+          worker1 = {
+            local = true;
+            publicKey = keys.snakeOilEd25519PublicKey;
+          };
+          worker2 = {
+            publicKey = keys.snakeOilEd25519PublicKey;
+            wakeFile = "/etc/test-wake";
+          };
+        };
+      };
+      environment.etc.test-wake.text = "02:00:00:00:00:02 255.255.255.255";
+      systemd.tmpfiles.rules = [
+        "C /run/dispatch-key 0600 compute-scheduler - - ${keys.snakeOilEd25519PrivateKey}"
+      ];
+      systemd.services.compute-dispatch.startLimitIntervalSec = 0;
       virtualisation.cores = 1;
     };
     worker2 = pkgs.lib.recursiveUpdate worker {
-      services.compute.queue.parallelism = 2;
-      services.compute.queue.automatic = {
-        enable = true;
-        busy = 100;
-        cooldown = 1;
-      };
+      services.compute.worker.parallelism = 2;
       virtualisation.cores = 2;
     };
     client = {
-      imports = [ module ];
-      services.compute = {
-        enable = true;
-        queue.user = "alice";
-        scheduler.workers = [
-          "worker1"
-          "worker2"
-        ];
-        wakeTargets.worker2 = {
-          mac = "02:00:00:00:00:02";
-          broadcast = "255.255.255.255";
-        };
-        signingKeyFile = "/run/compute-signing-key";
-      };
+      nix.settings.secret-key-files = [ "/run/compute-signing-key" ];
       virtualisation.additionalPaths = [ demo ];
       users.users.alice.isNormalUser = true;
       environment.systemPackages = [
         package
         pkgs.rsync
       ];
+      environment.variables.COMPUTE_SCHEDULER = "worker1";
+      programs.ssh.knownHosts.worker1.publicKey = keys.snakeOilEd25519PublicKey;
       programs.ssh.extraConfig = ''
-        Host worker1 worker2
-          User tester
-          StrictHostKeyChecking no
-          UserKnownHostsFile /dev/null
-          LogLevel ERROR
+        Host worker1
+          User compute-scheduler
+          StrictHostKeyChecking yes
       '';
     };
   };
@@ -71,15 +84,11 @@ pkgs.testers.runNixOSTest {
     import shlex
 
     queue = "/var/lib/compute-queue"
-    hosts = "COMPUTE_HOSTS='worker1 worker2'"
+    central = "/var/lib/compute-scheduler"
 
 
     def alice(command):
         return client.succeed(f"su -l alice -c {shlex.quote(command)}")
-
-
-    def job_id(named):
-        return named.split(":", 1)[1]
 
 
     start_all()
@@ -92,15 +101,22 @@ pkgs.testers.runNixOSTest {
         "install -o alice -m 600 ${keys.snakeOilPrivateKey} /home/alice/.ssh/id_ecdsa",
     )
 
+    with subtest("scheduler and worker have separate credentials and state"):
+        worker1.fail("runuser -u compute-worker -- cat /run/dispatch-key")
+        worker1.fail(f"runuser -u compute-worker -- ls {central}")
+        worker1.fail(f"runuser -u compute-scheduler -- ls {queue}")
+        client.fail("su -l alice -c 'ssh -o BatchMode=yes compute-worker@worker1 true'" )
+
     with subtest("inputs and outputs travel over SSH"):
         alice("mkdir project && echo data > project/input")
         job = alice(
-            "compute --host worker1 submit --input project --no-checkpoint"
+            "compute submit --host worker1 --input project --no-checkpoint"
             " -- sh -c 'tr a-z A-Z < input > output'"
         ).strip()
         worker1.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=60)
-        t.assertIn(f"{job}  completed", alice(f"compute --host worker1 status {job}"))
-        alice(f"compute --host worker1 fetch {job} results")
+        t.assertIn(f"{job}  completed", alice(f"compute status {job}"))
+        alice(f"compute wait {job}")
+        alice(f"compute fetch {job} results")
         t.assertEqual(alice("cat results/output"), "DATA\n")
 
     with subtest("transfer a client-only Nix closure"):
@@ -111,20 +127,30 @@ pkgs.testers.runNixOSTest {
             "nix --extra-experimental-features nix-command store sign --key-file /run/compute-signing-key ${demo}",
         )
         key = client.succeed("cat /root/public").strip()
-        worker1.succeed(
+        for machine in [worker1, worker2]:
+            machine.succeed(
             f"echo extra-trusted-public-keys = {key} > /etc/compute-test-signing.conf",
             "systemctl restart nix-daemon.service",
         )
-        job = alice("compute --host worker1 submit --package ${demo} --no-checkpoint -- compute-demo 'a b'").strip()
-        worker1.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=60)
-        t.assertEqual("a b", worker1.succeed(f"cat {queue}/{job}/work/answer").strip())
+        job = alice("compute submit --host worker2 --package ${demo} --no-checkpoint -- compute-demo 'a b'").strip()
+        worker2.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=60)
+        t.assertEqual("a b", worker2.succeed(f"cat {queue}/{job}/work/answer").strip())
 
-    with subtest("submit to a remote scheduler for its local worker"):
-        remote = alice("compute submit --scheduler worker1 --host local --no-checkpoint -- echo queued").strip()
-        t.assertTrue(remote.startswith("worker1:q-"), remote)
-        worker1.succeed("systemctl start compute-dispatch.service")
-        worker1.wait_until_succeeds(f"grep -qx completed {queue}/{job_id(remote)}/result", timeout=30)
-        t.assertEqual("queued", alice(f"compute logs {remote}").strip())
+    with subtest("live logs and controls are routed by receipt and retry is scheduled"):
+        remote = alice("compute submit --host worker2 --no-checkpoint -- sh -c 'echo live; sleep 150'").strip()
+        t.assertTrue(remote.startswith("q-"), remote)
+        worker2.wait_until_succeeds(f"grep -qx live {queue}/{remote}/log", timeout=45)
+        t.assertIn("live", alice(f"compute logs {remote}"))
+        t.assertIn(remote, alice(f"compute inspect --json {remote}"))
+        alice(f"compute pause {remote}")
+        worker2.wait_until_succeeds(f"test -e {queue}/{remote}/paused")
+        alice(f"compute resume {remote}")
+        alice(f"compute cancel {remote}")
+        worker1.wait_until_succeeds(f"test -e {central}/{remote}/result", timeout=40)
+        new = alice(f"compute retry {remote}").strip()
+        t.assertNotEqual(remote, new)
+        worker1.succeed(f"grep -qx 'worker2 0' {central}/{new}/target")
+        alice(f"compute cancel {new}")
 
     with subtest("the client daemon signs a new shell profile for offline activation"):
         flake = """
@@ -144,98 +170,99 @@ pkgs.testers.runNixOSTest {
         }; }
         """
         alice(f"mkdir shell && echo {shlex.quote(flake)} > shell/flake.nix")
-        job = alice("compute --host worker1 submit --devshell ./shell --no-checkpoint -- printenv FROM_CLIENT").strip()
+        job = alice("compute submit --host worker1 --devshell ./shell --no-checkpoint -- printenv FROM_CLIENT").strip()
         worker1.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=45)
         worker1.succeed(f"grep -qx activated {queue}/{job}/log")
 
     with subtest("requests filter workers before ranking"):
-        nodes = alice(f"{hosts} compute nodes")
+        nodes = alice("compute nodes")
         t.assertIn("worker2 online 2", nodes)
         t.assertIn("x86_64 disabled", nodes)
-        selected = alice(f"{hosts} compute submit --host auto --cpus 2 --memory 64M --no-checkpoint -- sleep 10").strip()
-        t.assertTrue(selected.startswith("worker2:q-"), selected)
+        selected = alice("compute submit --cpus 2 --memory 64M --no-checkpoint -- sleep 10").strip()
+        t.assertTrue(selected.startswith("q-"), selected)
         limit = "/sys/fs/cgroup/batch.slice/compute-*.service/workload/memory.max"
         worker2.wait_until_succeeds(f"grep -qx 67108864 {limit}", timeout=15)
-        worker2.wait_until_succeeds(f"grep -qx completed {queue}/{job_id(selected)}/result", timeout=30)
+        worker2.wait_until_succeeds(f"grep -qx completed {queue}/{selected}/result", timeout=30)
 
     with subtest("mode changes adjust the quota of a running job"):
-        alice("compute --host worker2 mode quiet")
+        alice("compute mode quiet")
         worker2.wait_until_succeeds("grep -q 'cpu_pct=25 ' /run/compute-pressure/state")
-        job = alice("compute --host worker2 submit --cpus 1 --no-checkpoint -- sleep 90").strip()
+        job = alice("compute submit --host worker2 --cpus 1 --no-checkpoint -- sleep 90").strip()
         quota = "/sys/fs/cgroup/batch.slice/compute-*.service/workload/cpu.max"
         worker2.wait_until_succeeds(f"grep -qx '25000 100000' {quota}", timeout=20)
-        alice("compute --host worker2 mode unlimited")
+        alice("compute mode unlimited")
         worker2.wait_until_succeeds(f"grep -qx 'max 100000' {quota}", timeout=20)
-        alice("compute --host worker2 mode disabled")
+        alice("compute mode disabled")
         worker2.wait_until_succeeds(f"grep -q 'suspended in memory' {queue}/{job}/log", timeout=20)
-        alice("compute --host worker2 pause")
-        alice("compute --host worker2 mode default")
+        alice("compute pause")
+        alice("compute mode default")
         worker2.wait_until_succeeds("test ! -e /run/compute-pressure/paused")
-        t.assertIn("Queue paused", alice("compute --host worker2 status"))
-        alice("compute --host worker2 resume")
+        t.assertIn("Queue paused", alice("compute status"))
+        alice("compute resume")
         worker2.wait_until_succeeds(f"grep -q resumed {queue}/{job}/log", timeout=20)
-        alice(f"compute cancel worker2:{job}")
+        alice(f"compute cancel {job}")
 
     with subtest("independent workers own disjoint CPUs and cancellation"):
-        cmd = "compute --host worker2 submit --cpus 1 --memory 32M --no-checkpoint -- sleep 90"
+        cmd = "compute submit --host worker2 --cpus 1 --memory 32M --no-checkpoint -- sleep 90"
         a, b = alice(cmd).strip(), alice(cmd).strip()
         worker2.wait_until_succeeds(f"test -e {queue}/{a}/started && test -e {queue}/{b}/started", timeout=25)
         t.assertNotEqual(worker2.succeed(f"cat {queue}/{a}/cores"), worker2.succeed(f"cat {queue}/{b}/cores"))
-        alice(f"compute cancel worker2:{a}")
+        alice(f"compute cancel {a}")
         worker2.fail(f"test -e {queue}/{b}/result")
-        alice(f"compute cancel worker2:{b}")
+        alice(f"compute cancel {b}")
 
     with subtest("automatic selection skips busy and paused workers"):
-        busy = alice("compute --host worker1 submit --no-checkpoint -- sleep 600").strip()
+        busy = alice("compute submit --host worker1 --no-checkpoint -- sleep 600").strip()
         worker1.wait_until_succeeds(f"test -e {queue}/{busy}/started", timeout=60)
-        chosen = alice(f"{hosts} compute --host auto submit --no-checkpoint -- true").strip()
-        t.assertTrue(chosen.startswith("worker2:q-"), chosen)
+        chosen = alice("compute submit --no-checkpoint -- true").strip()
+        alice(f"compute wait {chosen}")
         worker2.wait_until_succeeds(
-            f"grep -qx completed {queue}/{job_id(chosen)}/result", timeout=60
+            f"grep -qx completed {queue}/{chosen}/result", timeout=60
         )
         t.assertIn("completed", alice(f"compute status {chosen}"))
-        alice("compute --host worker2 pause")
-        chosen = alice(f"{hosts} compute --host auto submit --no-checkpoint -- true").strip()
-        t.assertTrue(chosen.startswith("worker1:q-"), chosen)
-        alice("compute --host worker2 resume")
+        worker2.succeed("runuser -u compute-worker -- compute worker pause")
+        chosen = alice("compute submit --no-checkpoint -- true").strip()
+        worker1.wait_until_succeeds(f"grep -q ^worker1 {central}/{chosen}/assigned", timeout=45)
+        alice("compute resume")
 
     with subtest("a durable scheduler waits for an offline worker and collects once"):
-        client.succeed("systemctl stop compute-dispatch.timer compute-dispatch.service")
+        worker1.succeed("systemctl stop compute-dispatch.timer compute-dispatch.service")
         # Start the five manual dispatches with a fresh systemd start counter.
-        client.succeed("systemctl reset-failed compute-dispatch.service")
+        worker1.succeed("systemctl reset-failed compute-dispatch.service")
         worker2.succeed("systemctl stop sshd.service")
         named = alice(
-            "compute submit --scheduler local --host worker2 --wake --wait-for-host --input project "
+            "compute submit --host worker2 --wake --input project "
             "--no-checkpoint -- sh -c 'echo once >> runs; cat input; sleep 3'"
         ).strip()
-        held = job_id(named)
+        held = named
         tick = "systemctl start compute-dispatch.service"
-        client.succeed(tick, f"test ! -e {queue}/{held}/assigned", f"test -e {queue}/{held}/wake")
-        client.succeed("journalctl -u compute-dispatch.service | grep -F 'Sent Wake-on-LAN packet for worker2'")
+        worker1.succeed(tick, f"test ! -e {central}/{held}/assigned", f"test -e {central}/{held}/wake")
+        worker1.succeed("journalctl -u compute-dispatch.service | grep -F 'Sent Wake-on-LAN packet for worker2'")
         t.assertIn("waiting for worker2", alice(f"compute status {named}"))
         worker2.succeed("systemctl start sshd.service")
-        client.succeed(tick, f"test -e {queue}/{held}/assigned")
+        worker1.succeed(tick, f"test -e {central}/{held}/assigned")
         worker2.succeed("systemctl stop sshd.service")
-        client.succeed(tick, f"test ! -e {queue}/{held}/result")
+        worker1.succeed(tick, f"test ! -e {central}/{held}/result")
         worker1.fail(f"test -e {queue}/{held}/started")
         worker2.succeed("systemctl start sshd.service")
         worker2.wait_until_succeeds(f"test -e {queue}/{held}/result", timeout=30)
-        client.succeed(tick, tick, f"grep -qx completed {queue}/{held}/result")
+        worker1.succeed(tick, tick, f"grep -qx completed {central}/{held}/result")
         t.assertEqual("data", alice(f"compute logs {named}").strip())
         alice(f"compute fetch {named} collected")
         t.assertEqual("once", alice("cat collected/runs").strip())
         worker2.succeed(f"test -e {queue}/{held}/collected")
 
     with subtest("unreachable workers are skipped and reported"):
+        worker1.succeed("systemctl start compute-dispatch.timer")
         worker2.succeed("systemctl stop sshd.service")
-        chosen = alice(f"{hosts} compute --host auto submit --no-checkpoint -- true").strip()
-        t.assertTrue(chosen.startswith("worker1:q-"), chosen)
-        overview = alice(f"{hosts} compute --host all status")
-        t.assertIn(f"{busy}  running", overview)
-        t.assertRegex(overview, r"worker2:\n  unavailable")
-        t.assertIn("cancelled", alice(f"compute cancel worker1:{busy}"))
+        chosen = alice("compute submit --no-checkpoint -- true").strip()
+        worker1.wait_until_succeeds(f"grep -q ^worker1 {central}/{chosen}/assigned", timeout=45)
+        overview = alice("compute status")
+        t.assertIn(f"{busy}  assigned to worker1", overview)
+        t.assertIn("worker2 unreachable", alice("compute nodes"))
+        t.assertIn("cancelled", alice(f"compute cancel {busy}"))
         worker1.wait_until_succeeds(
-            f"grep -qx completed {queue}/{job_id(chosen)}/result", timeout=60
+            f"grep -qx completed {queue}/{chosen}/result", timeout=60
         )
   '';
 }
