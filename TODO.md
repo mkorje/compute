@@ -52,10 +52,10 @@ compute nodes
 - [x] Filter workers before ranking by load. Exclude meness for GPU work when its GPU is reserved for Frigate. Exclude hosts without enough memory for a 32 GiB job.
 - [x] Show host state and resource availability with `compute nodes`.
 - [x] Restrict jobs to their requested CPUs and support a separate thread-count hint.
-- [ ] Enforce hard per-job memory budgets inside the worker-wide limit.
+- [x] Enforce hard per-job memory budgets inside the NixOS worker-wide limit.
 - [ ] Isolate GPU devices per job and reserve VRAM across concurrent users.
 - [ ] Run independent jobs concurrently when they fit available budgets.
-- [ ] Report hardware and software features, including architecture and accelerators.
+- [x] Report architecture, kernel, accelerator policy and checkpoint support.
 
 Illustrative output:
 
@@ -65,6 +65,15 @@ meness     online   12%      18/64 GiB    reserved         1
 auseklis   online    4%      11/32 GiB    1.2/8 GiB        0
 aizsaule   battery   8%       6/16 GiB    -                0
 ```
+
+### Implementation notes for the next session
+
+The queue currently runs a single drain with a single coordinator runtime.
+Parallel jobs need separate process supervision and checkpoint control per
+job. Keep cancellation and shutdown scoped to the right job. Allocate CPU
+sets and RAM under a shared lock before launching. GPU visibility through
+CUDA_VISIBLE_DEVICES alone does not enforce isolation. Test a dedicated
+device policy and exclusive GPU lease before enabling concurrent GPU use.
 
 ## 2. Native Nix integration · very high
 

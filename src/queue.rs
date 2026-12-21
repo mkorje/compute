@@ -309,6 +309,7 @@ fn execute(root: &Path, dir: &Path) -> Result<Outcome> {
         cmd
     };
     request.apply(&mut command)?;
+    let _budget = crate::resources::Budget::attach(&mut command, request.memory)?;
     // Only the CRIU supervisor keeps a CRIU worker's capabilities.
     if !criu {
         // SAFETY: drop_all only makes system calls.

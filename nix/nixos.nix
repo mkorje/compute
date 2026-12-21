@@ -254,12 +254,16 @@ in
             // {
               User = queueUser;
               WorkingDirectory = queueDir;
+              Delegate = "memory cpu";
+              DelegateSubgroup = "supervisor";
+              OOMPolicy = "continue";
               ReadWritePaths = [ queueDir ];
               ProtectHome = "read-only";
               ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
               Environment =
                 workerConfig.Environment
                 ++ [
+                  "COMPUTE_DELEGATED=1"
                   "PATH=${lib.optionalString cfg.queue.criu "${pkgs.criu}/bin:"}/run/current-system/sw/bin"
                 ]
                 ++ lib.optional cfg.queue.snapshotWork "COMPUTE_SNAPSHOT_WORK=1"

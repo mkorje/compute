@@ -95,10 +95,14 @@ pkgs.testers.runNixOSTest {
         t.assertEqual("a b", worker1.succeed(f"cat {queue}/{job}/work/answer").strip())
 
     with subtest("requests filter workers before ranking"):
-        t.assertIn("worker2 online 2", alice(f"{hosts} compute nodes"))
-        selected = alice(f"{hosts} compute submit --host auto --cpus 2 --memory 1M --no-checkpoint -- true").strip()
+        nodes = alice(f"{hosts} compute nodes")
+        t.assertIn("worker2 online 2", nodes)
+        t.assertIn("x86_64 disabled", nodes)
+        selected = alice(f"{hosts} compute submit --host auto --cpus 2 --memory 64M --no-checkpoint -- sleep 10").strip()
         t.assertTrue(selected.startswith("worker2:q-"), selected)
-        worker2.wait_until_succeeds(f"grep -qx completed {queue}/{selected.split(':')[1]}/result")
+        limit = "/sys/fs/cgroup/batch.slice/compute-queue.service/workload/memory.max"
+        worker2.wait_until_succeeds(f"grep -qx 67108864 {limit}", timeout=15)
+        worker2.wait_until_succeeds(f"grep -qx completed {queue}/{job_id(selected)}/result", timeout=30)
 
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute --host worker1 submit --no-checkpoint -- sleep 600").strip()

@@ -31,6 +31,51 @@ pub fn size(value: &str) -> Result<u64> {
         .ok_or_else(|| "size overflow".into())
 }
 
+/// A worker owns one delegated service subtree. Move the child before exec
+/// so allocations from the workload, its helpers and restored tasks count.
+pub struct Budget(pub std::path::PathBuf);
+
+impl Budget {
+    pub fn attach(cmd: &mut Command, limit: u64) -> Result<Option<Self>> {
+        use std::io::Write;
+        if std::env::var_os("COMPUTE_DELEGATED").is_none() {
+            return Ok(None);
+        }
+        let info = fs::read_to_string("/proc/self/cgroup")?;
+        let group = info
+            .lines()
+            .find_map(|s| s.strip_prefix("0::/"))
+            .and_then(|s| s.strip_suffix("/supervisor"))
+            .ok_or("missing delegated cgroup")?;
+        let base = std::path::Path::new("/sys/fs/cgroup").join(group);
+        fs::write(base.join("cgroup.subtree_control"), "+memory +cpu")?;
+        let dir = base.join("workload");
+        if dir.exists() {
+            fs::remove_dir(&dir)?;
+        }
+        fs::create_dir(&dir)?;
+        let budget = Self(dir);
+        if limit != 0 {
+            fs::write(budget.0.join("memory.max"), limit.to_string())?;
+            fs::write(budget.0.join("memory.oom.group"), "1")?;
+        }
+        let mut procs = fs::OpenOptions::new()
+            .write(true)
+            .open(budget.0.join("cgroup.procs"))?;
+        // SAFETY: a single write of 0 moves the calling process into this group.
+        unsafe {
+            cmd.pre_exec(move || procs.write_all(b"0"));
+        }
+        Ok(Some(budget))
+    }
+}
+impl Drop for Budget {
+    fn drop(&mut self) {
+        let _ = fs::write(self.0.join("cgroup.kill"), "1");
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
 impl Request {
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
         match key {

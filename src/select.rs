@@ -18,12 +18,16 @@ pub struct Load {
     memory: u64,
     vram: Option<u64>,
     criu: bool,
+    arch: String,
+    accel: String,
+    kernel: String,
 }
 
 impl Load {
     fn parse(line: &str) -> Option<Self> {
         let (mut queued, mut paused, mut cpus, mut load) = (None, None, None, None);
         let (mut memory, mut vram, mut criu) = (0, None, false);
+        let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
         for field in line.split_whitespace() {
             match field.split_once('=')? {
                 ("queued", value) => queued = value.parse().ok(),
@@ -33,6 +37,9 @@ impl Load {
                 ("memory", value) => memory = value.parse().ok()?,
                 ("vram", value) => vram = value.parse().ok(),
                 ("criu", value) => criu = value == "1",
+                ("arch", v) => arch = v.into(),
+                ("accelerator", v) => accel = v.into(),
+                ("kernel", v) => kernel = v.into(),
                 // Newer workers may report more.
                 _ => {}
             }
@@ -43,6 +50,9 @@ impl Load {
             cpus: cpus?,
             load: load?,
             memory,
+            arch,
+            accel,
+            kernel,
             vram,
             criu,
         })
@@ -83,6 +93,17 @@ fn local(probe_gpu: bool) -> Result<Load> {
         paused,
         cpus,
         load,
+        arch: env::consts::ARCH.into(),
+        kernel: fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim()
+            .into(),
+        accel: if resources::policy("gpu").as_deref() == Some("1") {
+            "nvidia"
+        } else {
+            "disabled"
+        }
+        .into(),
         memory: resources::memory(),
         vram: if probe_gpu {
             resources::gpu().map(|g| g.0)
@@ -114,9 +135,12 @@ pub fn report() -> Result<()> {
         memory,
         vram,
         criu,
+        arch,
+        accel,
+        kernel,
     } = local(true)?;
     println!(
-        "queued={queued} paused={} cpus={cpus} load={load} memory={memory} vram={} criu={}",
+        "queued={queued} paused={} cpus={cpus} load={load} memory={memory} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1",
         u8::from(paused),
         vram.map_or_else(|| "-".to_owned(), |n| n.to_string()),
         u8::from(criu)
@@ -201,7 +225,7 @@ fn candidates() -> Result<Vec<(String, Option<Load>)>> {
 }
 
 pub fn nodes() -> Result<()> {
-    println!("HOST STATE CPUS LOAD RAM-GiB VRAM-GiB CRIU QUEUED");
+    println!("HOST STATE CPUS LOAD RAM-GiB VRAM-GiB CRIU QUEUED ARCH ACCELERATOR KERNEL");
     for (host, load) in candidates()? {
         let Some(l) = load else {
             println!("{host} unreachable");
@@ -209,14 +233,17 @@ pub fn nodes() -> Result<()> {
         };
         let gib = |n: u64| format!("{:.2}", n as f64 / 1073741824.);
         println!(
-            "{host} {} {} {} {} {} {} {}",
+            "{host} {} {} {} {} {} {} {} {} {} {}",
             if l.paused { "paused" } else { "online" },
             l.cpus,
             l.load,
             gib(l.memory),
             l.vram.map_or_else(|| "-".to_string(), gib),
             l.criu,
-            l.queued
+            l.queued,
+            l.arch,
+            l.accel,
+            l.kernel
         );
     }
     Ok(())
@@ -264,6 +291,9 @@ mod tests {
             paused,
             cpus,
             load,
+            arch: "-".into(),
+            accel: "-".into(),
+            kernel: "-".into(),
             memory: 0,
             vram: None,
             criu: false,

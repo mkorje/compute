@@ -106,14 +106,18 @@ compute submit --host auto --gpu --vram 6G --input . -- python train.py
 ```
 
 `compute nodes` probes COMPUTE_HOSTS. RAM is the smaller of available
-system memory and remaining batch.slice capacity. VRAM is free memory on
+system memory and remaining batch.slice capacity. ARCH and KERNEL identify
+the host platform. ACCELERATOR shows worker policy, while VRAM depends on
+a successful probe. VRAM is free memory on
 the NVIDIA GPU with the most space. A dash means GPU access is disabled
 or nvidia-smi could not report it. Sizes use bytes or binary K, M, G, T.
 
 Automatic selection filters by requested resources and CRIU support before
-ranking. Named workers also check requests on receipt. RAM and VRAM are
-admission checks, with no reservation or per-job memory limit. The queue
-stays serial. At launch, GPU requests check VRAM again and set
+ranking. Named workers also check requests on receipt. The NixOS queue
+enforces `--memory` with cgroup v2 memory.max inside the shared batch limit.
+Include space for checkpoint helpers and file cache. Running queue-drain
+manually outside the delegated service only checks RAM at admission.
+The queue stays serial. At launch, GPU requests check VRAM again and set
 CUDA_VISIBLE_DEVICES to a GPU UUID. A failed GPU check fails the job.
 `--vram` implies `--gpu`, which requires queue.gpu and uses CRIU unless
 you pass `--no-checkpoint`. `--checkpoint auto` selects this default

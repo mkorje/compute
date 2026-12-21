@@ -56,7 +56,9 @@ practical and ordinary commands such as `compute status` over SSH.
   scheduling remains optional. See TODO.md for the wider roadmap.
 - src/resources.rs handles resource requests. src/select.rs compares them
   with availability before ranking workers. The worker checks admission
-  too. RAM and VRAM are estimates. The queue remains serial.
+  too. The NixOS worker enforces requested RAM via a delegated cgroup
+  under the service, with the drain in supervisor and the child in workload.
+  VRAM is an estimate. The queue remains serial.
 - src/nix.rs builds one output or shell profile on the client, copies it
   via ssh-ng, then registers roots on the worker. Keep Bash and DMTCP on
   the same nixpkgs pin. Remote store trust is separate from SSH login.
