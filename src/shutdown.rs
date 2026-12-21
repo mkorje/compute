@@ -59,17 +59,22 @@ pub fn checkpoint() -> Result<(), Box<dyn Error>> {
         dir.push("current");
     }
     let previous = image(&dir)?;
-    let status = Command::new("dmtcp_command")
-        .arg("--coord-port")
-        .arg(port.to_string())
-        .arg("--checkpoint")
-        .status()?;
-    if !status.success() {
-        return Err("checkpoint request failed".into());
-    }
-    // The coordinator acknowledges before its writer renames the temporary image.
     let deadline = Instant::now() + Duration::from_secs(60);
+    let mut accepted = false;
+    let mut refusal = String::new();
     while port_file.exists() {
+        // The coordinator refuses while a periodic checkpoint is in progress or
+        // before a restarted process reconnects. A periodic image also counts.
+        if !accepted {
+            let output = Command::new("dmtcp_command")
+                .arg("--coord-port")
+                .arg(port.to_string())
+                .arg("--checkpoint")
+                .output()?;
+            accepted = output.status.success();
+            refusal = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        }
+        // The coordinator acknowledges before its writer renames the temporary image.
         let current = image(&dir)?;
         if current != previous
             && let Some((path, _)) = current
@@ -79,7 +84,11 @@ pub fn checkpoint() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err("timed out waiting for a new checkpoint".into());
+            return Err(if accepted {
+                "timed out waiting for a new checkpoint".into()
+            } else {
+                format!("checkpoint refused: {refusal}").into()
+            });
         }
         std::thread::sleep(Duration::from_millis(100));
     }

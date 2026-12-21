@@ -58,6 +58,7 @@ A completed job is skipped. If interrupted before the first image, recovery
 fails visibly and a fresh name is needed to start over. Boot recovery requires
 compatible binaries and a persistent working directory. On planned service stops, systemd requests a final checkpoint and waits
 up to 60 seconds for a new image, within a 75-second stop timeout.
+A periodic checkpoint already in progress also counts.
 Abrupt power loss can only recover a previously saved checkpoint. The example limits apply to all jobs combined.
 
 ## Persistent queue
