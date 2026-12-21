@@ -134,6 +134,36 @@ For declared jobs the account needs journal access for logs and systemd authoriz
 The modules leave these permissions to the host. Each worker manages its own
 declared jobs. Host selection is explicit and there is no central queue.
 
+## Wake a sleeping worker
+
+Choose an always-on LAN peer as a relay. In its NixOS configuration, declare
+each target using the wired adapter's MAC and the LAN broadcast address.
+
+```nix
+services.compute = {
+  enable = true;
+  wakeTargets.desktop = {
+    mac = "02:00:00:00:00:01";
+    broadcast = "192.168.1.255";
+  };
+};
+```
+
+On the desktop, check firmware support and enable magic-packet wake for
+the wired interface, for example `networking.interfaces.enp7s0.wakeOnLan.enable = true;`.
+Verify that privileged `ethtool enp7s0` reports `g` in both the supported
+and enabled wake modes. Test suspend and wake before relying on it remotely.
+
+```sh
+compute --host relay wake desktop
+# Once the desktop accepts SSH
+compute --host desktop status
+```
+
+The relay sends a UDP magic packet on port 9. Delivery is unacknowledged.
+Use a reachable SSH alias for the desktop. A wake target alone doesn't
+configure SSH access, DNS or network routes.
+
 ## Development
 
 Use `nix develop` or review `.envrc` and run `direnv allow`. Run

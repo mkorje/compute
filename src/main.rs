@@ -1,6 +1,7 @@
 mod client;
 mod queue;
 mod transfer;
+mod wake;
 
 use std::env;
 use std::error::Error;
@@ -16,6 +17,7 @@ const HELP: &str = "Usage:
   compute local run NAME [--interval SECONDS] -- COMMAND [ARG...]
   compute local resume NAME
   compute [--host SSH_ALIAS|local] submit [--input DIR] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
+  compute [--host SSH_ALIAS|local] wake TARGET
   compute [--host SSH_ALIAS|local] fetch ID NEW_DIR
   compute [--host SSH_ALIAS|local] status [NAME]
   compute [--host SSH_ALIAS|local] start NAME

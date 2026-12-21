@@ -86,6 +86,24 @@ in
       default = { };
       description = "Persistent jobs keyed by unique run name. Use a fresh name when changing a command.";
     };
+    wakeTargets = mkOption {
+      type = types.attrsOf (
+        types.submodule {
+          options = {
+            mac = mkOption {
+              type = types.strMatching "([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}";
+              description = "Ethernet address of the machine to wake.";
+            };
+            broadcast = mkOption {
+              type = types.str;
+              description = "IPv4 broadcast address of the target LAN.";
+            };
+          };
+        }
+      );
+      default = { };
+      description = "Named Wake-on-LAN targets accessible from this relay.";
+    };
     queue.user = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -124,7 +142,14 @@ in
       isSystemUser = true;
       group = "compute";
     };
-    environment.etc."compute/jobs".text = lib.concatStringsSep "\n" (builtins.attrNames cfg.jobs);
+    environment.etc = {
+      "compute/jobs".text = lib.concatStringsSep "\n" (builtins.attrNames cfg.jobs);
+    }
+    // lib.mapAttrs' (
+      name: target:
+      assert lib.assertMsg (builtins.match "[a-zA-Z0-9_-]+" name != null) "Invalid wake target name";
+      lib.nameValuePair "compute/wake/${name}" { text = "${target.mac} ${target.broadcast}"; }
+    ) cfg.wakeTargets;
     environment.systemPackages = [ cfg.package ] ++ lib.optional hasQueue pkgs.rsync;
     systemd.slices.batch.sliceConfig = {
       CPUWeight = "idle";

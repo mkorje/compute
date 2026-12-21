@@ -14,6 +14,10 @@ let
         users.users.tester.isNormalUser = true;
         services.compute = {
           queue.user = "tester";
+          wakeTargets.desktop = {
+            mac = "02:00:00:00:00:01";
+            broadcast = "192.168.1.255";
+          };
           enable = true;
           jobs.demo.command = [
             "${pkgs.coreutils}/bin/sleep"
@@ -29,6 +33,7 @@ let
   };
   inherit (host.config.systemd) services slices units;
 in
+assert host.config.environment.etc."compute/wake/desktop".text == "02:00:00:00:00:01 192.168.1.255";
 assert services.compute-queue.serviceConfig.User == "tester";
 assert services.compute-queue.serviceConfig.PrivateDevices;
 assert services.compute-queue.serviceConfig.Nice == 19;

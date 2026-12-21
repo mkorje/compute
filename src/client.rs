@@ -66,7 +66,12 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         .get(1)
         .map(|arg| arg.to_str().ok_or(HELP))
         .transpose()?;
-    if args.len() > 2 || !matches!((action, name), ("status", _) | ("start" | "logs", Some(_))) {
+    if args.len() > 2
+        || !matches!(
+            (action, name),
+            ("status", _) | ("start" | "logs" | "wake", Some(_))
+        )
+    {
         return Err(HELP.into());
     }
     if let Some(name) = name {
@@ -82,6 +87,10 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             .args(args)
             .exec()
             .into());
+    }
+
+    if let ("wake", Some(target)) = (action, name) {
+        return crate::wake::send(target);
     }
 
     if let Some(id) = name.filter(|id| queue::is_id(id)) {
