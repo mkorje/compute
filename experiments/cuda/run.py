@@ -14,6 +14,7 @@ Usage: python3 run.py BUILD_DIR [STEPS]
 """
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -143,6 +144,7 @@ def run_arm(build, steps, name):
     log = [line for line in err.read_text().splitlines() if "Error]" in line or "counter:" in line]
     if log:
         report["first error"] = log[0].split("REASON=")[-1][:160]
+    shutil.rmtree(work)
     return report
 
 
