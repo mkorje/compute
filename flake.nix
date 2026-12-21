@@ -31,6 +31,10 @@
           inherit pkgs;
           module = self.nixosModules.default;
         };
+        criu = import ./nix/criu-test.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+        };
         ssh = import ./nix/ssh-test.nix {
           inherit pkgs;
           module = self.nixosModules.default;

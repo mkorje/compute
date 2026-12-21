@@ -23,8 +23,8 @@ you remove the job directory.
 Use disposable or replay-safe outputs. A restore can repeat writes, and
 files are not rolled back. The foreground wrapper holds an advisory lock.
 If the wrapper alone dies, check the process has stopped before resuming.
-This prototype supports one checkpoint image per job. It cannot checkpoint
-GPU state. experiments/cuda records why.
+This prototype supports one checkpoint image per job. Only queued jobs
+submitted with `--criu` keep GPU state. See GPU jobs and CRIU below.
 
 ## NixOS worker
 
@@ -128,6 +128,51 @@ skips links that point outside the tree. A failed transfer can leave a partial
 `.upload-*` directory on the worker or an incomplete local destination.
 The worker queues a job only after rsync succeeds. Fetch copies the entire
 working tree at the time of the request, including inputs.
+
+### GPU jobs and CRIU
+
+DMTCP cannot restore CUDA state, but CRIU can when it holds two
+capabilities. Both the worker and each job opt in:
+
+```nix
+services.compute.queue = {
+  user = "alice";
+  criu = true; # CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE for the queue
+  gpu = true; # NVIDIA devices for queued jobs
+};
+```
+
+```sh
+compute submit --criu --interval 1800 -- python3 train.py
+```
+
+`queue.gpu` opens only the NVIDIA device nodes. Leave it off on a worker
+whose GPU serves other things. Jobs submitted with `--no-checkpoint` can use
+the GPU without `queue.criu`.
+
+Before each dump, compute asks the CUDA driver to move the job's GPU memory
+into host memory, then resumes it. The job pauses meanwhile. Images are
+uncompressed and include the GPU memory, so they can be large. Stops may
+take up to ten minutes.
+
+The queue service holds the capabilities, and compute passes them to CRIU
+alone. Jobs and helpers start without any, and restores run without
+CAP_SYS_PTRACE. CRIU restores the capabilities recorded in an image, so a
+hook kills any restored process that holds one. A bug in CRIU's dump could
+still expose CAP_SYS_PTRACE to a hostile job. As with the rest of the
+queue, run only trusted commands. experiments/cuda records the reasoning.
+
+- compute starts a CRIU job in its own session. Processes that leave the
+  job's process tree are not saved.
+- A restore needs the job's original process IDs. compute starts CRIU jobs
+  at a random ID in the upper half of `kernel.pid_max`, so a clash after a
+  reboot is unlikely. If one happens, the restore fails, and so does the job.
+- CRIU refuses to restore files whose size changed after the dump, except
+  files open for appending. After a crash, a job that holds other files
+  open for writing may not resume. Appended output can repeat.
+- Established TCP connections and files in the service's private /tmp do
+  not survive a restore.
+- Paired working-tree snapshots apply only to DMTCP jobs.
 
 ## Store paths and garbage collection
 

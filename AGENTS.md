@@ -32,13 +32,25 @@ practical and ordinary commands such as `compute status` over SSH.
   launch. src/shutdown.rs requests a fresh image before planned stops.
   DMTCP can acknowledge a checkpoint before the writer finishes. Wait for
   publication. It refuses requests during a periodic checkpoint, so retry.
+- src/criu.rs checkpoints queued jobs submitted with --criu, and src/cuda.c
+  moves CUDA state around each dump. The queue service then holds
+  CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE. src/caps.rs clears ambient and
+  inheritable sets for every job and helper. Only dumps keep CAP_SYS_PTRACE,
+  which Yama requires because the job is CRIU's sibling. Restores recreate
+  the job as CRIU's child for the supervisor to adopt. CRIU restores image
+  capabilities unchecked, so compute, run as the pre-resume script, kills
+  restored processes that hold any. Jobs lead their own session and start
+  at a random PID in the upper half of pid_max. A restore needs the same
+  PIDs, which a fresh boot would otherwise have reused.
 - src/hook.c and src/snapshot.rs implement opt-in paired working-tree recovery
   using a DMTCP RESUME hook, Unix socket and reflink copies. Only managed
   work directories may be rolled back. Preserve the last complete pair on
   failure. Logs and external effects can repeat. Check glibc compatibility.
 - nix/nixos.nix defines worker limits, declared jobs, queued jobs and wake
   targets. Preserve idle CPU scheduling, nice 19, idle I/O, memory limits,
-  and GPU isolation by default. nix/home-manager.nix configures the client.
+  and GPU isolation by default. queue.criu grants the capabilities and
+  queue.gpu opens only NVIDIA devices. nix/home-manager.nix configures the
+  client.
 - HTCondor was marked broken in the original nixpkgs pin and a scoped linker
   workaround failed. The current backend uses systemd and SSH. Central
   scheduling and automatic placement remain open design questions.
@@ -66,7 +78,9 @@ covers path activation, planned stops, a declared job, a failed snapshot,
 a forced crash and a planned reboot. Run it alone with
 `nix build -L .#checks.x86_64-linux.vm`. nix/ssh-test.nix boots a client
 and two workers to cover staging, fetching and automatic selection over
-real SSH. Nix may warn about the custom
+real SSH. nix/criu-test.nix enables queue.criu with Yama at 1 and covers
+CRIU jobs without a GPU: capabilities, stops, a crash, a reboot, pause,
+cancel and a tampered image. Nix may warn about the custom
 homeManagerModules output. Evaluate Home Manager separately with the
 sibling dotfiles input.
 

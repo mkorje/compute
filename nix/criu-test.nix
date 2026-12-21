@@ -1,0 +1,210 @@
+{ pkgs, module }:
+let
+  python = pkgs.lib.getExe pkgs.python3;
+  criu = pkgs.lib.getExe' pkgs.criu "criu";
+  # Appends consecutive integers until released, syncing each one so that a
+  # crash loses nothing written before the last checkpoint.
+  counting = pkgs.writeText "counting.py" ''
+    import os, sys, time
+    i = 0
+    while not os.path.exists(sys.argv[1]):
+        with open("numbers", "a") as output:
+            print(i, file=output)
+            output.flush()
+            os.fsync(output.fileno())
+        i += 1
+        time.sleep(0.1)
+  '';
+in
+pkgs.testers.runNixOSTest {
+  name = "compute-criu";
+  nodes.worker = {
+    imports = [ module ];
+    virtualisation = {
+      additionalPaths = [ counting ];
+      memorySize = 2048;
+      cores = 2;
+    };
+    # As on the desktop: without CAP_SYS_PTRACE, trace only descendants.
+    boot.kernel.sysctl."kernel.yama.ptrace_scope" = 1;
+    services.journald.settings.Journal.Storage = "persistent";
+    users.users.tester.isNormalUser = true;
+    services.compute = {
+      enable = true;
+      queue.user = "tester";
+      queue.criu = true;
+    };
+  };
+
+  testScript = ''
+    queue = "/var/lib/compute-queue"
+    runtime = "/run/compute/compute-queue"
+    release = f"{queue}/release"
+    none = ["0000000000000000"]
+    # CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE
+    criu_caps = ["0000010000080000"]
+
+
+    def as_tester(command):
+        return worker.succeed(f"runuser -u tester -- {command}")
+
+
+    def caps(pid):
+        # The distinct inheritable, permitted, effective and ambient sets.
+        return sorted(set(worker.succeed(
+            f"grep -E '^Cap(Inh|Prm|Eff|Amb)' /proc/{pid}/status | cut -f2"
+        ).split()))
+
+
+    def wait(command, timeout=60):
+        try:
+            return worker.wait_until_succeeds(command, timeout=timeout)
+        except Exception:
+            print(worker.execute(
+                f"cat {job}/result {job}/log; journalctl -o cat -u compute-queue.service;"
+                f" grep -E 'Error|Warn' {task}/criu-dump.log"
+            )[1])
+            raise
+
+
+    def adopted():
+        # CRIU restored the job under its PID, and this boot's supervisor adopted it.
+        wait(
+            f"parent=$(ps -o ppid= -p {pid} | tr -d ' ') && test -n \"$parent\""
+            f" && test \"$parent\" = \"$(cat {runtime}/criu)\""
+        )
+        t.assertEqual(caps(pid), none)
+
+
+    def numbers():
+        return [int(n) for n in worker.succeed(f"cat {output}").split()]
+
+
+    def wait_for_numbers(minimum):
+        wait(f"test $(wc -l < {output}) -ge {minimum}", timeout=120)
+        return numbers()
+
+
+    def stopped_cleanly(unit):
+        result = worker.succeed(f"systemctl show -P Result {unit}").strip()
+        t.assertEqual(result, "success", worker.succeed(f"journalctl -o cat -u {unit}"))
+
+
+    start_all()
+    worker.wait_for_unit("multi-user.target")
+
+    with subtest("a CRIU job runs without the worker's capabilities"):
+        worker.succeed("test $(cat /proc/sys/kernel/yama/ptrace_scope) = 1")
+        job_id = as_tester(
+            f"compute submit --criu --interval 2 -- ${python} ${counting} {release}"
+        ).strip()
+        job = f"{queue}/{job_id}"
+        task = f"{job}/compute/jobs/task"
+        output = f"{job}/work/numbers"
+        wait(f"test -L {task}/current")
+        pid = worker.succeed(f"cat {task}/pid").strip()
+        t.assertEqual(caps(pid), none)
+        # Far above the PIDs a fresh boot uses, so a restore finds it free.
+        t.assertGreater(int(pid), int(worker.succeed("cat /proc/sys/kernel/pid_max")) // 2)
+        t.assertEqual(caps(worker.succeed(f"cat {runtime}/criu").strip()), criu_caps)
+        wait_for_numbers(20)
+
+    with subtest("a planned stop saves the job, which resumes without repeating output"):
+        before = worker.succeed(f"readlink {task}/current")
+        # The path unit restarts the service while work is pending.
+        worker.succeed("systemctl stop compute-queue.path compute-queue.service")
+        stopped_cleanly("compute-queue.service")
+        t.assertNotEqual(worker.succeed(f"readlink {task}/current"), before)
+        worker.fail("pgrep -u tester -f ${counting}")
+        saved = numbers()
+        worker.succeed("systemctl start compute-queue.path")
+        worker.wait_for_unit("compute-queue.service")
+        adopted()
+        current = wait_for_numbers(len(saved) + 20)
+        t.assertEqual(current, list(range(len(current))))
+
+    with subtest("power loss resumes from the last periodic checkpoint"):
+        worker.crash()
+        worker.start()
+        worker.wait_for_unit("compute-queue.service")
+        adopted()
+        after = wait_for_numbers(len(current) + 20)
+        # Lines written after the checkpoint repeat, but none go missing.
+        t.assertEqual(set(after), set(range(max(after) + 1)))
+
+    with subtest("a planned shutdown saves the job"):
+        worker.shutdown()
+        worker.start()
+        worker.wait_for_unit("multi-user.target")
+        journal = worker.succeed("journalctl -b -1 -o cat -u compute-queue.service")
+        t.assertIn("Deactivated successfully", journal)
+        t.assertNotIn("Failed with result", journal)
+        worker.wait_for_unit("compute-queue.service")
+        adopted()
+        wait_for_numbers(len(numbers()) + 20)
+
+    with subtest("pausing saves and stops a CRIU job"):
+        as_tester("compute pause")
+        worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {job}/log", timeout=90)
+        worker.fail("pgrep -u tester -f ${counting}")
+        as_tester("compute resume")
+        worker.wait_until_succeeds("pgrep -u tester -f ${counting}", timeout=60)
+        wait_for_numbers(len(numbers()) + 20)
+
+    with subtest("the released job completes"):
+        worker.succeed(f"touch {release}")
+        worker.wait_until_succeeds(f"grep -qx completed {job}/result", timeout=60)
+        final = numbers()
+        t.assertEqual(set(final), set(range(max(final) + 1)))
+        worker.succeed(f"test ! -e {job}/roots", f"test ! -e {task}/roots")
+
+    with subtest("other jobs on a CRIU worker run without capabilities"):
+        plain = as_tester("compute submit -- sleep 600").strip()
+        worker.wait_until_succeeds("pgrep -u tester -x sleep", timeout=60)
+        drain = worker.succeed("systemctl show -P MainPID compute-queue.service").strip()
+        for pid in worker.succeed("pgrep -u tester").split():
+            if pid != drain:
+                t.assertEqual(caps(pid), none, worker.succeed(f"ps -o args= -p {pid} || true"))
+        t.assertIn("cancelled", as_tester(f"compute cancel {plain}"))
+
+    with subtest("cancelling stops a CRIU job"):
+        running = as_tester("compute submit --criu -- sleep 600").strip()
+        worker.wait_until_succeeds(f"test -e {runtime}/criu", timeout=60)
+        t.assertIn("cancelled", as_tester(f"compute cancel {running}"))
+        worker.wait_until_fails("pgrep -u tester -x sleep", timeout=30)
+
+    with subtest("a tampered image cannot give a job capabilities"):
+        victim = as_tester(
+            f"compute submit --criu --interval 2 -- ${python} ${counting} {queue}/never"
+        ).strip()
+        vtask = f"{queue}/{victim}/compute/jobs/task"
+        worker.wait_until_succeeds(f"test -L {vtask}/current", timeout=60)
+        as_tester("compute pause")
+        worker.wait_until_succeeds(
+            f"grep -q 'paused after a checkpoint' {queue}/{victim}/log", timeout=90
+        )
+        # Any process of the queue user could write an image of a process
+        # holding the one capability CRIU keeps while restoring.
+        worker.succeed(
+            "systemd-run --unit privileged --uid=tester -p StandardOutput=null"
+            " -p AmbientCapabilities=CAP_CHECKPOINT_RESTORE"
+            " ${python} -c 'import time; time.sleep(600)'"
+        )
+        evil = worker.wait_until_succeeds(
+            "systemctl show -P MainPID privileged | grep -vx 0"
+        ).strip()
+        t.assertEqual(caps(evil), ["0000010000000000"])
+        worker.succeed(
+            f"mkdir {vtask}/images/99",
+            f"${criu} dump -t {evil} -D {vtask}/images/99 -L /var/empty --manage-cgroups=ignore",
+            f"chown -R tester {vtask}/images/99",
+            f"ln -sfn images/99 {vtask}/current",
+            f"echo {evil} > {vtask}/pid",
+        )
+        as_tester("compute resume")
+        worker.wait_until_succeeds(f"test -e {queue}/{victim}/result", timeout=60)
+        t.assertIn("failed", worker.succeed(f"cat {queue}/{victim}/result"))
+        worker.succeed(f"grep -q 'holds capabilities' {queue}/{victim}/log")
+        worker.fail("pgrep -u tester -f time.sleep")
+  '';
+}

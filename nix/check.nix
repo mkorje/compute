@@ -37,6 +37,7 @@ in
 assert host.config.environment.etc."compute/wake/desktop".text == "02:00:00:00:00:01 192.168.1.255";
 assert services.compute-queue.serviceConfig.User == "tester";
 assert services.compute-queue.serviceConfig.PrivateDevices;
+assert !(services.compute-queue.serviceConfig ? AmbientCapabilities);
 assert builtins.elem "COMPUTE_SNAPSHOT_WORK=1" services.compute-queue.serviceConfig.Environment;
 assert services.compute-queue.serviceConfig.Nice == 19;
 assert services.compute-demo.serviceConfig.Nice == 19;

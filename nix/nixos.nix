@@ -112,6 +112,12 @@ in
       description = "Named Wake-on-LAN targets accessible from this relay.";
     };
     queue.snapshotWork = lib.mkEnableOption "paired reflink snapshots for checkpointed queue jobs";
+    queue.criu = lib.mkEnableOption ''
+      CRIU checkpoints for queued jobs submitted with --criu, which also keep
+      CUDA state. The queue service receives CAP_CHECKPOINT_RESTORE and
+      CAP_SYS_PTRACE, and passes neither to jobs
+    '';
+    queue.gpu = lib.mkEnableOption "NVIDIA GPU access for queued jobs";
     queue.user = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -181,17 +187,52 @@ in
         compute-queue = {
           description = "Drain the persistent compute queue";
           restartIfChanged = false;
-          serviceConfig = workerConfig // {
-            User = queueUser;
-            WorkingDirectory = queueDir;
-            ReadWritePaths = [ queueDir ];
-            ProtectHome = "read-only";
-            ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
-            Environment =
-              workerConfig.Environment
-              ++ [ "PATH=/run/current-system/sw/bin" ]
-              ++ lib.optional cfg.queue.snapshotWork "COMPUTE_SNAPSHOT_WORK=1";
-          };
+          serviceConfig =
+            workerConfig
+            // {
+              User = queueUser;
+              WorkingDirectory = queueDir;
+              ReadWritePaths = [ queueDir ];
+              ProtectHome = "read-only";
+              ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
+              Environment =
+                workerConfig.Environment
+                ++ [
+                  "PATH=${lib.optionalString cfg.queue.criu "${pkgs.criu}/bin:"}/run/current-system/sw/bin"
+                ]
+                ++ lib.optional cfg.queue.snapshotWork "COMPUTE_SNAPSHOT_WORK=1"
+                # Saving GPU memory can take minutes. Stay inside TimeoutStopSec.
+                ++ lib.optional cfg.queue.criu "COMPUTE_STOP_TIMEOUT=540";
+            }
+            // lib.optionalAttrs cfg.queue.criu {
+              # compute passes these to CRIU alone. Without CAP_SYS_PTRACE,
+              # Yama lets CRIU dump only its own descendants.
+              AmbientCapabilities = [
+                "CAP_CHECKPOINT_RESTORE"
+                "CAP_SYS_PTRACE"
+              ];
+              CapabilityBoundingSet = [
+                "CAP_CHECKPOINT_RESTORE"
+                "CAP_SYS_PTRACE"
+              ];
+              TimeoutStopSec = 600;
+            }
+            // lib.optionalAttrs (cfg.queue.criu || cfg.queue.gpu) {
+              # PrivateDevices also adds a seccomp filter, and CRIU needs
+              # CAP_SYS_ADMIN to suspend one. The device policy alone still
+              # allows only the standard pseudo devices.
+              PrivateDevices = false;
+              DevicePolicy = "closed";
+              DeviceAllow = lib.optionals cfg.queue.gpu (
+                map (class: "char-${class} rw") [
+                  "nvidia"
+                  "nvidiactl"
+                  "nvidia-modeset"
+                  "nvidia-uvm"
+                  "nvidia-caps"
+                ]
+              );
+            };
         };
       };
   };
