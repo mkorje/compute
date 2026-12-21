@@ -15,11 +15,14 @@ step, prints each step exactly once and exits successfully.
 Usage: python3 run.py BUILD_DIR [STEPS] [ARM...]
 
 The default arms need no privileges. The criu arm needs the ambient
-capabilities CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE, which it passes to
-CRIU alone. The counter and toggle get none, and the restore runs without
-CAP_SYS_PTRACE when it can, so a tampered image cannot hand that to the job.
-It retries with CAP_SYS_PTRACE and reports whether it needed it. Grant them
-to a transient unit that runs as you:
+capabilities CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE, and only the dump
+receives both. Yama lets a process without CAP_SYS_PTRACE trace only its
+descendants, and the counter is CRIU's sibling. The restore keeps only
+CAP_CHECKPOINT_RESTORE. It recreates the counter as CRIU's child, which this
+script adopts as a subreaper. CRIU restores capabilities from the image, so
+pre-resume.sh kills any restored task that holds one before it runs. The
+counter and toggle receive no capabilities. Grant them to a transient unit
+that runs as you:
 
   nix build .#cuda-experiment --out-link result-cuda
   sudo systemd-run --uid="$USER" --pipe --wait --collect --same-dir \
@@ -44,6 +47,7 @@ DRIVER = os.environ.get("CUDA_DRIVER_LIB", "/run/opengl-driver/lib")
 ENV = dict(os.environ, LD_LIBRARY_PATH=DRIVER)
 
 LIBC = ctypes.CDLL(None, use_errno=True)
+PR_SET_CHILD_SUBREAPER = 36
 PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, PR_CAP_AMBIENT_CLEAR_ALL = 47, 3, 4
 CAP_SYS_PTRACE, CAP_CHECKPOINT_RESTORE = 19, 40
 CRIU_CAPS = (1 << CAP_SYS_PTRACE) | (1 << CAP_CHECKPOINT_RESTORE)
@@ -198,8 +202,8 @@ def run_arm(build, steps, name):
     return report
 
 
-def criu(work, action, *args, drop=(), attempt=""):
-    log = work / f"{action}{attempt}.log"
+def criu(work, action, *args, drop=()):
+    log = work / f"{action}.log"
     command = ["criu", action, "--unprivileged", "--images-dir", work / "images",
                "--work-dir", work, "--log-file", log.name, "-v4",
                # toggle moves the GPU state, so CRIU needs no CUDA plugin.
@@ -225,6 +229,7 @@ def run_criu(build, steps):
     if CRIU_CAPS & ~capabilities(kind="CapAmb"):
         report["error"] = "needs ambient CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE"
         return report
+    prctl(PR_SET_CHILD_SUBREAPER, 1, 0)
     work = Path(tempfile.mkdtemp(prefix="cuda-criu-"))
     (work / "images").mkdir()
     out, err = work / "out", work / "err"
@@ -245,19 +250,10 @@ def run_criu(build, steps):
             report["image MiB"] = round(
                 sum(f.stat().st_size for f in (work / "images").iterdir()) / 2**20, 1
             )
-            # --restore-sibling makes the restored counter our child again.
-            restore = ("restore", "--restore-detached", "--restore-sibling")
-            try:
-                criu(work, *restore, drop=(CAP_SYS_PTRACE,))
-                report["restore without CAP_SYS_PTRACE"] = "ok"
-            except RuntimeError as error:
-                report["restore without CAP_SYS_PTRACE"] = str(error)[:200]
-                # Free the PID if CRIU left a killed sibling behind.
-                try:
-                    os.waitpid(counter.pid, os.WNOHANG)
-                except ChildProcessError:
-                    pass
-                criu(work, *restore, attempt="-with-ptrace")
+            # The restored counter is CRIU's child until CRIU exits and we
+            # adopt it.
+            criu(work, "restore", "--restore-detached",
+                 "--action-script", build / "pre-resume", drop=(CAP_SYS_PTRACE,))
             restored = counter.pid
             report["restored caps"] = hex(capabilities(restored))
             report["restored state"] = toggle(build, "state", restored)

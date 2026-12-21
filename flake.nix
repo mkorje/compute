@@ -70,6 +70,8 @@
                 cc -O2 -Wall -Wextra -o "$out/$program" ${./experiments/cuda}/$program.c \
                   -Wl,-rpath,${pkgs.addDriverRunpath.driverLink}/lib
               done
+              install -m755 ${./experiments/cuda/pre-resume.sh} "$out/pre-resume"
+              patchShebangs "$out/pre-resume"
             '';
           in
           pkgs.writeShellApplication {
