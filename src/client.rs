@@ -1,8 +1,10 @@
+use crate::queue;
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
+use std::io::Write;
 use std::os::unix::process::CommandExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::{HELP, validate_name};
 
@@ -18,6 +20,33 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         env::var_os("COMPUTE_HOST")
     };
     let action = args.first().and_then(|s| s.to_str()).ok_or(HELP)?;
+    let remote = host.filter(|host| host != "local");
+    if action == "submit" {
+        let data = queue::submit(&args[1..])?;
+        let Some(host) = remote else {
+            return queue::enqueue(&data);
+        };
+        let mut ssh = Command::new("ssh")
+            .arg("-T")
+            .arg("--")
+            .arg(host)
+            .args(["compute", "queue-receive"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut stdin = ssh.stdin.take().unwrap();
+        let sent = stdin
+            .write_all(&(data.len() as u64).to_be_bytes())
+            .and_then(|_| stdin.write_all(&data));
+        drop(stdin);
+        let status = ssh.wait()?;
+        sent?;
+        if !status.success() {
+            return Err(
+                format!("submission failed ({status}), check status before retrying").into(),
+            );
+        }
+        return Ok(());
+    }
     let name = args
         .get(1)
         .map(|arg| arg.to_str().ok_or(HELP))
@@ -30,7 +59,7 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     }
 
     // SSH invokes a shell. Forward only the fixed verbs and validated job names.
-    if let Some(host) = host.filter(|host| host != "local") {
+    if let Some(host) = remote {
         return Err(Command::new("ssh")
             .arg("--")
             .arg(host)
@@ -40,11 +69,27 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             .into());
     }
 
+    if let Some(id) = name.filter(|id| queue::is_id(id)) {
+        return match action {
+            "status" => queue::status(Some(id)),
+            "logs" => queue::logs(id),
+            _ => Err("queued jobs start automatically".into()),
+        };
+    }
     let mut command = match (action, name) {
         ("status", None) => {
-            let jobs = std::fs::read_to_string("/etc/compute/jobs")?;
+            let has_queue = queue::available();
+            if has_queue {
+                queue::status(None)?;
+            }
+            let jobs = match std::fs::read_to_string("/etc/compute/jobs") {
+                Err(e) if has_queue && e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                other => other?,
+            };
             if jobs.is_empty() {
-                println!("No jobs configured");
+                if !has_queue {
+                    println!("No jobs configured");
+                }
                 return Ok(());
             }
             let mut cmd = Command::new("systemctl");

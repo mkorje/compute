@@ -1,4 +1,5 @@
 mod client;
+mod queue;
 
 use std::env;
 use std::error::Error;
@@ -13,6 +14,7 @@ use std::process::{Command, ExitCode};
 const HELP: &str = "Usage:
   compute local run NAME [--interval SECONDS] -- COMMAND [ARG...]
   compute local resume NAME
+  compute [--host SSH_ALIAS|local] submit [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
   compute [--host SSH_ALIAS|local] status [NAME]
   compute [--host SSH_ALIAS|local] start NAME
   compute [--host SSH_ALIAS|local] logs NAME
@@ -46,6 +48,14 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     let first = args.next().unwrap_or_default();
     if first.is_empty() || first == "--help" || first == "-h" {
         println!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "queue-drain" {
+        queue::drain()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "queue-receive" {
+        queue::receive()?;
         return Ok(ExitCode::SUCCESS);
     }
     if first != "local" {

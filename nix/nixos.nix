@@ -8,6 +8,19 @@
 let
   cfg = config.services.compute;
   inherit (lib) mkOption types;
+  queueUser = cfg.queue.user;
+  hasQueue = queueUser != null;
+  queueDir = "/var/lib/compute-queue";
+  workerConfig = {
+    Slice = "batch.slice";
+    Nice = 19;
+    IOSchedulingClass = "idle";
+    PrivateDevices = true;
+    PrivateTmp = true;
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    UMask = "0077";
+  };
   jobType = types.submodule {
     options = {
       command = mkOption {
@@ -37,21 +50,13 @@ let
       description = "Checkpointed computation ${name}";
       wantedBy = lib.optional job.startAtBoot "multi-user.target";
       restartIfChanged = false;
-      serviceConfig = {
+      serviceConfig = workerConfig // {
         User = "compute";
         StateDirectory = state;
         StateDirectoryMode = "0700";
         WorkingDirectory = "/var/lib/${state}";
-        Slice = "batch.slice";
         RemainAfterExit = true;
-        Nice = 19;
-        IOSchedulingClass = "idle";
-        PrivateDevices = true;
-        PrivateTmp = true;
-        NoNewPrivileges = true;
-        ProtectSystem = "strict";
         ProtectHome = true;
-        UMask = "0077";
       };
       script = ''
         export HOME="$STATE_DIRECTORY"
@@ -81,6 +86,11 @@ in
       default = { };
       description = "Persistent jobs keyed by unique run name. Use a fresh name when changing a command.";
     };
+    queue.user = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Enable a private persistent queue for this unprivileged login user.";
+    };
     memoryHigh = mkOption {
       type = types.str;
       default = "40%";
@@ -94,9 +104,20 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = lib.mapAttrsToList (name: _: {
-      assertion = builtins.match "[a-zA-Z0-9_-]+" name != null;
-      message = "Invalid compute job name '${name}'. Use letters, digits, underscores and hyphens.";
+    assertions = [
+      {
+        assertion =
+          !hasQueue
+          || (builtins.hasAttr queueUser config.users.users && config.users.users.${queueUser}.isNormalUser);
+        message = "services.compute.queue.user must name a normal NixOS user.";
+      }
+    ]
+    ++ lib.mapAttrsToList (name: _: {
+      assertion =
+        name != "queue"
+        && builtins.match "q-[0-9]{20}" name == null
+        && builtins.match "[a-zA-Z0-9_-]+" name != null;
+      message = "Invalid or reserved compute job name '${name}'. Use letters, digits, underscores and hyphens.";
     }) cfg.jobs;
     users.groups.compute = { };
     users.users.compute = {
@@ -112,6 +133,30 @@ in
       MemoryMax = cfg.memoryMax;
       MemorySwapMax = 0;
     };
-    systemd.services = lib.mapAttrs' jobService cfg.jobs;
+    systemd.tmpfiles.rules = lib.optionals hasQueue [
+      "d ${queueDir} 0700 ${queueUser} - -"
+      "d ${queueDir}/pending 0700 ${queueUser} - -"
+    ];
+    systemd.paths.compute-queue = lib.mkIf hasQueue {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "systemd-tmpfiles-setup.service" ];
+      pathConfig.DirectoryNotEmpty = "${queueDir}/pending";
+    };
+    systemd.services =
+      lib.mapAttrs' jobService cfg.jobs
+      // lib.optionalAttrs hasQueue {
+        compute-queue = {
+          description = "Drain the persistent compute queue";
+          restartIfChanged = false;
+          serviceConfig = workerConfig // {
+            User = queueUser;
+            WorkingDirectory = queueDir;
+            ReadWritePaths = [ queueDir ];
+            ProtectHome = "read-only";
+            ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
+            Environment = "PATH=/run/current-system/sw/bin";
+          };
+        };
+      };
   };
 }

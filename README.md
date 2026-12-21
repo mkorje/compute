@@ -21,7 +21,7 @@ you remove the job directory.
 Use disposable or replay-safe outputs. A restore can repeat writes, and
 files are not rolled back. The foreground wrapper holds an advisory lock.
 If the wrapper alone dies, check the process has stopped before resuming.
-This prototype supports one checkpoint image per job. Distributed submission,
+This prototype supports one checkpoint image per job. Automatic machine selection,
 GPU state and filesystem snapshots are future work.
 
 ## NixOS worker
@@ -57,6 +57,42 @@ fails visibly and a fresh name is needed to start over. Boot recovery requires
 compatible binaries and a persistent working directory. There is no final
 checkpoint on shutdown. The example limits apply to all jobs combined.
 
+## Persistent queue
+
+Each worker has its own queue. Enable it for one trusted login account in
+the NixOS module above. Use the same account for SSH submissions.
+
+```nix
+services.compute.queue.user = "admin";
+```
+
+On an impermanent host, persist `/var/lib/compute-queue` with owner
+`admin` and mode `0700`. This directory contains pending commands, logs,
+checkpoints and results. It must be on persistent storage before the first
+submission. Jobs run as the selected user with the same CPU, memory and
+device policy as declared jobs. They can read this account's files. Only
+submit trusted code. The queue is separate from declared jobs.
+
+```sh
+id=$(compute --host meness submit --interval 300 -- python3 /srv/simulation.py)
+compute --host meness status
+compute --host meness logs "$id"
+compute --host meness submit --no-checkpoint -- ffmpeg -i /srv/input.mp4 output.mkv
+```
+
+Install the executable on the worker's system PATH or use an absolute path.
+Arguments are transferred over SSH as data. Input files must already be on
+the worker. Each job starts in `/var/lib/compute-queue/ID/work`, which also
+holds relative outputs. The service sees the home directory read-only.
+Standard input is closed. Logs combine stdout and stderr.
+
+A systemd path unit activates the worker when jobs arrive and after boot.
+It runs one queued job at a time. Checkpointing defaults to once an hour.
+An interruption before the first checkpoint can leave the job failed.
+`--no-checkpoint` runs without DMTCP and marks interrupted commands instead
+of replaying them. If SSH disconnects before an ID comes back, check status
+before resubmitting. Completed job directories remain until manually removed.
+
 ## Remote management
 
 Import the Home Manager module on the laptop and use an existing SSH alias.
@@ -79,7 +115,7 @@ compute --host local status
 ```
 
 The client uses OpenSSH to invoke compute on the selected worker.
-The account needs journal access for logs and systemd authorization for starts.
+For declared jobs the account needs journal access for logs and systemd authorization for starts.
 The modules leave these permissions to the host. Each worker manages its own
 declared jobs. Host selection is explicit and there is no central queue.
 
