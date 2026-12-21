@@ -2,11 +2,16 @@
   description = "Checkpoint local CPU jobs with DMTCP";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/0e38b80e89954d74990f056730ca713b6d95cdd6";
 
-  outputs = { nixpkgs, ... }:
+  outputs = { self, nixpkgs, ... }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
     in {
+      nixosModules.default = import ./nix/nixos.nix { compute = self; };
+      checks.${system}.module = import ./nix/check.nix {
+        inherit nixpkgs system;
+        module = self.nixosModules.default;
+      };
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
         pname = "compute";
         version = "0.1.0";

@@ -1,0 +1,107 @@
+{ compute }:
+{ config, lib, pkgs, ... }:
+let
+  cfg = config.services.compute;
+  inherit (lib) mkOption types;
+  jobType = types.submodule {
+    options = {
+      command = mkOption {
+        type = types.nonEmptyListOf types.str;
+        description = "Executable and arguments. Use a Nix store executable for reproducible jobs.";
+      };
+      interval = mkOption {
+        type = types.ints.positive;
+        default = 3600;
+        description = "Seconds between DMTCP checkpoints.";
+      };
+      startAtBoot = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Start or recover this job at boot.";
+      };
+    };
+  };
+
+  jobService = name: job:
+    let
+      state = "compute-${name}";
+      executable = lib.getExe' cfg.package "compute";
+    in lib.nameValuePair state {
+      description = "Checkpointed computation ${name}";
+      wantedBy = lib.optional job.startAtBoot "multi-user.target";
+      restartIfChanged = false;
+      serviceConfig = {
+        User = "compute";
+        StateDirectory = state;
+        StateDirectoryMode = "0700";
+        WorkingDirectory = "/var/lib/${state}";
+        Slice = "batch.slice";
+        Nice = 19;
+        IOSchedulingClass = "idle";
+        PrivateDevices = true;
+        PrivateTmp = true;
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        UMask = "0077";
+      };
+      script = ''
+        export HOME="$STATE_DIRECTORY"
+        export XDG_STATE_HOME="$STATE_DIRECTORY"
+        job="$STATE_DIRECTORY/compute/jobs/${name}"
+        if test -f "$job/finished"; then
+          exit 0
+        fi
+        if test -d "$job"; then
+          exec ${executable} local resume ${name}
+        fi
+        exec ${executable} local run ${name} --interval ${toString job.interval} -- ${lib.escapeShellArgs job.command}
+      '';
+    };
+in {
+  options.services.compute = {
+    enable = lib.mkEnableOption "low-priority checkpointed CPU jobs";
+    package = mkOption {
+      type = types.package;
+      default = compute.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      defaultText = lib.literalExpression "compute.packages.<system>.default";
+      description = "The compute CLI used by the worker.";
+    };
+    jobs = mkOption {
+      type = types.attrsOf jobType;
+      default = {};
+      description = "Persistent jobs keyed by unique run name. Use a fresh name when changing a command.";
+    };
+    memoryHigh = mkOption {
+      type = types.str;
+      default = "40%";
+      description = "Memory pressure threshold shared by all batch jobs.";
+    };
+    memoryMax = mkOption {
+      type = types.str;
+      default = "50%";
+      description = "Hard memory limit shared by all batch jobs.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = lib.mapAttrsToList (name: _: {
+      assertion = builtins.match "[a-zA-Z0-9_-]+" name != null;
+      message = "Invalid compute job name '${name}'. Use letters, digits, underscores and hyphens.";
+    }) cfg.jobs;
+    users.groups.compute = {};
+    users.users.compute = {
+      isSystemUser = true;
+      group = "compute";
+    };
+    environment.systemPackages = [ cfg.package ];
+    systemd.slices.batch.sliceConfig = {
+      CPUWeight = "idle";
+      IOWeight = 1;
+      MemoryHigh = cfg.memoryHigh;
+      MemoryMax = cfg.memoryMax;
+      MemorySwapMax = 0;
+    };
+    systemd.services = lib.mapAttrs' jobService cfg.jobs;
+  };
+}
