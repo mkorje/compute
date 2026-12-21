@@ -36,6 +36,16 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         host = Some(worker.into());
         args[1] = id.into();
     }
+    if action == "nodes" && args.len() == 1 {
+        return select::nodes();
+    }
+    let submission = if action == "submit" {
+        let mut options = queue::submit(&args[1..])?;
+        host = options.host.take().or(host);
+        Some(options)
+    } else {
+        None
+    };
     let mut prefix = String::new();
     if host
         .as_ref()
@@ -44,7 +54,7 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         match action {
             "status" if args.len() == 1 => return select::status_all(),
             "submit" if host.as_ref().is_some_and(|host| host == "auto") => {
-                let worker = select::auto()?;
+                let worker = select::auto(&submission.as_ref().unwrap().job)?;
                 prefix = format!("{worker}:");
                 host = Some(worker.into());
             }
@@ -59,12 +69,8 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             args[2].as_ref(),
         );
     }
-    if action == "submit" {
-        let (input, options) = match &args[1..] {
-            [flag, path, rest @ ..] if flag == "--input" => (Some(path), rest),
-            rest => (None, rest),
-        };
-        let data = queue::submit(options)?;
+    if let Some(queue::Options { job, input, .. }) = submission {
+        let data = job.encode();
         let upload = input
             .map(|path| transfer::stage(remote.as_deref(), path.as_ref()))
             .transpose()?;

@@ -3,6 +3,7 @@ mod client;
 mod criu;
 mod pressure;
 mod queue;
+mod resources;
 mod roots;
 mod select;
 mod shutdown;
@@ -25,6 +26,8 @@ const HELP: &str = "Usage:
   compute local run NAME [--interval SECONDS] -- COMMAND [ARG...]
   compute local resume NAME
   compute [--host SSH_ALIAS|local|auto] submit [--input DIR] [--criu] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
+    [--cpus N] [--memory SIZE] [--threads N] [--gpu] [--vram SIZE] (before --)
+  compute nodes
   compute [--host SSH_ALIAS|local] wake TARGET
   compute [--host SSH_ALIAS|local] fetch ID NEW_DIR
   compute [--host SSH_ALIAS|local|all] status [NAME|HOST:ID]

@@ -1,0 +1,218 @@
+//! Admission uses a snapshot. CPU affinity and thread hints also apply at launch.
+use std::{fs, io, os::unix::process::CommandExt, process::Command};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Default, Debug, PartialEq)]
+pub struct Request {
+    pub cpus: usize,
+    pub memory: u64,
+    pub gpu: bool,
+    pub vram: u64,
+    pub threads: usize,
+}
+
+pub fn size(value: &str) -> Result<u64> {
+    let (n, unit) = value.split_at(
+        value
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(value.len()),
+    );
+    let shift = match unit.to_ascii_uppercase().as_str() {
+        "" | "B" => 0,
+        "K" | "KIB" => 10,
+        "M" | "MIB" => 20,
+        "G" | "GIB" => 30,
+        "T" | "TIB" => 40,
+        _ => return Err("expected bytes or K, M, G, T (binary units)".into()),
+    };
+    n.parse::<std::num::NonZeroU64>()?
+        .get()
+        .checked_mul(1 << shift)
+        .ok_or_else(|| "size overflow".into())
+}
+
+impl Request {
+    pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "cpus" => self.cpus = value.parse::<std::num::NonZeroUsize>()?.get(),
+            "threads" => self.threads = value.parse::<std::num::NonZeroUsize>()?.get(),
+            "memory" => self.memory = size(value)?,
+            "vram" => {
+                self.vram = size(value)?;
+                self.gpu = true;
+            }
+            _ => return Err("unknown resource".into()),
+        }
+        Ok(())
+    }
+
+    pub fn header(&self) -> String {
+        let mut header = String::new();
+        if self.gpu {
+            header.push_str(" gpu");
+        }
+        for (key, n) in [
+            ("cpus", self.cpus as u64),
+            ("memory", self.memory),
+            ("vram", self.vram),
+            ("threads", self.threads as u64),
+        ] {
+            if n > 0 {
+                header.push_str(&format!(" {key}={n}"));
+            }
+        }
+        header
+    }
+
+    pub fn apply(&self, cmd: &mut Command) -> Result<()> {
+        if self.threads > 0 {
+            for var in [
+                "OMP_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "RAYON_NUM_THREADS",
+            ] {
+                cmd.env(var, self.threads.to_string());
+            }
+        }
+        if self.gpu {
+            let (free, id) = gpu().ok_or("GPU unavailable")?;
+            if free < self.vram {
+                return Err("insufficient free VRAM at launch".into());
+            }
+            cmd.env("CUDA_VISIBLE_DEVICES", id);
+        }
+        if self.cpus > 0 {
+            let mut mask = [0usize; 128];
+            let len = size_of_val(&mask);
+            // SAFETY: the kernel fills our writable CPU bitset for the calling thread.
+            if unsafe { sched_getaffinity(0, len, mask.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            let mut remaining = self.cpus;
+            for word in &mut mask {
+                let mut bits = *word;
+                *word = 0;
+                while bits != 0 && remaining > 0 {
+                    *word |= bits & bits.wrapping_neg();
+                    bits &= bits - 1;
+                    remaining -= 1;
+                }
+            }
+            if remaining > 0 {
+                return Err("insufficient CPUs at launch".into());
+            }
+            // SAFETY: the child makes only a syscall with the captured bitset.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if sched_setaffinity(0, len, mask.as_ptr()) == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "C" {
+    fn sched_getaffinity(pid: i32, len: usize, mask: *mut usize) -> i32;
+    fn sched_setaffinity(pid: i32, len: usize, mask: *const usize) -> i32;
+}
+
+pub fn policy(key: &str) -> Option<String> {
+    fs::read_to_string("/etc/compute/capacity")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            (key == k).then(|| v.to_owned())
+        })
+}
+
+pub fn memory() -> u64 {
+    let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let bytes = |name: &str| {
+        info.lines()
+            .find_map(|line| {
+                line.strip_prefix(name)?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+            * 1024
+    };
+    let available = bytes("MemAvailable:");
+    let limit = fs::read_to_string("/sys/fs/cgroup/batch.slice/memory.max")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| {
+            let max = policy("memoryMax")?;
+            if let Some(percent) = max.strip_suffix('%') {
+                Some((bytes("MemTotal:") as f64 * percent.parse::<f64>().ok()? / 100.) as u64)
+            } else if max == "infinity" {
+                None
+            } else {
+                Some(size(&max).unwrap_or(0))
+            }
+        });
+    let used = fs::read_to_string("/sys/fs/cgroup/batch.slice/memory.current")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    available.min(limit.unwrap_or(u64::MAX).saturating_sub(used))
+}
+
+pub fn gpu() -> Option<(u64, String)> {
+    if policy("gpu").as_deref() != Some("1") {
+        return None;
+    }
+    let mut cmd = Command::new("nvidia-smi");
+    // SAFETY: drop_all makes only system calls.
+    unsafe {
+        cmd.pre_exec(crate::caps::drop_all);
+    }
+    let output = cmd
+        .args([
+            "--query-gpu=uuid,memory.free",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    best_gpu(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+fn best_gpu(csv: &str) -> Option<(u64, String)> {
+    csv.lines()
+        .filter_map(|line| {
+            let (id, free) = line.split_once(',')?;
+            Some((
+                free.trim().parse::<u64>().ok()?.checked_mul(1 << 20)?,
+                id.trim().to_owned(),
+            ))
+        })
+        .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn capacity_units() {
+        assert_eq!(size("6GiB").unwrap(), 6 << 30);
+        for bad in ["0", "-1", "1.2G", "18446744073709551615T", "2GB"] {
+            assert!(size(bad).is_err());
+        }
+        assert_eq!(
+            best_gpu("GPU-a, 4096\nGPU-b, 8192\nGPU-c, N/A"),
+            Some((8 << 30, "GPU-b".into()))
+        );
+    }
+}

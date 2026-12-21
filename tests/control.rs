@@ -128,6 +128,44 @@ fn pause_suspends_a_job_without_checkpoints_until_resumed() {
 }
 
 #[test]
+fn resource_requests() {
+    let q = Queue::new("resources");
+    for args in [["--cpus", "0"], ["--memory", "999T"], ["--cpus", "9999999"]] {
+        assert!(
+            !q.compute(&["submit", args[0], args[1], "--", "true"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let (_, dir) = q.submit(&[
+        "--threads",
+        "3",
+        "--cpus",
+        "1",
+        "--memory",
+        "1K",
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        r#"echo "$OMP_NUM_THREADS $RAYON_NUM_THREADS"; grep Cpus_allowed_list /proc/self/status"#,
+    ]);
+    exits(q.drain());
+    let log = read(&dir.join("log"));
+    assert!(log.contains("3 3"), "{log}");
+    assert!(
+        log.split_whitespace()
+            .last()
+            .unwrap()
+            .parse::<usize>()
+            .is_ok(),
+        "{log}"
+    );
+}
+
+#[test]
 fn automatic_submission_names_the_worker_in_the_job_id() {
     let queue = Queue::new("auto");
     let output = queue

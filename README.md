@@ -97,6 +97,33 @@ An interruption before the first checkpoint can leave the job failed.
 of replaying them. If SSH disconnects before an ID comes back, check status
 before resubmitting. Completed job directories remain until manually removed.
 
+### Resource requests
+
+```sh
+compute nodes
+compute submit --host auto --cpus 4 --memory 8G --threads 4 -- ./simulate
+compute submit --host auto --gpu --vram 6G --input . -- python train.py
+```
+
+`compute nodes` probes COMPUTE_HOSTS. RAM is the smaller of available
+system memory and remaining batch.slice capacity. VRAM is free memory on
+the NVIDIA GPU with the most space. A dash means GPU access is disabled
+or nvidia-smi could not report it. Sizes use bytes or binary K, M, G, T.
+
+Automatic selection filters by requested resources and CRIU support before
+ranking. Named workers also check requests on receipt. RAM and VRAM are
+admission checks, with no reservation or per-job memory limit. The queue
+stays serial. At launch, GPU requests check VRAM again and set
+CUDA_VISIBLE_DEVICES to a GPU UUID. A failed GPU check fails the job.
+`--vram` implies `--gpu`, which requires queue.gpu and uses CRIU unless
+you pass `--no-checkpoint`. `--checkpoint auto` selects this default
+or DMTCP for CPU jobs. It doesn't inspect the executable.
+
+`--cpus N` sets initial Linux affinity to N allowed logical CPUs.
+`--threads N` sets OMP_NUM_THREADS, OPENBLAS_NUM_THREADS, MKL_NUM_THREADS
+and RAYON_NUM_THREADS. Applications may change these settings or need
+their own flags. Neither option changes the worker's idle priority.
+
 ### Pause and cancel
 
 Run `compute pause` to free the worker and `compute resume` to continue.
@@ -166,7 +193,7 @@ compute status "$id"
 compute fetch "$id" ./results
 ```
 
-Place `--input DIR` first. The transfer includes hidden files and executable
+The transfer includes hidden files and executable
 permissions. Use a directory containing only what you intend to send. Rsync
 skips links that point outside the tree. A failed transfer can leave a partial
 `.upload-*` directory on the worker or an incomplete local destination.

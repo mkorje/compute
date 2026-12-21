@@ -21,8 +21,12 @@ in
 pkgs.testers.runNixOSTest {
   name = "compute-ssh";
   nodes = {
-    worker1 = worker;
-    worker2 = worker;
+    worker1 = worker // {
+      virtualisation.cores = 1;
+    };
+    worker2 = worker // {
+      virtualisation.cores = 2;
+    };
     client = {
       users.users.alice.isNormalUser = true;
       environment.systemPackages = [ package ];
@@ -71,6 +75,12 @@ pkgs.testers.runNixOSTest {
         t.assertIn(f"{job}  completed", alice(f"compute --host worker1 status {job}"))
         alice(f"compute --host worker1 fetch {job} results")
         t.assertEqual(alice("cat results/output"), "DATA\n")
+
+    with subtest("requests filter workers before ranking"):
+        t.assertIn("worker2 online 2", alice(f"{hosts} compute nodes"))
+        selected = alice(f"{hosts} compute submit --host auto --cpus 2 --memory 1M --no-checkpoint -- true").strip()
+        t.assertTrue(selected.startswith("worker2:q-"), selected)
+        worker2.wait_until_succeeds(f"grep -qx completed {queue}/{selected.split(':')[1]}/result")
 
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute --host worker1 submit --no-checkpoint -- sleep 600").strip()

@@ -47,11 +47,11 @@ compute nodes
 
 - [x] Probe workers, skip paused and unreachable hosts, prefer shorter queues and lower load per CPU.
 - [x] Run a serial queue per worker under shared idle scheduling and memory limits.
-- [ ] Carry explicit CPU, RAM, GPU and VRAM requests through submission.
-- [ ] Advertise available CPU, memory, GPU policy, free VRAM and checkpoint support.
-- [ ] Filter workers before ranking by load. Exclude meness for GPU work when its GPU is reserved for Frigate. Exclude hosts without enough memory for a 32 GiB job.
-- [ ] Show host state and resource availability with `compute nodes`.
-- [ ] Restrict jobs to their requested CPUs and support a separate thread-count hint.
+- [x] Carry explicit CPU, RAM, GPU and VRAM requests through submission.
+- [x] Advertise available CPU, memory, GPU policy, free VRAM and checkpoint support.
+- [x] Filter workers before ranking by load. Exclude meness for GPU work when its GPU is reserved for Frigate. Exclude hosts without enough memory for a 32 GiB job.
+- [x] Show host state and resource availability with `compute nodes`.
+- [x] Restrict jobs to their requested CPUs and support a separate thread-count hint.
 - [ ] Enforce hard per-job memory budgets inside the worker-wide limit.
 - [ ] Isolate GPU devices per job and reserve VRAM across concurrent users.
 - [ ] Run independent jobs concurrently when they fit available budgets.

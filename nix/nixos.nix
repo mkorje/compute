@@ -190,6 +190,11 @@ in
       group = "compute";
     };
     environment.etc = {
+      "compute/capacity".text = ''
+        gpu=${if cfg.queue.gpu then "1" else "0"}
+        criu=${if cfg.queue.criu then "1" else "0"}
+        memoryMax=${cfg.memoryMax}
+      '';
       "compute/jobs".text = lib.concatStringsSep "\n" (builtins.attrNames cfg.jobs);
     }
     // lib.mapAttrs' (

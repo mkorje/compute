@@ -37,23 +37,36 @@ pub fn publish(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-struct Submission {
+pub struct Submission {
+    pub request: crate::resources::Request,
     // Seconds between checkpoints, or zero for none.
     interval: u32,
-    criu: bool,
+    pub criu: bool,
     args: Vec<OsString>,
 }
 
-// The first field holds the interval, then " criu" for CRIU checkpoints.
+// The first field holds the interval and optional checkpoint and resource flags.
 fn decode(data: &[u8]) -> Result<Submission> {
     let data = data.strip_suffix(&[0]).ok_or("incomplete submission")?;
     let mut fields = data.split(|b| *b == 0);
     let header = std::str::from_utf8(fields.next().unwrap())?;
-    let (interval, criu) = match header.split_once(' ') {
-        Some((interval, "criu")) => (interval.parse()?, true),
-        Some(_) => return Err("this worker does not understand the submission".into()),
-        None => (header.parse()?, false),
-    };
+    let mut parts = header.split(' ');
+    let interval = parts.next().unwrap().parse()?;
+    let mut criu = false;
+    let mut request = crate::resources::Request::default();
+    for field in parts {
+        match field {
+            "criu" => criu = true,
+            "gpu" => request.gpu = true,
+            _ => {
+                let (key, value) = field.split_once('=').ok_or("unknown submission field")?;
+                request.set(key, value)?;
+            }
+        }
+    }
+    if request.gpu && interval != 0 && !criu {
+        return Err("GPU checkpointing requires CRIU".into());
+    }
     let args: Vec<_> = fields.map(|s| OsString::from_vec(s.to_vec())).collect();
     if args.first().is_none_or(|s| s.is_empty()) {
         return Err("missing command".into());
@@ -63,44 +76,73 @@ fn decode(data: &[u8]) -> Result<Submission> {
     }
     Ok(Submission {
         interval,
+        request,
         criu,
         args,
     })
 }
 
-pub fn submit(args: &[OsString]) -> Result<Vec<u8>> {
-    let mut interval = 3600;
-    let mut criu = false;
-    let mut rest = args;
-    let command = loop {
-        rest = match rest {
-            [flag, command @ ..] if flag == "--" => break command,
-            [flag, tail @ ..] if flag == "--criu" => {
-                criu = true;
-                tail
-            }
-            [flag, tail @ ..] if flag == "--no-checkpoint" => {
-                interval = 0;
-                tail
-            }
-            [flag, seconds, tail @ ..] if flag == "--interval" => {
-                let seconds = seconds
+pub struct Options {
+    pub job: Submission,
+    pub input: Option<OsString>,
+    pub host: Option<OsString>,
+}
+
+pub fn submit(args: &[OsString]) -> Result<Options> {
+    let mut args = args.iter();
+    let mut job = Submission {
+        interval: 3600,
+        criu: false,
+        request: Default::default(),
+        args: vec![],
+    };
+    let mut input = None;
+    let mut host = None;
+    loop {
+        let flag = args.next().and_then(|a| a.to_str()).ok_or(crate::HELP)?;
+        let mut value = || args.next().ok_or(crate::HELP);
+        match flag {
+            "--" => break,
+            "--criu" => job.criu = true,
+            "--gpu" => job.request.gpu = true,
+            "--input" if input.is_none() => input = Some(value()?.clone()),
+            "--host" if host.is_none() => host = Some(value()?.clone()),
+            "--no-checkpoint" => job.interval = 0,
+            "--checkpoint" if value()? == "auto" => {}
+            "--interval" => {
+                job.interval = value()?
                     .to_str()
                     .ok_or(crate::HELP)?
-                    .parse::<std::num::NonZeroU32>()?;
-                interval = seconds.get();
-                tail
+                    .parse::<std::num::NonZeroU32>()?
+                    .get()
             }
+            "--cpus" | "--memory" | "--threads" | "--vram" => job
+                .request
+                .set(&flag[2..], value()?.to_str().ok_or(crate::HELP)?)?,
             _ => return Err(crate::HELP.into()),
-        };
-    };
-    let mut data = format!("{interval}{}\0", if criu { " criu" } else { "" }).into_bytes();
-    for arg in command {
-        data.extend_from_slice(arg.as_encoded_bytes());
-        data.push(0);
+        }
     }
-    decode(&data)?;
-    Ok(data)
+    job.criu |= job.request.gpu && job.interval != 0;
+    job.args = args.cloned().collect();
+    decode(&job.encode())?;
+    Ok(Options { job, input, host })
+}
+
+impl Submission {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut data = format!(
+            "{}{}{}\0",
+            self.interval,
+            if self.criu { " criu" } else { "" },
+            self.request.header()
+        )
+        .into_bytes();
+        for arg in &self.args {
+            data.extend_from_slice(arg.as_encoded_bytes());
+            data.push(0);
+        }
+        data
+    }
 }
 
 pub fn receive(upload: Option<&str>) -> Result<()> {
@@ -117,7 +159,9 @@ pub fn receive(upload: Option<&str>) -> Result<()> {
 }
 
 pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<String> {
-    let args = decode(data)?.args;
+    let job = decode(data)?;
+    crate::select::admit(&job)?;
+    let args = job.args;
     let root = root();
     let pending = root.join("pending");
     if !pending.is_dir() {
@@ -195,6 +239,7 @@ fn note(dir: &Path, message: &str) {
 fn execute(root: &Path, dir: &Path) -> Result<Outcome> {
     let Submission {
         interval,
+        request,
         criu,
         args,
     } = decode(&fs::read(dir.join("command"))?)?;
@@ -226,6 +271,7 @@ fn execute(root: &Path, dir: &Path) -> Result<Outcome> {
         }
         cmd
     };
+    request.apply(&mut command)?;
     // Only the CRIU supervisor keeps a CRIU worker's capabilities.
     if !criu {
         // SAFETY: drop_all only makes system calls.
@@ -551,7 +597,15 @@ mod tests {
 
     fn submission(args: &[&str]) -> Result<Submission> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        decode(&submit(&args)?)
+        decode(&submit(&args)?.job.encode())
+    }
+
+    #[test]
+    fn gpu_requests_require_capacity_and_checkpoint_support() {
+        let job = submission(&["--vram", "6G", "--", "train"]).unwrap();
+        assert!(job.criu && job.request.gpu);
+        assert_eq!(job.request.vram, 6 << 30);
+        assert!(submission(&["--gpu", "--no-checkpoint", "--", "train"]).is_ok_and(|j| !j.criu));
     }
 
     #[test]
