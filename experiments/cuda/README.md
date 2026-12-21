@@ -1,8 +1,9 @@
 # CUDA checkpoint experiments
 
 Can compute recover a job whose state lives on an NVIDIA GPU? Short answer:
-not without root. These experiments ran on auseklis (RTX 3060 Ti, driver
-620.85.02, Linux 6.18) with DMTCP 4.1.1 and CRIU 4.3.1, as an ordinary user.
+DMTCP cannot, but CRIU can when it holds two capabilities. These experiments
+ran on auseklis (RTX 3060 Ti, driver 620.85.02, Linux 6.18, Yama
+`ptrace_scope` 1) with DMTCP 4.1.1 and CRIU 4.3.1.
 
 `counter.c` keeps its progress in device memory and verifies every element
 after each step, so a bad restore is detected rather than silently wrong.
@@ -14,16 +15,48 @@ host memory and back. Neither program needs the CUDA toolkit.
 nix run .#cuda-experiment -- 100
 ```
 
-`run.py` runs three arms. It exits 0 when the in-place arm passes, which
-shows that the harness itself is sound.
+`run.py` runs the three DMTCP arms by default and exits 0 when the in-place
+arm passes, which shows that the harness itself is sound. The criu arm needs
+capabilities. Its docstring has the `systemd-run` command that grants them
+to a transient unit running as the invoking user.
 
 | Arm      | What happens                                           | Result |
 |----------|--------------------------------------------------------|--------|
 | control  | DMTCP checkpoints the live CUDA process                | The process dies during the checkpoint (`mmap failed` in `remapShmMaps`) |
 | in-place | toggle suspends, DMTCP checkpoints, toggle resumes     | Passes: 29 MiB image, every step verified |
 | restart  | As in-place, then kill everything and `dmtcp_restart`  | `cuCheckpointProcessRestore` fails with `CUDA_ERROR_OPERATING_SYSTEM` |
+| criu     | toggle suspends, CRIU dumps and kills, CRIU restores under the same PID, toggle resumes | Passes: 175 MiB uncompressed image, every step verified |
 
-## Findings
+## CRIU with scoped capabilities
+
+The passing run gave the unit only CAP_CHECKPOINT_RESTORE and
+CAP_SYS_PTRACE, with `NoNewPrivileges` and a matching bounding set. Each
+process received only what it needed:
+
+- The counter and toggle start with empty ambient and inheritable sets.
+  systemd places ambient capabilities in the inheritable set too, and CRIU
+  would restore that set from the image.
+- `criu dump` receives both capabilities. CAP_CHECKPOINT_RESTORE alone fails
+  because Yama lets a process trace only its descendants, and the job is
+  CRIU's sibling.
+- `criu restore --restore-detached` receives only CAP_CHECKPOINT_RESTORE.
+  The job is recreated as CRIU's child, so Yama allows the restore. The
+  caller is a subreaper and adopts the job when CRIU exits.
+  `--restore-sibling` would need CAP_SYS_PTRACE (`Can't attach to init`).
+- CRIU restores every capability set from the image without checking it
+  (`restore_creds` in `criu/pie/restorer.c`). A tampered image could
+  therefore hand the job whatever the restoring CRIU holds. With only
+  CAP_CHECKPOINT_RESTORE, an image that asks for CAP_SYS_PTRACE fails with
+  `Unable to restore capabilities`.
+- `pre-resume.sh` closes the remaining gap. CRIU runs it after restoring
+  credentials, while every task is still stopped. It kills the tree if any
+  task holds any capability. A failing pre-resume script alone does not
+  abort a restore, but the killed tasks do.
+
+The capability handling was also tested with a CPU-only process in a user
+and PID namespace, where Yama applies in the same way.
+
+## Other findings
 
 - While suspended, the process holds no `/dev/nvidia*` descriptors or
   mappings and no GPU memory. Resuming in place works. A future pause could
@@ -33,29 +66,29 @@ shows that the harness itself is sound.
   `dlopen("libcuda.so.1")` fails under DMTCP. `run.py` sets
   `LD_LIBRARY_PATH=/run/opengl-driver/lib`.
 - The driver identifies the target process by its real PID. A toggle that
-  joins the restarted computation passes the old PID, and the driver finds
-  no `/proc/<old pid>/task`. A toggle outside DMTCP passes the new PID and
-  gets `CUDA_ERROR_NOT_INITIALIZED`.
-- The original PID does not help either. Both phases ran in unprivileged PID
-  namespaces (`unshare -Urpf --mount-proc`). Writing
+  joins the restarted DMTCP computation passes the old PID, and the driver
+  finds no `/proc/<old pid>/task`. A toggle outside DMTCP passes the new PID
+  and gets `CUDA_ERROR_NOT_INITIALIZED`.
+- The original PID does not rescue DMTCP. Both phases ran in unprivileged
+  PID namespaces (`unshare -Urpf --mount-proc`). Writing
   `/proc/sys/kernel/ns_last_pid` placed the restored counter on its original
-  PID, but the driver still answered `CUDA_ERROR_NOT_INITIALIZED`. The restored
-  counter blocked in a futex. In four of five such attempts the namespace
-  stalled before the driver could be queried. That cause was not isolated.
-- Unprivileged CRIU cannot dump the process. In a user, PID and network
-  namespace with loopback up, CRIU dumps private memory. It fails on any
-  shared anonymous mapping, because reading `/proc/PID/map_files` needs
-  CAP_CHECKPOINT_RESTORE in the initial user namespace. The driver keeps
-  several shared `/dev/zero` mappings even while suspended. A plain Python
-  process with one `MAP_SHARED` page reproduces the failure without a GPU.
-  CRIU's CUDA plugin was not loaded, because toggle had already suspended
-  the GPU state.
+  PID, but the driver still answered `CUDA_ERROR_NOT_INITIALIZED`. In four of
+  five such attempts the namespace stalled before the driver could be
+  queried. That cause was not isolated.
+- CRIU without real capabilities cannot recover the job. In a user namespace
+  it dumps the suspended counter, but restoring the original PID needs
+  CAP_CHECKPOINT_RESTORE in the initial user namespace. Inside a new PID
+  namespace the dump fails on shared anonymous mappings, which the driver
+  keeps even while suspended.
+- CRIU must not inherit a terminal on the job's stdin. It refuses to dump a
+  pseudo-terminal slave without its master.
+- CRIU's CUDA plugin was not used (`--libdir /var/empty`). It runs NVIDIA's
+  cuda-checkpoint binary, and toggle does the same work explicitly.
 
 ## What remains
 
-NVIDIA supports CRIU with its cuda-checkpoint plugin. That route needs CRIU
-as root, or wrapped with CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE (plus
-CAP_NET_ADMIN for TCP). It was not tried. It would add privileged
-checkpointing to a worker and would replace DMTCP for GPU jobs. Decide that
-together with the owner of the worker. Until then, workers keep
-`PrivateDevices`, and GPU jobs are not checkpointed.
+The CRIU route works for a single CUDA process. A worker that offers it
+must grant the queue service these two capabilities, so it is opt-in per
+worker and per job. Workers keep `PrivateDevices` by default. The residual
+risk is CRIU's dump, which holds CAP_SYS_PTRACE while it parses state from
+the job it is dumping.

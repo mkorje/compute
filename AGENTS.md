@@ -91,10 +91,14 @@ sibling dotfiles input.
 - experiments/cuda records the CUDA and CRIU experiments. Run them with
   `nix run .#cuda-experiment` on a GPU host. They are not part of flake
   check. DMTCP checkpoints a CUDA process only after the driver moves its
-  state into host memory. A restarted image cannot restore GPU state, even
-  under its original PID. Unprivileged CRIU cannot dump the driver's shared
-  anonymous memory. Privileged CRIU with NVIDIA's plugin is the remaining
-  route. Agree it with the user before granting CRIU root or capabilities.
+  state into host memory, and a restarted image cannot restore GPU state.
+  CRIU restored a CUDA process on auseklis when the user granted a
+  transient unit CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE. The user
+  accepted this route if it stays safely scoped. Only the dump may hold
+  CAP_SYS_PTRACE. Jobs start with empty ambient and inheritable sets. The
+  restore runs as CRIU's child with CAP_CHECKPOINT_RESTORE alone, and a
+  pre-resume check kills any restored task that holds a capability. CRIU
+  restores capabilities from images unchecked.
 - The driver's suspend alone frees the GPU without a checkpoint. A pause
   that releases the GPU for Frigate or AI is a possible follow-up.
   Coordinate any real suspend, reboot or deployment with the user.
