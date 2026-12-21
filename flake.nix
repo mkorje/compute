@@ -1,5 +1,5 @@
 {
-  description = "Checkpoint local CPU jobs with DMTCP";
+  description = "Schedule and checkpoint jobs across trusted Linux workers";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
@@ -113,6 +113,7 @@
           rustfmt
           clippy
           rust-analyzer
+          python3
           dmtcp
           rsync
           nixfmt

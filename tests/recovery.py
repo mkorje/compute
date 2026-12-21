@@ -32,7 +32,7 @@ def interrupt(executable, job, runtime):
             time.sleep(0.05)
         time.sleep(1)
         subprocess.run([executable, "checkpoint-active"], env=env, check=True, timeout=15)
-        assert (job / "compute/jobs/task/current/work/numbers").is_file()
+        assert (job / "compute/jobs/task/current/work/numbers").is_file(), (job / "log").read_text()
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
@@ -44,12 +44,14 @@ def interrupt(executable, job, runtime):
 
 
 def test_recovery(executable, root, previous=None):
-    os.environ.update(
-        COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1"
-    )
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1")
     (root / "pending").mkdir()
+    binary = previous or executable
+    # Older packages predate the internal worker entry point.
+    help_text = subprocess.check_output([binary, "--help"], text=True)
+    prefix = [binary, "worker"] if "COMPUTE_SCHEDULER" in help_text else [binary]
     job_id = subprocess.check_output(
-        [previous or executable, *([] if previous else ["worker"]), "submit", "--", sys.executable, "-c", WORKLOAD], text=True
+        [*prefix, "submit", "--", sys.executable, "-c", WORKLOAD], text=True
     ).strip()
     job = root / job_id
     interrupt(previous or executable, job, root / "first")
