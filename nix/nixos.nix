@@ -8,9 +8,9 @@
 let
   cfg = config.services.compute;
   inherit (lib) mkOption types;
-  queueUser = cfg.queue.user;
-  hasQueue = queueUser != null;
-  policy = cfg.queue.automatic;
+  queueUser = cfg.worker.user;
+  hasQueue = cfg.worker.enable;
+  policy = cfg.worker.automatic;
   gpuMonitor = policy.gpu.enable;
   gpuLimit =
     description:
@@ -29,8 +29,8 @@ let
   slots = [
     "compute-queue"
   ]
-  ++ builtins.genList (i: "compute-slot-${toString (i + 2)}") (cfg.queue.parallelism - 1)
-  ++ lib.optional cfg.queue.gpu "compute-gpu";
+  ++ builtins.genList (i: "compute-slot-${toString (i + 2)}") (cfg.worker.parallelism - 1)
+  ++ lib.optional cfg.worker.gpu.enable "compute-gpu";
   queueDir = "/var/lib/compute-queue";
   workerConfig = {
     Slice = "batch.slice";
@@ -101,6 +101,7 @@ let
     };
 in
 {
+  imports = [ ./scheduler.nix ];
   options.services.compute = {
     enable = lib.mkEnableOption "low-priority checkpointed CPU jobs";
     signingKeyFile = mkOption {
@@ -124,31 +125,13 @@ in
       default = { };
       description = "Persistent jobs keyed by unique run name. Use a fresh name when changing a command.";
     };
-    wakeTargets = mkOption {
-      type = types.attrsOf (
-        types.submodule {
-          options = {
-            mac = mkOption {
-              type = types.strMatching "([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}";
-              description = "Ethernet address of the machine to wake.";
-            };
-            broadcast = mkOption {
-              type = types.str;
-              description = "IPv4 broadcast address of the target LAN.";
-            };
-          };
-        }
-      );
-      default = { };
-      description = "Named Wake-on-LAN targets accessible from this relay.";
-    };
-    queue.snapshotWork = lib.mkEnableOption "paired reflink snapshots for checkpointed queue jobs";
-    queue.criu = lib.mkEnableOption ''
+    worker.snapshotWork = lib.mkEnableOption "paired reflink snapshots for checkpointed queue jobs";
+    worker.criu.enable = lib.mkEnableOption ''
       CRIU checkpoints for queued jobs submitted with --criu, which also keep
       CUDA state. The queue service receives CAP_CHECKPOINT_RESTORE and
       CAP_SYS_PTRACE, and passes neither to jobs
     '';
-    queue.automatic = {
+    worker.automatic = {
       enable = lib.mkEnableOption "pausing background jobs during foreground contention";
       mode = mkOption {
         type = types.enum [
@@ -198,31 +181,31 @@ in
         description = "Seconds of continuous quiet before automatic resume.";
       };
     };
-    scheduler.workers = mkOption {
-      type = types.listOf (types.strMatching "[a-zA-Z0-9_][a-zA-Z0-9_-]*");
-      default = [ ];
-      example = [
-        "local"
-        "auseklis"
-      ];
-      description = "Allowed worker SSH aliases. Nonempty enables a durable scheduler for queue.user.";
-    };
-    queue.retention = mkOption {
+    worker.retention = mkOption {
       type = types.nullOr (types.strMatching "[1-9][0-9]*[smhd]");
       default = null;
       example = "30d";
       description = "Remove terminal jobs and their outputs older than this age daily. Null keeps them.";
     };
-    queue.parallelism = mkOption {
+    worker.parallelism = mkOption {
       type = types.ints.between 1 64;
       default = 1;
       description = "Concurrent CPU jobs with explicit CPU and RAM requests.";
     };
-    queue.gpu = lib.mkEnableOption "NVIDIA GPU access for queued jobs";
-    queue.user = mkOption {
-      type = types.nullOr types.str;
-      default = null;
-      description = "Enable a private persistent queue for this unprivileged login user.";
+    worker.gpu.enable = lib.mkEnableOption "NVIDIA GPU access for queued jobs";
+    worker.enable = lib.mkEnableOption "the persistent worker queue";
+    worker.user = mkOption {
+      type = types.str;
+      default = "compute-worker";
+    };
+    worker.createUser = mkOption {
+      type = types.bool;
+      default = true;
+    };
+    worker.authorizedKeys = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Scheduler SSH public keys.";
     };
     memoryHigh = mkOption {
       type = types.str;
@@ -236,7 +219,7 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkIf (cfg.enable || cfg.scheduler.enable || hasQueue) {
     nix.settings =
       lib.optionalAttrs (cfg.signingKeyFile != null) {
         secret-key-files = [ cfg.signingKeyFile ];
@@ -246,8 +229,8 @@ in
       };
     assertions = [
       {
-        assertion = !gpuMonitor || (policy.enable && cfg.queue.gpu);
-        message = "GPU telemetry requires queue.automatic.enable and queue.gpu.";
+        assertion = !gpuMonitor || (policy.enable && cfg.worker.gpu.enable);
+        message = "GPU telemetry requires worker.automatic.enable and worker.gpu.";
       }
       {
         assertion =
@@ -259,13 +242,7 @@ in
             policy.gpu.maxWatts
             policy.gpu.maxTempC
           ];
-        message = "Enable queue.automatic.gpu.enable before setting GPU thresholds.";
-      }
-      {
-        assertion =
-          cfg.scheduler.workers == [ ]
-          || (hasQueue && lib.all (n: n != "auto" && n != "all") cfg.scheduler.workers);
-        message = "Configure a queue user and concrete worker aliases for the scheduler.";
+        message = "Enable worker.automatic.gpu.enable before setting GPU thresholds.";
       }
       {
         assertion = !policy.enable || hasQueue;
@@ -274,8 +251,12 @@ in
       {
         assertion =
           !hasQueue
-          || (builtins.hasAttr queueUser config.users.users && config.users.users.${queueUser}.isNormalUser);
-        message = "services.compute.queue.user must name a normal NixOS user.";
+          || (
+            queueUser != "root"
+            && queueUser != "compute-scheduler"
+            && builtins.hasAttr queueUser config.users.users
+          );
+        message = "Use an unprivileged, separate worker account.";
       }
     ]
     ++ lib.mapAttrsToList (name: _: {
@@ -291,26 +272,35 @@ in
       group = "compute";
     };
     environment.etc = {
-      "compute/workers" = lib.mkIf (cfg.scheduler.workers != [ ]) {
-        text = lib.concatStringsSep " " cfg.scheduler.workers;
-      };
       "compute/capacity".text = ''
         vramReserve=${toString policy.gpu.reserveMiB}
         ramReserve=${lib.optionalString policy.enable (toString policy.reserveMemoryMiB)}
         automatic=${if policy.enable then "1" else "0"}
         mode=${policy.mode}
-        gpu=${if cfg.queue.gpu then "1" else "0"}
-        criu=${if cfg.queue.criu then "1" else "0"}
+        gpu=${if cfg.worker.gpu.enable then "1" else "0"}
+        criu=${if cfg.worker.criu.enable then "1" else "0"}
         memoryMax=${cfg.memoryMax}
       '';
       "compute/jobs".text = lib.concatStringsSep "\n" (builtins.attrNames cfg.jobs);
-    }
-    // lib.mapAttrs' (
-      name: target:
-      assert lib.assertMsg (builtins.match "[a-zA-Z0-9_-]+" name != null) "Invalid wake target name";
-      lib.nameValuePair "compute/wake/${name}" { text = "${target.mac} ${target.broadcast}"; }
-    ) cfg.wakeTargets;
-    environment.systemPackages = [ cfg.package ] ++ lib.optional hasQueue pkgs.rsync;
+    };
+    users.groups.${queueUser} = lib.mkIf (hasQueue && cfg.worker.createUser) { };
+    users.users.${queueUser} = lib.mkIf hasQueue (
+      {
+        openssh.authorizedKeys.keys = map (k: "restrict ${k}") cfg.worker.authorizedKeys;
+      }
+      // lib.optionalAttrs cfg.worker.createUser {
+        isSystemUser = true;
+        group = queueUser;
+        home = "/var/lib/compute-worker";
+        createHome = true;
+        homeMode = "0700";
+        shell = pkgs.bashInteractive;
+      }
+    );
+    environment.systemPackages = [
+      cfg.package
+    ]
+    ++ lib.optional (hasQueue || cfg.scheduler.enable) pkgs.rsync;
     systemd.slices.batch.sliceConfig = {
       CPUWeight = "idle";
       IOWeight = 1;
@@ -329,51 +319,18 @@ in
         pathConfig.DirectoryNotEmpty = "${queueDir}/pending";
       })
     );
-    systemd.timers.compute-dispatch = lib.mkIf (cfg.scheduler.workers != [ ]) {
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnBootSec = "30s";
-        OnUnitInactiveSec = "15s";
-        AccuracySec = "1s";
-      };
-    };
     systemd.services =
       lib.mapAttrs' jobService cfg.jobs
-      // lib.optionalAttrs (hasQueue && cfg.queue.retention != null) {
+      // lib.optionalAttrs (hasQueue && cfg.worker.retention != null) {
         compute-retention = {
           startAt = "daily";
           serviceConfig = {
             Type = "oneshot";
             User = queueUser;
-            ExecStart = "${lib.getExe' cfg.package "compute"} --host local clean --older-than ${cfg.queue.retention}";
+            ExecStart = "${lib.getExe' cfg.package "compute"} worker clean --older-than ${cfg.worker.retention}";
             ProtectSystem = "strict";
             ReadWritePaths = [ queueDir ];
             ProtectHome = true;
-          };
-        };
-      }
-      // lib.optionalAttrs (cfg.scheduler.workers != [ ]) {
-        compute-dispatch = {
-          description = "Dispatch held compute jobs and collect completed work";
-          wants = [ "network-online.target" ];
-          after = [ "network-online.target" ];
-          path = [
-            pkgs.rsync
-            pkgs.openssh
-            config.nix.package
-          ];
-          environment = {
-            RSYNC_RSH = "ssh -o BatchMode=yes -o ConnectTimeout=5";
-            NIX_SSHOPTS = "-o BatchMode=yes -o ConnectTimeout=5";
-          };
-          serviceConfig = {
-            Type = "oneshot";
-            User = queueUser;
-            ExecStart = "${lib.getExe' cfg.package "compute"} dispatch";
-            Nice = 19;
-            IOSchedulingClass = "idle";
-            NoNewPrivileges = true;
-            UMask = "0077";
           };
         };
       }
@@ -450,13 +407,13 @@ in
                   ++ [
                     "COMPUTE_DELEGATED=1"
                     "COMPUTE_SLOT=${if gpu then "gpu" else "cpu"}"
-                    "PATH=${lib.optionalString cfg.queue.criu "${pkgs.criu}/bin:"}/run/current-system/sw/bin"
+                    "PATH=${lib.optionalString cfg.worker.criu.enable "${pkgs.criu}/bin:"}/run/current-system/sw/bin"
                   ]
-                  ++ lib.optional cfg.queue.snapshotWork "COMPUTE_SNAPSHOT_WORK=1"
+                  ++ lib.optional cfg.worker.snapshotWork "COMPUTE_SNAPSHOT_WORK=1"
                   # Saving GPU memory can take minutes. Stay inside TimeoutStopSec.
-                  ++ lib.optional cfg.queue.criu "COMPUTE_STOP_TIMEOUT=540";
+                  ++ lib.optional cfg.worker.criu.enable "COMPUTE_STOP_TIMEOUT=540";
               }
-              // lib.optionalAttrs cfg.queue.criu {
+              // lib.optionalAttrs cfg.worker.criu.enable {
                 # compute passes these to CRIU alone. Without CAP_SYS_PTRACE,
                 # Yama lets CRIU dump only its own descendants.
                 AmbientCapabilities = [
@@ -469,7 +426,7 @@ in
                 ];
                 TimeoutStopSec = 600;
               }
-              // lib.optionalAttrs (cfg.queue.criu || gpu) {
+              // lib.optionalAttrs (cfg.worker.criu.enable || gpu) {
                 # PrivateDevices also adds a seccomp filter, and CRIU needs
                 # CAP_SYS_ADMIN to suspend one. The device policy alone still
                 # allows only the standard pseudo devices.

@@ -36,10 +36,12 @@ pkgs.testers.runNixOSTest {
     users.users.tester.isNormalUser = true;
     services.compute = {
       enable = true;
-      queue = {
+      worker = {
+        enable = true;
+        createUser = false;
         user = "tester";
-        gpu = true;
-        criu = true;
+        gpu.enable = true;
+        criu.enable = true;
         automatic = {
           enable = true;
           gpuProcesses = [ "test-game" ];
@@ -97,7 +99,7 @@ pkgs.testers.runNixOSTest {
     root = "/var/lib/compute-queue"
 
     def user(args):
-        return worker.succeed(f"runuser -u tester -- compute {args}").strip()
+        return worker.succeed(f"runuser -u tester -- compute worker {args}").strip()
 
     def progress():
         return [int(line) for line in worker.succeed(f"cat {job}/log").splitlines()

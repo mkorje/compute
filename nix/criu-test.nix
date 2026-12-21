@@ -31,8 +31,10 @@ pkgs.testers.runNixOSTest {
     users.users.tester.isNormalUser = true;
     services.compute = {
       enable = true;
-      queue.user = "tester";
-      queue.criu = true;
+      worker.enable = true;
+      worker.createUser = false;
+      worker.user = "tester";
+      worker.criu.enable = true;
     };
   };
 
@@ -96,7 +98,7 @@ pkgs.testers.runNixOSTest {
     with subtest("a CRIU job runs without the worker's capabilities"):
         worker.succeed("test $(cat /proc/sys/kernel/yama/ptrace_scope) = 1")
         job_id = as_tester(
-            f"compute submit --criu --interval 2 -- ${python} ${counting} {release}"
+            f"compute worker submit --criu --interval 2 -- ${python} ${counting} {release}"
         ).strip()
         job = f"{queue}/{job_id}"
         task = f"{job}/compute/jobs/task"
@@ -108,7 +110,7 @@ pkgs.testers.runNixOSTest {
         t.assertGreater(int(pid), int(worker.succeed("cat /proc/sys/kernel/pid_max")) // 2)
         t.assertEqual(caps(worker.succeed(f"cat {runtime}/criu").strip()), criu_caps)
         wait_for_numbers(20)
-        as_tester(f"compute checkpoint {job_id}")
+        as_tester(f"compute worker checkpoint {job_id}")
         wait(f"grep -q 'manual checkpoint complete' {job}/log")
 
     with subtest("a planned stop saves the job, which resumes without repeating output"):
@@ -146,10 +148,10 @@ pkgs.testers.runNixOSTest {
         wait_for_numbers(len(numbers()) + 20)
 
     with subtest("pausing saves and stops a CRIU job"):
-        as_tester("compute pause")
+        as_tester("compute worker pause")
         worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {job}/log", timeout=90)
         worker.fail("pgrep -u tester -f ${counting}")
-        as_tester("compute resume")
+        as_tester("compute worker resume")
         worker.wait_until_succeeds("pgrep -u tester -f ${counting}", timeout=60)
         wait_for_numbers(len(numbers()) + 20)
 
@@ -161,27 +163,27 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"test ! -e {job}/roots", f"test ! -e {task}/roots")
 
     with subtest("other jobs on a CRIU worker run without capabilities"):
-        plain = as_tester("compute submit -- sleep 600").strip()
+        plain = as_tester("compute worker submit -- sleep 600").strip()
         worker.wait_until_succeeds("pgrep -u tester -x sleep", timeout=60)
         drain = worker.succeed("systemctl show -P MainPID compute-queue.service").strip()
         for pid in worker.succeed("pgrep -u tester").split():
             if pid != drain:
                 t.assertEqual(caps(pid), none, worker.succeed(f"ps -o args= -p {pid} || true"))
-        t.assertIn("cancelled", as_tester(f"compute cancel {plain}"))
+        t.assertIn("cancelled", as_tester(f"compute worker cancel {plain}"))
 
     with subtest("cancelling stops a CRIU job"):
-        running = as_tester("compute submit --criu -- sleep 600").strip()
+        running = as_tester("compute worker submit --criu -- sleep 600").strip()
         worker.wait_until_succeeds(f"test -e {runtime}/criu", timeout=60)
-        t.assertIn("cancelled", as_tester(f"compute cancel {running}"))
+        t.assertIn("cancelled", as_tester(f"compute worker cancel {running}"))
         worker.wait_until_fails("pgrep -u tester -x sleep", timeout=30)
 
     with subtest("a tampered image cannot give a job capabilities"):
         victim = as_tester(
-            f"compute submit --criu --interval 2 -- ${python} ${counting} {queue}/never"
+            f"compute worker submit --criu --interval 2 -- ${python} ${counting} {queue}/never"
         ).strip()
         vtask = f"{queue}/{victim}/compute/jobs/task"
         worker.wait_until_succeeds(f"test -L {vtask}/current", timeout=60)
-        as_tester("compute pause")
+        as_tester("compute worker pause")
         worker.wait_until_succeeds(
             f"grep -q 'paused after a checkpoint' {queue}/{victim}/log", timeout=90
         )
@@ -203,7 +205,7 @@ pkgs.testers.runNixOSTest {
             f"ln -sfn images/99 {vtask}/current",
             f"echo {evil} > {vtask}/pid",
         )
-        as_tester("compute resume")
+        as_tester("compute worker resume")
         worker.wait_until_succeeds(f"test -e {queue}/{victim}/result", timeout=60)
         t.assertIn("failed", worker.succeed(f"cat {queue}/{victim}/result"))
         worker.succeed(f"grep -q 'holds capabilities' {queue}/{victim}/log")
