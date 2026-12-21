@@ -1,12 +1,14 @@
 {
   description = "Checkpoint local CPU jobs with DMTCP";
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/0e38b80e89954d74990f056730ca713b6d95cdd6";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-  outputs = { self, nixpkgs, ... }:
+  outputs =
+    { self, nixpkgs, ... }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-    in {
+    in
+    {
       nixosModules.default = import ./nix/nixos.nix { compute = self; };
       checks.${system}.module = import ./nix/check.nix {
         inherit nixpkgs system;
@@ -17,17 +19,36 @@
         version = "0.1.0";
         src = pkgs.lib.fileset.toSource {
           root = ./.;
-          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
+          fileset = pkgs.lib.fileset.unions [
+            ./Cargo.toml
+            ./Cargo.lock
+            ./src
+          ];
         };
         cargoLock.lockFile = ./Cargo.lock;
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postInstall = ''
           wrapProgram $out/bin/compute \
-            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.coreutils pkgs.dmtcp pkgs.gzip ]}
+            --prefix PATH : ${
+              pkgs.lib.makeBinPath [
+                pkgs.coreutils
+                pkgs.dmtcp
+                pkgs.gzip
+              ]
+            }
         '';
       };
       devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [ cargo rustc rustfmt clippy dmtcp ];
+        RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+        packages = with pkgs; [
+          cargo
+          rustc
+          rustfmt
+          clippy
+          rust-analyzer
+          dmtcp
+          nixfmt
+        ];
       };
     };
 }

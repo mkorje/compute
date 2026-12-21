@@ -1,5 +1,10 @@
 { compute }:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.services.compute;
   inherit (lib) mkOption types;
@@ -22,11 +27,13 @@ let
     };
   };
 
-  jobService = name: job:
+  jobService =
+    name: job:
     let
       state = "compute-${name}";
       executable = lib.getExe' cfg.package "compute";
-    in lib.nameValuePair state {
+    in
+    lib.nameValuePair state {
       description = "Checkpointed computation ${name}";
       wantedBy = lib.optional job.startAtBoot "multi-user.target";
       restartIfChanged = false;
@@ -58,7 +65,8 @@ let
         exec ${executable} local run ${name} --interval ${toString job.interval} -- ${lib.escapeShellArgs job.command}
       '';
     };
-in {
+in
+{
   options.services.compute = {
     enable = lib.mkEnableOption "low-priority checkpointed CPU jobs";
     package = mkOption {
@@ -69,7 +77,7 @@ in {
     };
     jobs = mkOption {
       type = types.attrsOf jobType;
-      default = {};
+      default = { };
       description = "Persistent jobs keyed by unique run name. Use a fresh name when changing a command.";
     };
     memoryHigh = mkOption {
@@ -89,7 +97,7 @@ in {
       assertion = builtins.match "[a-zA-Z0-9_-]+" name != null;
       message = "Invalid compute job name '${name}'. Use letters, digits, underscores and hyphens.";
     }) cfg.jobs;
-    users.groups.compute = {};
+    users.groups.compute = { };
     users.users.compute = {
       isSystemUser = true;
       group = "compute";
