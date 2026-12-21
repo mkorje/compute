@@ -38,6 +38,7 @@ const HELP: &str = "Usage:
   compute [--host HOST] logs [-f] ID
   compute [--host HOST] priority ID high|normal|low
   compute [--host HOST] clean --older-than 30d
+  compute [--host HOST] mode [background|quiet|idle-only|disabled|unlimited|default]
   compute nodes
   compute [--host SSH_ALIAS|local] wake TARGET
   compute [--host SSH_ALIAS|local] fetch ID NEW_DIR

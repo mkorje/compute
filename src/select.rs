@@ -139,6 +139,11 @@ pub fn report() -> Result<()> {
         accel,
         kernel,
     } = local(true)?;
+    let vram = if crate::pressure::pause().as_deref() == Some(b"--gpu") {
+        None
+    } else {
+        vram
+    };
     println!(
         "queued={queued} paused={} cpus={cpus} load={load} memory={memory} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1",
         u8::from(paused),

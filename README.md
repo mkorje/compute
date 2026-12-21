@@ -208,35 +208,66 @@ the parked state directly. An uncheckpointed job cannot survive shutdown.
 
 ### Automatic resource management
 
-These illustrative settings apply to the queue on a desktop.
+Enable the monitor on each worker that should adapt to local demand.
+For example, these desktop settings keep RAM available and react to
+pressure, CPU-heavy foreground work and named games or applications.
 
 ```nix
 services.compute.queue.automatic = {
   enable = true;
+  mode = "background";
+  busy = 50;
   cpu = 40;
   io = 15;
   memory = 5;
+  reserveMemoryMiB = 2048;
   gpuProcesses = [ "blender" ];
   cooldown = 30;
 };
 ```
 
-The unprivileged monitor samples once a second. Each optional threshold is
-a Linux pressure stall percentage (`some avg10`, the 10-second average).
-CPU and I/O track `user.slice`, keeping the batch slice out of the samples.
-Memory tracks the whole host. A threshold crossing requests the normal
-checkpointing pause. Missing pressure files are skipped.
+```sh
+compute --host auseklis mode
+compute --host auseklis mode quiet
+compute --host auseklis mode default
+```
 
-`gpuProcesses` requests the in-memory GPU pause while any matching process
-exists under `user.slice`. Use exact Linux task names from `ps -o comm`
-(up to 15 characters). This includes idle matching applications. Choose
-specific applications that need the GPU. A normal pause takes priority
-over a GPU pause. The monitor waits for all triggers to clear for the
-configured number of seconds before resuming. The default is 30.
+Overrides persist in the worker queue until `mode default` clears them.
+`mode` shows the requested mode and most recent readings. `status` shows
+the applied action, the reason and the quota. Changes take effect on the
+next samples. All modes preserve nice 19, idle scheduling, hard limits,
+manual pauses and configured temperature and memory safeguards.
 
-Manual and automatic requests are independent. `compute resume` clears only
-the manual request. `compute status` reports automatic pauses, and automatic
-worker selection skips paused queues. The monitor is disabled by default.
+| Mode | When clear | Under foreground load |
+|---|---|---|
+| background | All spare CPU | Throttle to 50%, or 25% when yielding the GPU |
+| quiet | 25% of assigned CPU | Throttle to 10% |
+| idle-only | Background policy while logind reports seat0 idle | Pause on an active or unreadable seat |
+| disabled | Pause queued work | Remain paused |
+| unlimited | All spare CPU | Ignore adaptive CPU, I/O and foreground triggers |
+
+CPU quotas apply to each queued job's assigned logical CPUs via cgroup v2.
+A four-CPU job at 25% gets one CPU's worth of time across its four CPUs.
+Declared services are unaffected. The monitor samples roughly once a second.
+`busy` measures user.slice CPU consumption as a percentage of machine
+capacity. `cpu`, `io` and `memory` are optional Linux pressure stall
+percentages (some avg10). CPU and I/O pressure in user.slice throttle at
+half the threshold and pause at the threshold. Memory pressure is system
+wide. Missing PSI metrics are skipped.
+
+Low available RAM, high memory pressure or a configured `maxCpuTempC`
+limit requests a checkpoint and pause. Jobs without checkpoints suspend
+in memory. The CPU sensor reads coretemp, k10temp, zenpower and cpu_thermal
+hwmon inputs. If the temperature limit is set and no sensor is readable,
+work stays paused. An enabled monitor that stops reporting also pauses
+the queue. These controls supplement the host's thermal protection.
+
+`gpuProcesses` matches exact Linux task names in user.slice (up to 15
+characters). Even an idle match parks GPU jobs, while CPU jobs may still
+run at reduced quota. Manual `pause --gpu` still applies queue-wide.
+Each level clears after continuous relief for `cooldown` seconds.
+Manual and automatic holds are independent. `resume` clears only the
+manual hold. The monitor is disabled by default.
 
 ### Inputs and outputs
 

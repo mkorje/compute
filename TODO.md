@@ -202,7 +202,7 @@ Real hardware wake, SSH credentials and live deployment are outstanding.
 
 - [x] Sample Linux pressure metrics and respond to configured foreground process names.
 - [x] Release supported CUDA contexts into host memory on a GPU pause.
-- [ ] Introduce graduated responses and performance profiles.
+- [x] Introduce graduated responses and performance profiles.
 - [ ] Monitor free VRAM, GPU load, power, temperatures, external GPU processes and encoder/decoder activity.
 
 | Foreground activity | Intended response |

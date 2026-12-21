@@ -142,6 +142,32 @@ in
     '';
     queue.automatic = {
       enable = lib.mkEnableOption "pausing background jobs during foreground contention";
+      mode = mkOption {
+        type = types.enum [
+          "background"
+          "unlimited"
+          "quiet"
+          "idle-only"
+          "disabled"
+        ];
+        default = "background";
+        description = "Initial mode until a compute mode override is set.";
+      };
+      busy = mkOption {
+        type = types.ints.between 1 100;
+        default = 50;
+        description = "Throttle when user.slice consumes this percentage of CPU capacity.";
+      };
+      maxCpuTempC = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Checkpoint and pause at this CPU sensor temperature or if no supported sensor is readable.";
+      };
+      reserveMemoryMiB = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "Pause when available system memory falls below this many MiB.";
+      };
       cpu = pressureLimit "user.slice CPU";
       io = pressureLimit "user.slice I/O";
       memory = pressureLimit "system memory";
@@ -210,13 +236,8 @@ in
         message = "Configure a queue user and concrete worker aliases for the scheduler.";
       }
       {
-        assertion =
-          !policy.enable
-          || (
-            hasQueue
-            && (policy.cpu != null || policy.io != null || policy.memory != null || policy.gpuProcesses != [ ])
-          );
-        message = "Automatic pauses require a queue user and at least one pressure limit or GPU process name.";
+        assertion = !policy.enable || hasQueue;
+        message = "Automatic resource management requires a queue user.";
       }
       {
         assertion =
@@ -242,6 +263,8 @@ in
         text = lib.concatStringsSep " " cfg.scheduler.workers;
       };
       "compute/capacity".text = ''
+        automatic=${if policy.enable then "1" else "0"}
+        mode=${policy.mode}
         gpu=${if cfg.queue.gpu then "1" else "0"}
         criu=${if cfg.queue.criu then "1" else "0"}
         memoryMax=${cfg.memoryMax}
@@ -324,9 +347,17 @@ in
         compute-pressure = {
           description = "Pause compute jobs for foreground workloads";
           wantedBy = [ "multi-user.target" ];
-          before = [ "compute-queue.service" ];
+          before = map (name: "${name}.service") slots;
+          path = [ config.systemd.package ];
           environment = {
             COMPUTE_COOLDOWN = toString policy.cooldown;
+            COMPUTE_BUSY = toString policy.busy;
+          }
+          // lib.optionalAttrs (policy.maxCpuTempC != null) {
+            COMPUTE_CPU_TEMP = toString policy.maxCpuTempC;
+          }
+          // lib.optionalAttrs (policy.reserveMemoryMiB != null) {
+            COMPUTE_RESERVE_MIB = toString policy.reserveMemoryMiB;
           }
           // lib.optionalAttrs (policy.cpu != null) { COMPUTE_CPU_PRESSURE = toString policy.cpu; }
           // lib.optionalAttrs (policy.io != null) { COMPUTE_IO_PRESSURE = toString policy.io; }

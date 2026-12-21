@@ -29,6 +29,11 @@ pkgs.testers.runNixOSTest {
     };
     worker2 = pkgs.lib.recursiveUpdate worker {
       services.compute.queue.parallelism = 2;
+      services.compute.queue.automatic = {
+        enable = true;
+        busy = 100;
+        cooldown = 1;
+      };
       virtualisation.cores = 2;
     };
     client = {
@@ -153,6 +158,24 @@ pkgs.testers.runNixOSTest {
         worker2.wait_until_succeeds(f"grep -qx 67108864 {limit}", timeout=15)
         worker2.wait_until_succeeds(f"grep -qx completed {queue}/{job_id(selected)}/result", timeout=30)
 
+    with subtest("mode changes adjust the quota of a running job"):
+        alice("compute --host worker2 mode quiet")
+        worker2.wait_until_succeeds("grep -q 'cpu_pct=25 ' /run/compute-pressure/state")
+        job = alice("compute --host worker2 submit --cpus 1 --no-checkpoint -- sleep 90").strip()
+        quota = "/sys/fs/cgroup/batch.slice/compute-*.service/workload/cpu.max"
+        worker2.wait_until_succeeds(f"grep -qx '25000 100000' {quota}", timeout=20)
+        alice("compute --host worker2 mode unlimited")
+        worker2.wait_until_succeeds(f"grep -qx 'max 100000' {quota}", timeout=20)
+        alice("compute --host worker2 mode disabled")
+        worker2.wait_until_succeeds(f"grep -q 'suspended in memory' {queue}/{job}/log", timeout=20)
+        alice("compute --host worker2 pause")
+        alice("compute --host worker2 mode default")
+        worker2.wait_until_succeeds("test ! -e /run/compute-pressure/paused")
+        t.assertIn("Queue paused", alice("compute --host worker2 status"))
+        alice("compute --host worker2 resume")
+        worker2.wait_until_succeeds(f"grep -q resumed {queue}/{job}/log", timeout=20)
+        alice(f"compute cancel worker2:{job}")
+
     with subtest("independent workers own disjoint CPUs and cancellation"):
         cmd = "compute --host worker2 submit --cpus 1 --memory 32M --no-checkpoint -- sleep 90"
         a, b = alice(cmd).strip(), alice(cmd).strip()
@@ -178,6 +201,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a durable scheduler waits for an offline worker and collects once"):
         client.succeed("systemctl stop compute-dispatch.timer compute-dispatch.service")
+        # Start the five manual dispatches with a fresh systemd start counter.
+        client.succeed("systemctl reset-failed compute-dispatch.service")
         worker2.succeed("systemctl stop sshd.service")
         named = alice(
             "compute submit --scheduler local --host worker2 --wake --wait-for-host --input project "

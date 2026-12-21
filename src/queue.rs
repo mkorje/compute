@@ -312,7 +312,8 @@ fn finished(status: ExitStatus) -> Outcome {
 }
 
 fn automatic_pause() -> Option<Vec<u8>> {
-    fs::read(Path::new(crate::pressure::DIRECTORY).join("paused")).ok()
+    crate::pressure::pause()
+        .filter(|pause| pause != b"--gpu" || env::var("COMPUTE_SLOT").as_deref() == Ok("gpu"))
 }
 
 pub fn gpu_pause(root: &Path) -> bool {
@@ -379,7 +380,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         cmd
     };
     request.apply(&mut command, cores)?;
-    let budget = crate::resources::Budget::attach(&mut command, request.memory)?;
+    let budget = crate::resources::Budget::attach(&mut command, request.memory, request.cpus)?;
     // Only the CRIU supervisor keeps a CRIU worker's capabilities.
     if !criu {
         // SAFETY: drop_all only makes system calls.
@@ -796,12 +797,20 @@ pub fn status(name: Option<&str>) -> Result<()> {
             );
         }
     }
+    if name.is_none() && crate::pressure::enabled() {
+        println!("Resources: {}", crate::pressure::summary());
+    }
     let jobs = match name {
         Some(id) => vec![id.to_owned()],
         None => ids(&root)?,
     };
     for id in jobs {
         let dir = root.join(&id);
+        let gpu_hold = crate::pressure::pause().as_deref() == Some(b"--gpu")
+            && fs::read(dir.join("command"))
+                .ok()
+                .and_then(|d| decode(&d).ok())
+                .is_some_and(|s| s.request.gpu);
         let result = if dir.join("result").exists() {
             fs::read_to_string(dir.join("result"))?
         } else if dir.join("route").exists() {
@@ -813,7 +822,7 @@ pub fn status(name: Option<&str>) -> Result<()> {
                 "paused"
             } else if !dir.join("started").exists() {
                 "queued"
-            } else if paused {
+            } else if paused || gpu_hold {
                 "paused"
             } else {
                 "running / recovering"

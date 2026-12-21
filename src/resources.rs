@@ -33,10 +33,24 @@ pub fn size(value: &str) -> Result<u64> {
 
 /// A worker owns one delegated service subtree. Move the child before exec
 /// so allocations from the workload, its helpers and restored tasks count.
-pub struct Budget(pub std::path::PathBuf);
+pub struct Budget(pub std::path::PathBuf, u64, std::cell::Cell<u64>);
 
 impl Budget {
-    pub fn attach(cmd: &mut Command, limit: u64) -> Result<Option<Self>> {
+    pub fn refresh(&self) -> io::Result<()> {
+        let percent = crate::pressure::quota().clamp(1, 100);
+        if self.2.get() == percent {
+            return Ok(());
+        }
+        let quota = if percent == 100 {
+            "max 100000".into()
+        } else {
+            format!("{} 100000", self.1 * percent * 1000)
+        };
+        fs::write(self.0.join("cpu.max"), quota)?;
+        self.2.set(percent);
+        Ok(())
+    }
+    pub fn attach(cmd: &mut Command, limit: u64, cpus: usize) -> Result<Option<Self>> {
         use std::io::Write;
         if std::env::var_os("COMPUTE_DELEGATED").is_none() {
             return Ok(None);
@@ -54,7 +68,13 @@ impl Budget {
             fs::remove_dir(&dir)?;
         }
         fs::create_dir(&dir)?;
-        let budget = Self(dir);
+        let count = if cpus == 0 {
+            std::thread::available_parallelism()?.get()
+        } else {
+            cpus
+        };
+        let budget = Self(dir, count as u64, std::cell::Cell::new(100));
+        budget.refresh()?;
         if limit != 0 {
             fs::write(budget.0.join("memory.max"), limit.to_string())?;
             fs::write(budget.0.join("memory.oom.group"), "1")?;

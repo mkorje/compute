@@ -151,6 +151,9 @@ impl<'a> Usage<'a> {
             self.last = ms;
             put(self.dir, "runtime_ms", runtime);
             if let Some(g) = self.group {
+                if !force && let Err(error) = g.refresh() {
+                    eprintln!("compute: cannot update CPU quota: {error}");
+                }
                 let cpu = read(&g.0, "cpu.stat")
                     .lines()
                     .find_map(|l| l.strip_prefix("usage_usec ")?.parse::<u64>().ok())

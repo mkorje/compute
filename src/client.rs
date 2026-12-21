@@ -171,6 +171,12 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         ("priority", _, Some("high" | "normal" | "low")) => queued,
         ("inspect", _, None | Some("--json")) => queued,
         ("follow" | "wait" | "checkpoint" | "retry", _, None) => queued,
+        (
+            "mode",
+            None
+            | Some("background" | "quiet" | "idle-only" | "disabled" | "unlimited" | "default"),
+            None,
+        ) => true,
         ("status", _, None)
         | ("pause" | "resume" | "load", None, None)
         | ("pause", Some("--gpu"), None)
@@ -196,6 +202,9 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             .into());
     }
 
+    if action == "mode" {
+        return crate::pressure::command(name);
+    }
     if action == "clean" {
         return crate::jobs::clean(extra.ok_or(HELP)?);
     }
