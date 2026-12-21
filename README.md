@@ -24,7 +24,7 @@ Use disposable or replay-safe outputs. A restore can repeat writes, and
 files are not rolled back. The foreground wrapper holds an advisory lock.
 If the wrapper alone dies, check the process has stopped before resuming.
 This prototype supports one checkpoint image per job. Automatic machine selection,
-GPU state and filesystem snapshots are future work.
+and GPU state are future work.
 
 ## NixOS worker
 
@@ -136,6 +136,29 @@ The client uses OpenSSH to invoke compute on the selected worker.
 For declared jobs the account needs journal access for logs and systemd authorization for starts.
 The modules leave these permissions to the host. Each worker manages its own
 declared jobs. Host selection is explicit and there is no central queue.
+
+## Checkpoint the working directory
+
+For a queue on Btrfs or another filesystem with reflink support, opt in with
+`services.compute.queue.snapshotWork = true;`. This applies to new single-process
+DMTCP jobs. Ordinary foreground commands and jobs submitted with
+`--no-checkpoint` are unaffected.
+
+A DMTCP plugin pauses the application while the worker pairs its new image
+with a copy-on-write clone of `work`. The worker alternates between two
+slots and publishes a pair only after the copy succeeds. On recovery it
+restores the paired files before resuming the process. The displaced tree
+is retained in `compute/jobs/task/interrupted` inside the job directory
+until the next restore. Allow space for the images and changed file data.
+
+Only the worker should write the job directory. External files, logs and
+network side effects can still reflect later progress. If a snapshot fails,
+the job log records the failure and the previous pair remains available.
+Recovery requires at least one complete pair and compatible binaries.
+
+To exercise two simulated shutdowns and check output consistency, run
+`nix build` followed by `python3 tests/recovery.py ./result/bin/compute`
+with a short, reflink-capable temporary directory such as a Btrfs `/tmp`.
 
 ## Wake a sleeping worker
 

@@ -7,6 +7,11 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      snapshotPlugin =
+        pkgs.runCommand "compute-snapshot.so" { nativeBuildInputs = [ pkgs.stdenv.cc ]; }
+          ''
+            cc -shared -fPIC -O2 -I${pkgs.dmtcp}/include ${./src/hook.c} -o "$out"
+          '';
     in
     {
       homeManagerModules.default = import ./nix/home-manager.nix { compute = self; };
@@ -32,6 +37,7 @@
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postInstall = ''
           wrapProgram $out/bin/compute \
+            --set COMPUTE_DMTCP_PLUGIN ${snapshotPlugin} \
             --prefix PATH : ${
               pkgs.lib.makeBinPath [
                 pkgs.coreutils
@@ -44,6 +50,7 @@
         '';
       };
       devShells.${system}.default = pkgs.mkShell {
+        COMPUTE_DMTCP_PLUGIN = snapshotPlugin;
         RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         packages = with pkgs; [
           cargo

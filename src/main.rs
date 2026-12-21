@@ -1,6 +1,7 @@
 mod client;
 mod queue;
 mod shutdown;
+mod snapshot;
 mod transfer;
 mod wake;
 
@@ -72,7 +73,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         queue::receive(Some(token.to_str().ok_or(HELP)?))?;
         return Ok(ExitCode::SUCCESS);
     }
-    if first != "local" {
+    let queued = first == "queue-task";
+    if !queued && first != "local" {
         client::manage(env::args_os().skip(1).collect())?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -82,6 +84,19 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     let mut command = Command::new("nice");
     command.args(["-n", "19"]);
     let lock;
+    let mut snapshots = None;
+    let open_snapshots = || {
+        let root = dir.ancestors().nth(3).ok_or("invalid queue layout")?;
+        if !queued
+            || !root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(queue::is_id)
+        {
+            return Err("snapshots require a managed queue job".into());
+        }
+        Ok::<_, Box<dyn Error>>(snapshot::Snapshots::open(&dir, root.join("work"))?)
+    };
     match action.to_str() {
         Some("run") => {
             let mut separator = args.next().ok_or(HELP)?;
@@ -107,7 +122,15 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             )?;
             command
                 .args(["dmtcp_launch", "--new-coordinator", "--coord-port", "0"])
-                .args(shutdown::register(&dir)?)
+                .args(shutdown::register(&dir)?);
+            if queued && env::var_os("COMPUTE_SNAPSHOT_WORK").is_some() {
+                let plugin =
+                    env::var_os("COMPUTE_DMTCP_PLUGIN").ok_or("missing DMTCP snapshot plugin")?;
+                snapshots = Some(open_snapshots()?);
+                File::create(dir.join("paired"))?;
+                command.arg("--with-plugin").arg(plugin);
+            }
+            command
                 .arg("--interval")
                 .arg(interval.to_string())
                 .arg("--ckptdir")
@@ -120,15 +143,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             if dir.join("finished").exists() {
                 return Err("job already completed".into());
             }
-            let mut images = Vec::new();
-            for entry in fs::read_dir(&dir)? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|ext| ext == "dmtcp") {
-                    images.push(path);
-                }
-            }
-            let [image] = images.as_slice() else {
-                return Err("resume requires exactly one checkpoint image (single process)".into());
+            let image = if dir.join("paired").exists() {
+                let manager = open_snapshots()?;
+                let image = manager.restore()?;
+                snapshots = Some(manager);
+                image
+            } else {
+                snapshot::single_image(&dir)?
             };
             use std::os::unix::ffi::OsStringExt;
             let cwd = OsString::from_vec(fs::read(dir.join("cwd"))?);
@@ -145,7 +166,10 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         _ => return Err(HELP.into()),
     }
     eprintln!("Job directory: {}", dir.display());
-    let status = command.status();
+    let status = match snapshots {
+        Some(manager) => manager.run(&mut command),
+        None => command.status(),
+    };
     shutdown::unregister();
     let status = status?;
     if status.success() {

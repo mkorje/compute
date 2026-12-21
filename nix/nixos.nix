@@ -109,6 +109,7 @@ in
       default = { };
       description = "Named Wake-on-LAN targets accessible from this relay.";
     };
+    queue.snapshotWork = lib.mkEnableOption "paired reflink snapshots for checkpointed queue jobs";
     queue.user = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -184,7 +185,10 @@ in
             ReadWritePaths = [ queueDir ];
             ProtectHome = "read-only";
             ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
-            Environment = workerConfig.Environment ++ [ "PATH=/run/current-system/sw/bin" ];
+            Environment =
+              workerConfig.Environment
+              ++ [ "PATH=/run/current-system/sw/bin" ]
+              ++ lib.optional cfg.queue.snapshotWork "COMPUTE_SNAPSHOT_WORK=1";
           };
         };
       };

@@ -34,6 +34,9 @@ pub fn unregister() {
 }
 
 fn image(dir: &Path) -> std::io::Result<Option<(PathBuf, u64)>> {
+    if !dir.try_exists()? {
+        return Ok(None);
+    }
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "dmtcp") {
@@ -51,7 +54,10 @@ pub fn checkpoint() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     let port = fs::read_to_string(&port_file)?.trim().parse::<u16>()?;
-    let dir = runtime.join("images");
+    let mut dir = runtime.join("images");
+    if dir.join("paired").exists() {
+        dir.push("current");
+    }
     let previous = image(&dir)?;
     let status = Command::new("dmtcp_command")
         .arg("--coord-port")

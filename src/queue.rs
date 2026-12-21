@@ -130,9 +130,9 @@ fn execute(dir: &Path) -> Result<String> {
         let mut cmd = Command::new(env::current_exe()?);
         cmd.env("XDG_STATE_HOME", dir);
         if state.exists() {
-            cmd.args(["local", "resume", "task"]);
+            cmd.args(["queue-task", "resume", "task"]);
         } else {
-            cmd.args(["local", "run", "task", "--interval"])
+            cmd.args(["queue-task", "run", "task", "--interval"])
                 .arg(interval.to_string())
                 .arg("--")
                 .args(args);
@@ -144,8 +144,13 @@ fn execute(dir: &Path) -> Result<String> {
         .append(true)
         .open(dir.join("log"))?;
     publish(dir, "started", b"")?;
+    let cwd = if state.exists() {
+        dir.to_owned()
+    } else {
+        dir.join("work")
+    };
     let status = command
-        .current_dir(dir.join("work"))
+        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
