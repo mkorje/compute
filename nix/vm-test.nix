@@ -29,6 +29,8 @@ pkgs.testers.runNixOSTest {
   nodes.worker = {
     imports = [ module ];
     virtualisation = {
+      # Register the scripts so jobs can root them.
+      additionalPaths = [ queued ];
       memorySize = 2048;
       cores = 2;
       emptyDiskImages = [ 512 ];
@@ -108,6 +110,9 @@ pkgs.testers.runNixOSTest {
         worker.wait_for_unit("compute-queue.service")
         worker.wait_until_succeeds(f"test -L {task}/current", timeout=60)
         count = wait_for_lines(20)
+        worker.succeed(f"nix-store -q --roots ${queued} | grep -F {job}/roots/")
+        worker.succeed(f"nix-store -q --roots ${python} | grep -F {task}/roots/")
+        worker.succeed(f"test -L {demo}/compute/jobs/demo/roots/path")
 
     with subtest("planned stops publish a fresh pair and roll back later writes"):
         for marker in ["extra0", "extra1"]:
@@ -176,5 +181,20 @@ pkgs.testers.runNixOSTest {
         worker.wait_until_succeeds(f"test -e {demo}/compute/jobs/demo/finished", timeout=60)
         t.assertEqual(worker.succeed(f"cat {demo}/starts"), "start\n")
         worker.require_unit_state("compute-demo.service", "active")
+        worker.succeed(f"test ! -e {job}/roots", f"test ! -e {task}/roots")
+        worker.succeed(f"test ! -e {demo}/compute/jobs/demo/roots")
+        worker.fail(f"grep -q 'not protected' {job}/log")
+
+    with subtest("queued store paths survive garbage collection until the job ends"):
+        payload = worker.succeed("echo hello > /tmp/payload && nix-store --add /tmp/payload").strip()
+        worker.succeed("systemctl stop compute-queue.path")
+        held = worker.succeed(
+            f"runuser -u tester -- compute submit --no-checkpoint -- cat {payload}"
+        ).strip()
+        worker.fail(f"nix-store --delete {payload}")
+        worker.succeed("systemctl start compute-queue.path")
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{held}/result", timeout=60)
+        t.assertEqual(worker.succeed(f"cat {queue}/{held}/log"), "hello\n")
+        worker.succeed(f"nix-store --delete {payload}")
   '';
 }

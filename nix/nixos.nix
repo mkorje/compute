@@ -55,6 +55,8 @@ let
       description = "Checkpointed computation ${name}";
       wantedBy = lib.optional job.startAtBoot "multi-user.target";
       restartIfChanged = false;
+      # nix-store registers garbage collector roots for the command.
+      path = lib.optional config.nix.enable config.nix.package;
       serviceConfig = workerConfig // {
         User = "compute";
         StateDirectory = state;

@@ -1,5 +1,6 @@
 mod client;
 mod queue;
+mod roots;
 mod shutdown;
 mod snapshot;
 mod transfer;
@@ -108,6 +109,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             if separator != "--" || args.len() == 0 {
                 return Err(HELP.into());
             }
+            let job: Vec<OsString> = args.collect();
             DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -125,6 +127,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             for path in dir.ancestors().skip(1).take(3) {
                 File::open(path)?.sync_all()?;
             }
+            roots::try_protect(&dir, &job);
             command
                 .args(["dmtcp_launch", "--new-coordinator", "--coord-port", "0"])
                 .args(shutdown::register(&dir)?);
@@ -140,7 +143,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 .arg(interval.to_string())
                 .arg("--ckptdir")
                 .arg(&dir)
-                .args(args);
+                .args(job);
         }
         Some("resume") if args.len() == 0 => {
             lock = File::open(&dir)?;
@@ -179,6 +182,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     let status = status?;
     if status.success() {
         queue::publish(&dir, "finished", b"")?;
+        if let Err(err) = roots::release(&dir) {
+            eprintln!("compute: cannot release store paths: {err}");
+        }
     }
     Ok(ExitCode::from(
         status

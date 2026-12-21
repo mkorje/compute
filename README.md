@@ -115,6 +115,17 @@ skips links that point outside the tree. A failed transfer can leave a partial
 The worker queues a job only after rsync succeeds. Fetch copies the entire
 working tree at the time of the request, including inputs.
 
+## Store paths and garbage collection
+
+Jobs register Nix garbage collector roots for store paths in their arguments
+and for the resolved executable. Queued jobs hold them from submission, so
+`nix-collect-garbage` keeps their programs and inputs while they wait or sit
+between checkpoints. The roots are released when the job finishes or the
+queue publishes its result. Running processes are always protected, but
+paths a stopped job reaches only through environment variables or files
+are not. Name them in the command instead. A declared job keeps its roots
+until it completes. Remove its state directory to release them sooner.
+
 ## Remote management
 
 Import the Home Manager module on the laptop and use an existing SSH alias.

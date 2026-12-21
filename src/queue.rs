@@ -79,7 +79,7 @@ pub fn receive(upload: Option<&str>) -> Result<()> {
 }
 
 pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<()> {
-    decode(data)?;
+    let (_, args) = decode(data)?;
     let root = root();
     let pending = root.join("pending");
     if !pending.is_dir() {
@@ -105,6 +105,7 @@ pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<()> {
     } else {
         fs::create_dir(dir.join("work"))?;
     }
+    crate::roots::try_protect(&dir, &args);
     publish(&dir, "command", data)?;
     File::open(root)?.sync_all()?;
     fs::hard_link(dir.join("command"), pending.join(&id))?;
@@ -193,6 +194,8 @@ pub fn drain() -> Result<()> {
                 let result = execute(&dir).unwrap_or_else(|err| format!("failed ({err})"));
                 publish(&dir, "result", result.as_bytes())?;
             }
+            crate::roots::release(&dir)?;
+            crate::roots::release(&dir.join("compute/jobs/task"))?;
             fs::remove_file(pending.join(id))?;
             File::open(&pending)?.sync_all()?;
         }

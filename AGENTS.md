@@ -14,6 +14,8 @@ on foreground compilations, cameras and AI services. Prefer simple Linux
 tools and a small Rust CLI. The user wants transparent checkpointing wherever
 practical and ordinary commands such as `compute status` over SSH.
 
+- src/roots.rs registers indirect GC roots in job directories through
+  nix-store and the daemon. Declared job services need Nix on PATH.
 - src/client.rs and transfer.rs handle explicit host selection, SSH and rsync.
   Preserve argument boundaries. Submission uses a length-prefixed payload.
 - src/queue.rs owns a persistent, serial queue per host. A systemd path unit
@@ -78,7 +80,7 @@ sibling dotfiles input.
   crashes and reboots on a single machine.
 - While jobs are pending, compute-queue.path restarts a stopped worker.
   Stop the path unit first to pause the queue.
-- Next, consider Nix GC roots for active jobs, cancellation, a pause
+- Next, consider cancellation, a pause
   command, machine selection, and later optional CUDA/CRIU experiments.
   GPU recovery is unimplemented. Coordinate any real suspend, reboot or
   deployment with the user.
