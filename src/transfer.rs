@@ -8,7 +8,7 @@ use std::process::Command;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn location(host: Option<&OsStr>, path: &str) -> Result<OsString> {
+fn location(root: &str, host: Option<&OsStr>, path: &str) -> Result<OsString> {
     let Some(host) = host else {
         return Ok(queue::root().join(path).into_os_string());
     };
@@ -16,7 +16,7 @@ fn location(host: Option<&OsStr>, path: &str) -> Result<OsString> {
     if host.is_empty() || host.starts_with('-') || host.contains([':', '/', ' ']) {
         return Err("use an SSH alias for file transfers".into());
     }
-    Ok(format!("{host}:{}/{path}", queue::DEFAULT_ROOT).into())
+    Ok(format!("{host}:{}/{path}", root).into())
 }
 
 fn copy(source: &OsStr, destination: &OsStr) -> Result<()> {
@@ -31,7 +31,7 @@ fn copy(source: &OsStr, destination: &OsStr) -> Result<()> {
     Ok(())
 }
 
-pub fn stage(host: Option<&OsStr>, input: &Path) -> Result<String> {
+pub fn stage(root: &str, host: Option<&OsStr>, input: &Path) -> Result<String> {
     let input = input.canonicalize()?;
     if !input.is_dir() {
         return Err("input must be a directory".into());
@@ -42,7 +42,7 @@ pub fn stage(host: Option<&OsStr>, input: &Path) -> Result<String> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let token = format!("{:032x}", u128::from_be_bytes(bytes));
-    let dest = location(host, &format!(".upload-{token}"))?;
+    let dest = location(root, host, &format!(".upload-{token}"))?;
     let mut source = input.into_os_string();
     source.push("/");
     copy(&source, &dest)?;
@@ -53,7 +53,17 @@ pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path) -> Result<()> {
     if !queue::is_id(id) {
         return Err("expected a queue job ID".into());
     }
-    let source = location(host, &format!("{id}/work/"))?;
+    if let Some(alias) = host
+        && !Command::new("ssh")
+            .arg("--")
+            .arg(alias)
+            .args(["compute", "scheduler", "ready", id])
+            .status()?
+            .success()
+    {
+        return Err("result unavailable, run compute wait before fetching".into());
+    }
+    let source = location(queue::SCHEDULER_ROOT, host, &format!("{id}/work/"))?;
     fs::create_dir(destination)?;
     let dest = destination.canonicalize()?;
     if host.is_none() && dest.starts_with(queue::root().join(id).join("work")) {
@@ -63,7 +73,7 @@ pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path) -> Result<()> {
 }
 
 pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
-    let source = location(Some(host.as_ref()), &format!("{id}/"))?;
+    let source = location(queue::DEFAULT_ROOT, Some(host.as_ref()), &format!("{id}/"))?;
     let status = Command::new("rsync")
         .args([
             "-rltp",
@@ -102,7 +112,11 @@ pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
         &fs::read(dir.join("received/result"))?,
     )?;
     copy(
-        &location(Some(host.as_ref()), &format!("{id}/work/"))?,
+        &location(
+            queue::DEFAULT_ROOT,
+            Some(host.as_ref()),
+            &format!("{id}/work/"),
+        )?,
         dir.join("returned").as_os_str(),
     )
 }

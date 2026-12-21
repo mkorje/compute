@@ -1,10 +1,10 @@
-//! Choose a worker for a submission among the hosts in COMPUTE_HOSTS.
+//! Choose a worker for a submission from the scheduler inventory.
 use crate::{queue::Submission, resources};
 use std::env;
 use std::error::Error;
 use std::fs;
-use std::io::{self, Write};
-use std::process::{Command, Stdio};
+
+use std::process::Stdio;
 use std::thread;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -153,45 +153,10 @@ pub fn report() -> Result<()> {
     Ok(())
 }
 
-pub fn hosts() -> Result<Vec<String>> {
-    let list = env::var("COMPUTE_HOSTS")
-        .map_err(|_| "set COMPUTE_HOSTS, for example with programs.compute.hosts")?;
-    let hosts: Vec<String> = list
-        .split([' ', ','])
-        .filter(|host| !host.is_empty())
-        .map(String::from)
-        .collect();
-    if hosts.is_empty() {
-        return Err("COMPUTE_HOSTS lists no workers".into());
-    }
-    if let Some(host) = hosts
-        .iter()
-        .find(|host| host.starts_with('-') || matches!(host.as_str(), "auto" | "all"))
-    {
-        return Err(format!("invalid worker in COMPUTE_HOSTS: {host}").into());
-    }
-    Ok(hosts)
-}
-
-// Never prompt, so that probes can run side by side.
-fn invoke(host: &str, args: &[&str]) -> io::Result<Command> {
-    let mut cmd = if host == "local" {
-        Command::new(env::current_exe()?)
-    } else {
-        let mut ssh = Command::new("ssh");
-        ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host])
-            .arg("compute");
-        ssh
-    };
-    cmd.args(["--host", "local"])
-        .args(args)
-        .stdin(Stdio::null());
-    Ok(cmd)
-}
-
 fn probe(host: &str) -> Option<Load> {
-    let output = invoke(host, &["load"])
-        .ok()?
+    let output = crate::scheduler::ssh(host)
+        .args(["worker", "load"])
+        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -215,7 +180,7 @@ fn choose(candidates: &[(String, Option<Load>)]) -> Option<&str> {
 }
 
 fn candidates() -> Result<Vec<(String, Option<Load>)>> {
-    let hosts = hosts()?;
+    let hosts = crate::scheduler::workers()?;
     let loads: Vec<_> = thread::scope(|scope| {
         let probes: Vec<_> = hosts
             .iter()
@@ -260,38 +225,6 @@ pub fn schedule(job: &Submission, hosts: &[String]) -> Option<String> {
         .map(|host| (host.clone(), probe(host).filter(|l| l.fits(job).is_ok())))
         .collect();
     choose(&candidates).map(str::to_owned)
-}
-
-pub fn auto(job: &Submission) -> Result<String> {
-    let mut candidates = candidates()?;
-    for (host, load) in &mut candidates {
-        match load {
-            None => eprintln!("compute: skipping {host}: unreachable or without a queue"),
-            Some(load) if load.paused => eprintln!("compute: skipping {host}: paused"),
-            Some(l) => {
-                if let Err(e) = l.fits(job) {
-                    eprintln!("compute: skipping {host}: {e}");
-                    *load = None;
-                }
-            }
-        }
-    }
-    let host = choose(&candidates).ok_or("no worker is available")?;
-    eprintln!("compute: submitting to {host}");
-    Ok(host.to_owned())
-}
-
-pub fn status_all() -> Result<()> {
-    for host in hosts()? {
-        println!("{host}:");
-        io::stdout().flush()?;
-        match invoke(&host, &["status"])?.status() {
-            Ok(status) if status.success() => {}
-            Ok(status) => println!("  unavailable ({status})"),
-            Err(err) => println!("  unavailable ({err})"),
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

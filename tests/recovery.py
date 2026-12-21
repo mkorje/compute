@@ -45,11 +45,11 @@ def interrupt(executable, job, runtime):
 
 def test_recovery(executable, root, previous=None):
     os.environ.update(
-        COMPUTE_HOST="local", COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1"
+        COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1"
     )
     (root / "pending").mkdir()
     job_id = subprocess.check_output(
-        [previous or executable, "submit", "--", sys.executable, "-c", WORKLOAD], text=True
+        [previous or executable, *([] if previous else ["worker"]), "submit", "--", sys.executable, "-c", WORKLOAD], text=True
     ).strip()
     job = root / job_id
     interrupt(previous or executable, job, root / "first")

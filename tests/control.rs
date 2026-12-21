@@ -15,8 +15,10 @@ impl Queue {
 
     fn compute(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_compute"));
+        if args[0] != "queue-drain" {
+            cmd.arg("worker");
+        }
         cmd.env("COMPUTE_QUEUE_DIR", &self.0)
-            .env("COMPUTE_HOST", "local")
             .env_remove("COMPUTE_RUNTIME")
             .args(args);
         cmd
@@ -166,49 +168,6 @@ fn resource_requests() {
 }
 
 #[test]
-fn automatic_submission_names_the_worker_in_the_job_id() {
-    let queue = Queue::new("auto");
-    let output = queue
-        .compute(&["--host", "auto", "submit", "--no-checkpoint", "--", "true"])
-        .env("COMPUTE_HOSTS", "local")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let named = String::from_utf8(output.stdout).unwrap().trim().to_owned();
-    let id = named.strip_prefix("local:").expect(&named);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("submitting to local"));
-
-    let report = String::from_utf8(queue.run(&["load"]).stdout).unwrap();
-    assert!(report.starts_with("queued=1 paused=0 cpus="), "{report}");
-    exits(queue.drain());
-    // HOST:ID overrides the default host.
-    let status = queue
-        .compute(&["status", &named])
-        .env("COMPUTE_HOST", "elsewhere")
-        .output()
-        .unwrap();
-    let status = String::from_utf8(status.stdout).unwrap();
-    assert!(status.starts_with(&format!("{id}  completed")), "{status}");
-    let all = queue
-        .compute(&["--host", "all", "status"])
-        .env("COMPUTE_HOSTS", "local")
-        .output()
-        .unwrap();
-    assert!(
-        String::from_utf8(all.stdout)
-            .unwrap()
-            .starts_with("local:\n")
-    );
-    assert!(
-        !queue
-            .compute(&["--host", "auto", "pause"])
-            .status()
-            .unwrap()
-            .success()
-    );
-}
-
-#[test]
 fn gpu_pause_keeps_a_plain_job_in_ram_and_restores_its_cuda_processes() {
     use std::os::unix::fs::PermissionsExt;
     let queue = Queue::new("gpu-pause");
@@ -295,49 +254,49 @@ fn management() {
 }
 
 #[test]
-fn durable_local_scheduler() {
-    let q = Queue::new("hub");
+fn scheduler_owns_ids_and_holds_work() {
+    let q = Queue::new("scheduler");
     let hub = |args: &[&str]| {
-        let out = q
-            .compute(args)
-            .env("COMPUTE_WORKERS", "local")
-            .env("COMPUTE_SCHEDULER", "local")
+        let output = Command::new(env!("CARGO_BIN_EXE_compute"))
+            .env("COMPUTE_QUEUE_DIR", &q.0)
+            .env("COMPUTE_WORKERS", "desktop server")
+            .arg("scheduler")
+            .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
-    let named = hub(&[
+    let id = hub(&[
         "submit",
         "--host",
-        "auto",
-        "--wait-for-host",
+        "desktop",
         "--no-checkpoint",
         "--",
-        "sh",
-        "-c",
-        "echo once >> runs",
+        "true",
     ]);
-    let id = named.strip_prefix("local:").unwrap();
-    let dir = q.0.join(id);
-    assert!(dir.join("route").exists());
-    assert!(!q.0.join("pending").join(id).exists());
-    hub(&["pause", &named]);
-    hub(&["dispatch"]);
-    assert!(dir.join("route").exists());
-    hub(&["resume", &named]);
-    hub(&["dispatch"]);
-    hub(&["dispatch"]);
-    exits(q.drain());
-    hub(&["dispatch"]);
-    assert_eq!(read(&dir.join("work/runs")), "once\n");
-    let named = hub(&[
-        "submit",
-        "--scheduler",
-        "local",
-        "--no-checkpoint",
-        "--",
-        "false",
-    ]);
-    assert!(hub(&["cancel", &named]).contains("cancelled"));
+    assert!(id.starts_with("q-") && !id.contains(':'));
+    let dir = q.0.join(&id);
+    assert_eq!(read(&dir.join("route")), "desktop 0");
+    assert!(!q.0.join("pending").join(&id).exists());
+    hub(&["pause", &id]);
+    hub(&["resume", &id]);
+    assert!(hub(&["cancel", &id]).contains("cancelled"));
+    let next = hub(&["retry", &id]);
+    assert_ne!(next, id);
+    assert_eq!(read(&q.0.join(next).join("route")), "desktop 0");
+}
+
+#[test]
+fn missing_scheduler_never_falls_back_to_a_worker() {
+    let q = Queue::new("noscheduler");
+    let output = Command::new(env!("CARGO_BIN_EXE_compute"))
+        .env("COMPUTE_QUEUE_DIR", &q.0)
+        .env_remove("COMPUTE_SCHEDULER")
+        .args(["submit", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("COMPUTE_SCHEDULER"));
+    assert_eq!(fs::read_dir(q.0.join("pending")).unwrap().count(), 0);
 }

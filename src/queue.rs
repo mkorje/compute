@@ -15,12 +15,29 @@ use crate::supervise;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub const DEFAULT_ROOT: &str = "/var/lib/compute-queue";
-const UNAVAILABLE: &str = "queue unavailable: enable services.compute.queue.user on the worker";
+const UNAVAILABLE: &str = "queue unavailable: enable services.compute.worker on the worker";
+
+pub const SCHEDULER_ROOT: &str = "/var/lib/compute-scheduler";
+static SCHEDULER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+pub fn enter_scheduler() {
+    SCHEDULER.get_or_init(|| ());
+}
+
+pub fn scheduling() -> bool {
+    SCHEDULER.get().is_some()
+}
 
 pub fn root() -> PathBuf {
     env::var_os("COMPUTE_QUEUE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT))
+        .unwrap_or_else(|| {
+            PathBuf::from(if scheduling() {
+                SCHEDULER_ROOT
+            } else {
+                DEFAULT_ROOT
+            })
+        })
 }
 
 pub fn is_id(name: &str) -> bool {
@@ -100,7 +117,6 @@ pub fn decode(data: &[u8]) -> Result<Submission> {
 pub struct Options {
     pub job: Submission,
     pub input: Option<OsString>,
-    pub scheduler: Option<OsString>,
     pub wake: bool,
     pub host: Option<OsString>,
     pub nix: Option<(String, OsString)>,
@@ -118,8 +134,6 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
     };
     let mut nix = None;
     let mut input = None;
-    let mut scheduler = None;
-    let mut wait = false;
     let mut wake = false;
     let mut host = None;
     loop {
@@ -136,8 +150,6 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
             }
             "--gpu" => job.request.gpu = true,
             "--input" if input.is_none() => input = Some(value()?.clone()),
-            "--scheduler" if scheduler.is_none() => scheduler = Some(value()?.clone()),
-            "--wait-for-host" => wait = true,
             "--wake" => wake = true,
             "--host" if host.is_none() => host = Some(value()?.clone()),
             "--no-checkpoint" => job.interval = 0,
@@ -162,14 +174,7 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
     } else if job.interval == 0 && job.criu {
         return Err("CRIU jobs need checkpoints".into());
     }
-    if (wait || wake) && scheduler.is_none() {
-        scheduler = Some(
-            env::var_os("COMPUTE_SCHEDULER")
-                .ok_or("set COMPUTE_SCHEDULER or use --scheduler HOST for offline submission")?,
-        );
-    }
     Ok(Options {
-        scheduler,
         wake,
         job,
         input,
@@ -211,11 +216,6 @@ pub fn payload() -> Result<Vec<u8>> {
     }
     Ok(data)
 }
-pub fn receive(upload: Option<&str>) -> Result<()> {
-    println!("{}", enqueue(&payload()?, upload)?);
-    Ok(())
-}
-
 pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<String> {
     store(data, upload, None, None)
 }
@@ -284,6 +284,11 @@ pub fn store(
     if let Some((target, wake)) = route {
         publish(
             &dir,
+            "target",
+            format!("{target} {}", u8::from(wake)).as_bytes(),
+        )?;
+        publish(
+            &dir,
             "route",
             format!("{target} {}", u8::from(wake)).as_bytes(),
         )?;
@@ -312,6 +317,9 @@ fn finished(status: ExitStatus) -> Outcome {
 }
 
 fn automatic_pause() -> Option<Vec<u8>> {
+    if scheduling() {
+        return None;
+    }
     crate::pressure::pause()
         .filter(|pause| pause != b"--gpu" || env::var("COMPUTE_SLOT").as_deref() == Ok("gpu"))
 }
@@ -722,7 +730,7 @@ pub fn cancel(id: &str) -> Result<()> {
         lock.try_lock()
             .map_err(|_| "dispatch in progress, check status before cancelling")?;
         if dir.join("assigned").exists() {
-            return Err("cancel the assigned job directly on its worker".into());
+            return Err("assignment changed, retry cancellation".into());
         }
         if dir.join("route").exists() {
             publish(&dir, "result", b"cancelled")?;
@@ -797,7 +805,7 @@ pub fn status(name: Option<&str>) -> Result<()> {
             );
         }
     }
-    if name.is_none() && crate::pressure::enabled() {
+    if !scheduling() && name.is_none() && crate::pressure::enabled() {
         println!("Resources: {}", crate::pressure::summary());
     }
     let jobs = match name {

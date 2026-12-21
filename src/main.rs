@@ -28,31 +28,24 @@ use std::process::{Command, ExitCode};
 const HELP: &str = "Usage:
   compute local run NAME [--interval SECONDS] -- COMMAND [ARG...]
   compute local resume NAME
-  compute [--host SSH_ALIAS|local|auto] submit [--input DIR] [--criu] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
+  compute submit [--host WORKER] [--wake] [--input DIR] [--criu] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
     [--cpus N] [--memory SIZE] [--threads N] [--gpu] [--vram SIZE] (before --)
     [--devshell FLAKE | --package INSTALLABLE | --flake INSTALLABLE]
     [--name TEXT] [--description TEXT] [--time-limit 2h] [--retries N] [--priority high|normal|low]
-    [--scheduler HOST] [--wait-for-host] [--wake]
-  compute [--host HOST] wait|checkpoint|retry|pause|resume ID
-  compute [--host HOST] inspect ID [--json]
-  compute [--host HOST] logs [-f] ID
-  compute [--host HOST] priority ID high|normal|low
-  compute [--host HOST] clean --older-than 30d
-  compute [--host HOST] mode [background|quiet|idle-only|disabled|unlimited|default]
   compute nodes
-  compute [--host SSH_ALIAS|local] wake TARGET
-  compute [--host SSH_ALIAS|local] fetch ID NEW_DIR
-  compute [--host SSH_ALIAS|local|all] status [NAME|HOST:ID]
-  compute [--host SSH_ALIAS|local] start NAME
-  compute [--host SSH_ALIAS|local] logs NAME
-  compute [--host SSH_ALIAS|local] cancel ID
-  compute [--host SSH_ALIAS|local] pause [--gpu]
-  compute [--host SSH_ALIAS|local] resume|load
+  compute status [ID]
+  compute wait|checkpoint|retry|pause|resume|cancel ID
+  compute inspect ID [--json]
+  compute logs [-f] ID
+  compute priority ID high|normal|low
+  compute clean --older-than 30d
+  compute wake WORKER
+  compute fetch ID NEW_DIR
+  compute pause [--gpu] | resume
+  compute mode [background|quiet|idle-only|disabled|unlimited|default]
 
-Runs a single CPU process in the foreground at nice 19.
-Checkpoints every 3600 seconds by default. Use a fresh name for each run.
-With --host auto, submit picks the least busy worker in COMPUTE_HOSTS and
-prints HOST:ID. Commands accept HOST:ID in place of --host and an ID.
+Set COMPUTE_SCHEDULER to the scheduler SSH alias. Submissions are durable.
+Omit --host for automatic placement. Use the returned ID for all controls.
 --criu checkpoints with CRIU, which also saves CUDA state, on workers that
 enable it.";
 
@@ -99,6 +92,12 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         queue::drain()?;
         return Ok(ExitCode::SUCCESS);
     }
+    if matches!(
+        first.to_str(),
+        Some("dispatch" | "queue-hold" | "scheduler")
+    ) {
+        queue::enter_scheduler();
+    }
     if first == "dispatch" {
         scheduler::tick()?;
         return Ok(ExitCode::SUCCESS);
@@ -131,18 +130,23 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         )?;
         return Ok(ExitCode::SUCCESS);
     }
-    if first == "queue-receive" {
-        queue::receive(None)?;
+    if first == "worker-control" {
+        let id = args.next().ok_or(HELP)?;
+        let key = args.next().ok_or(HELP)?;
+        scheduler::control(
+            id.to_str().ok_or(HELP)?,
+            key.to_str().ok_or(HELP)?,
+            args.collect(),
+        )?;
         return Ok(ExitCode::SUCCESS);
     }
-    if first == "queue-import" {
-        let token = args.next().ok_or(HELP)?;
-        queue::receive(Some(token.to_str().ok_or(HELP)?))?;
+    if first == "scheduler" || first == "worker" {
+        client::manage(args.collect(), false)?;
         return Ok(ExitCode::SUCCESS);
     }
     let queued = first == "queue-task";
     if !queued && first != "local" {
-        client::manage(env::args_os().skip(1).collect())?;
+        client::manage(env::args_os().skip(1).collect(), true)?;
         return Ok(ExitCode::SUCCESS);
     }
     let action = args.next().ok_or(HELP)?;

@@ -17,7 +17,7 @@ pkgs = run("nix", "eval", "--impure", "--raw", "--expr",
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     (root / "pending").mkdir()
-    os.environ.update(COMPUTE_QUEUE_DIR=tmp, COMPUTE_HOST="local", COMPUTE_HOSTS="local")
+    os.environ.update(COMPUTE_QUEUE_DIR=tmp)
     project = root / "project"
     project.mkdir()
     (project / "flake.nix").write_text("""
@@ -45,9 +45,9 @@ with tempfile.TemporaryDirectory() as tmp:
         ("--package", demo, ["compute-greeting", "c $d"], "c $d"),
         ("--devshell", project, ["bash", "-c", 'compute-greeting "$WORD $(cat input)"'], "ready unstaged"),
     ]:
-        named = run(binary, "submit", "--host", "auto", kind, ref, "--cpus", "1",
+        named = run(binary, "worker", "submit", kind, ref, "--cpus", "1",
                     "--memory", "1M", "--input", project, "--checkpoint", "auto", "--", *command)
-        job = root / named.removeprefix("local:")
+        job = root / named
         assert (job / "roots/path").exists()
         run(binary, "queue-drain")
         assert (job / "result").read_text().strip() == "completed", (job / "log").read_text()

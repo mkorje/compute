@@ -342,7 +342,7 @@ def run_compute(build, steps, pause=False):
 
     try:
         submitted = subprocess.run(
-            ["compute", "--host", "local", "submit", "--criu", "--interval", "3600" if pause else "2", "--",
+            ["compute", "worker", "submit", "--criu", "--interval", "3600" if pause else "2", "--",
              build / "counter", str(steps)],
             env=env, capture_output=True, text=True, check=True,
         )
@@ -358,7 +358,7 @@ def run_compute(build, steps, pause=False):
         if pause:
             if not holds_gpu(pid):
                 raise RuntimeError("counter has no observable NVIDIA devices")
-            cli = ["compute", "--host", "local"]
+            cli = ["compute", "worker"]
             subprocess.run([*cli, "pause", "--gpu"], env=env, check=True)
             try:
                 wait("GPU pause", lambda: "suspended in memory" in log.read_text(), 60)
@@ -391,7 +391,7 @@ def run_compute(build, steps, pause=False):
     finally:
         if not report["passed"] and drains and drains[-1].poll() is None:
             # The CRIU job leads its own session. Let the drain reap it before exiting.
-            subprocess.run(["compute", "--host", "local", "cancel", job.name],
+            subprocess.run(["compute", "worker", "cancel", job.name],
                            env=env, capture_output=True)
         for process in drains:
             if process.poll() is None:

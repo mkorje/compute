@@ -9,12 +9,12 @@ fn queue_preserves_arguments_and_never_replays_finished_or_interrupted_commands(
     fs::create_dir(root.join("pending")).unwrap();
     let compute = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_compute"));
-        cmd.env("COMPUTE_QUEUE_DIR", &root)
-            .env("COMPUTE_HOST", "local");
+        cmd.env("COMPUTE_QUEUE_DIR", &root);
         cmd
     };
     let mut receiver = compute()
-        .arg("queue-receive")
+        .arg("queue-hold")
+        .args(["auto", "0"])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -28,6 +28,7 @@ fn queue_preserves_arguments_and_never_replays_finished_or_interrupted_commands(
     let submit = || {
         let output = compute()
             .args([
+                "worker",
                 "submit",
                 "--no-checkpoint",
                 "--",
@@ -67,7 +68,7 @@ fn queue_preserves_arguments_and_never_replays_finished_or_interrupted_commands(
     fs::create_dir(&input).unwrap();
     fs::write(input.join("source file"), b"abc").unwrap();
     let submission = compute()
-        .args(["submit", "--input"])
+        .args(["worker", "submit", "--input"])
         .arg(&input)
         .args(["--no-checkpoint", "--", "cp", "source file", "output"])
         .output()
@@ -78,7 +79,7 @@ fn queue_preserves_arguments_and_never_replays_finished_or_interrupted_commands(
     let output = root.join("results");
     let fetch = || {
         compute()
-            .args(["fetch", id.trim()])
+            .args(["worker", "fetch", id.trim()])
             .arg(&output)
             .output()
             .unwrap()

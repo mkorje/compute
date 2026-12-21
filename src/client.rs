@@ -8,16 +8,17 @@ use std::process::{Command, Stdio};
 
 use crate::{HELP, validate_name};
 
-pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
-    let mut host = if args.first().is_some_and(|arg| arg == "--host") {
-        if args.len() < 3 {
-            return Err(HELP.into());
+pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error>> {
+    let remote = if client {
+        let name = env::var("COMPUTE_SCHEDULER")
+            .map_err(|_| "set COMPUTE_SCHEDULER to the scheduler SSH alias")?;
+        validate_name(&name)?;
+        if name.starts_with('-') {
+            return Err("invalid scheduler alias".into());
         }
-        let host = args.remove(1);
-        args.remove(0);
-        Some(host)
+        Some(OsString::from(name))
     } else {
-        env::var_os("COMPUTE_HOST")
+        None
     };
     if args.first().is_some_and(|a| a == "logs") && args.get(1).is_some_and(|a| a == "-f") {
         args.remove(1);
@@ -35,64 +36,6 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         .ok_or(HELP)?
         .to_owned();
     let action = action.as_str();
-    // An automatic submission prints HOST:ID, which names the worker.
-    let named = args
-        .get(1)
-        .and_then(|arg| arg.to_str())
-        .and_then(|arg| arg.split_once(':'))
-        .filter(|(worker, id)| !worker.is_empty() && queue::is_id(id))
-        .map(|(worker, id)| (worker.to_owned(), id.to_owned()));
-    if let Some((worker, id)) = named {
-        host = Some(worker.into());
-        args[1] = id.into();
-    }
-    if action == "nodes" && args.len() == 1 {
-        return select::nodes();
-    }
-    let mut route = None;
-    let mut prefix = String::new();
-    let submission = if action == "submit" {
-        let mut options = queue::submit(&args[1..])?;
-        host = options.host.take().or(host);
-        if let Some(hub) = options.scheduler.take() {
-            let hub = hub.into_string().map_err(|_| HELP)?;
-            let target = host
-                .take()
-                .unwrap_or_else(|| "auto".into())
-                .into_string()
-                .map_err(|_| HELP)?;
-            for alias in [&hub, &target] {
-                validate_name(alias)?;
-                if alias.starts_with('-') {
-                    return Err(HELP.into());
-                }
-            }
-            if matches!(hub.as_str(), "auto" | "all") {
-                return Err("name a scheduler".into());
-            }
-            route = Some((target, options.wake));
-            prefix = format!("{hub}:");
-            host = Some(hub.into());
-        }
-        Some(options)
-    } else {
-        None
-    };
-    if host
-        .as_ref()
-        .is_some_and(|host| host == "auto" || host == "all")
-    {
-        match action {
-            "status" if args.len() == 1 => return select::status_all(),
-            "submit" if host.as_ref().is_some_and(|host| host == "auto") => {
-                let worker = select::auto(&submission.as_ref().unwrap().job)?;
-                prefix = format!("{worker}:");
-                host = Some(worker.into());
-            }
-            _ => return Err("name a worker with --host, or use the HOST:ID from submit".into()),
-        }
-    }
-    let remote = host.filter(|host| host != "local");
     if action == "fetch" && args.len() == 3 {
         return transfer::fetch(
             remote.as_deref(),
@@ -100,13 +43,23 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             args[2].as_ref(),
         );
     }
-    if let Some(queue::Options {
-        mut job,
-        input,
-        nix,
-        ..
-    }) = submission
-    {
+    if action == "submit" {
+        let queue::Options {
+            mut job,
+            input,
+            nix,
+            host,
+            wake,
+        } = queue::submit(&args[1..])?;
+        let target = host
+            .as_deref()
+            .unwrap_or("auto".as_ref())
+            .to_str()
+            .ok_or(HELP)?;
+        validate_name(target)?;
+        if target.starts_with('-') {
+            return Err("invalid worker".into());
+        }
         let _root = if let Some((kind, spec)) = nix {
             let (guard, environment) =
                 crate::nix::resolve(&kind, &spec, remote.as_deref(), &mut job.args)?;
@@ -117,29 +70,23 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         };
         let data = job.encode();
         let upload = input
-            .map(|path| transfer::stage(remote.as_deref(), path.as_ref()))
+            .map(|path| transfer::stage(queue::SCHEDULER_ROOT, remote.as_deref(), path.as_ref()))
             .transpose()?;
         let Some(host) = remote else {
-            let id = if let Some((target, wake)) = route {
-                crate::scheduler::hold(&data, upload.as_deref(), &target, wake)?
+            let id = if queue::scheduling() {
+                crate::scheduler::hold(&data, upload.as_deref(), target, wake)?
             } else {
                 queue::enqueue(&data, upload.as_deref())?
             };
-            println!("{prefix}{id}");
+            println!("{id}");
             return Ok(());
         };
         let mut ssh = Command::new("ssh");
         ssh.arg("-T").arg("--").arg(host).arg("compute");
-        if let Some((target, wake)) = route {
-            ssh.arg("queue-hold")
-                .arg(target)
-                .arg(if wake { "1" } else { "0" })
-                .args(upload);
-        } else if let Some(token) = upload {
-            ssh.arg("queue-import").arg(token);
-        } else {
-            ssh.arg("queue-receive");
-        }
+        ssh.arg("queue-hold")
+            .arg(target)
+            .arg(if wake { "1" } else { "0" })
+            .args(upload);
         let mut ssh = ssh.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let mut stdin = ssh.stdin.take().unwrap();
         let sent = stdin
@@ -155,7 +102,7 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             )
             .into());
         }
-        print!("{prefix}{}", String::from_utf8_lossy(&output.stdout));
+        print!("{}", String::from_utf8_lossy(&output.stdout));
         return Ok(());
     }
     let name = args
@@ -170,14 +117,15 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         }
         ("priority", _, Some("high" | "normal" | "low")) => queued,
         ("inspect", _, None | Some("--json")) => queued,
-        ("follow" | "wait" | "checkpoint" | "retry", _, None) => queued,
+        ("ready" | "follow" | "wait" | "checkpoint" | "retry", _, None) => queued,
         (
             "mode",
             None
             | Some("background" | "quiet" | "idle-only" | "disabled" | "unlimited" | "default"),
             None,
         ) => true,
-        ("status", _, None)
+        ("nodes", None, None)
+        | ("status", _, None)
         | ("pause" | "resume" | "load", None, None)
         | ("pause", Some("--gpu"), None)
         | ("start" | "logs" | "wake" | "cancel", Some(_), None) => true,
@@ -196,12 +144,15 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         return Err(Command::new("ssh")
             .arg("--")
             .arg(host)
-            .args(["compute", "--host", "local"])
+            .args(["compute", "scheduler"])
             .args(args)
             .exec()
             .into());
     }
 
+    if queue::scheduling() && crate::scheduler::route(action, name, &args)? {
+        return Ok(());
+    }
     if action == "mode" {
         return crate::pressure::command(name);
     }
@@ -214,6 +165,8 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
 
     if let Some(id) = name.filter(|id| queue::is_id(id)) {
         return match action {
+            "ready" if queue::root().join(id).join("result").is_file() => Ok(()),
+            "ready" => Err("result not collected yet".into()),
             "status" => queue::status(Some(id)),
             "logs" => queue::logs(id),
             "cancel" => queue::cancel(id),

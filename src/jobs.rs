@@ -380,11 +380,16 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             if !d.join("result").exists() {
                 return Err("job has not finished".into());
             }
-            let token = crate::transfer::stage(None, &d.join("work"))?;
-            println!(
-                "{}",
-                queue::enqueue(&fs::read(d.join("command"))?, Some(&token))?
-            );
+            let token = crate::transfer::stage(queue::DEFAULT_ROOT, None, &d.join("work"))?;
+            let command = fs::read(d.join("command"))?;
+            let id = if queue::scheduling() {
+                let target = read(&d, "target");
+                let (host, wake) = target.split_once(' ').ok_or("missing original target")?;
+                crate::scheduler::hold(&command, Some(&token), host, wake == "1")?
+            } else {
+                queue::enqueue(&command, Some(&token))?
+            };
+            println!("{id}");
             return Ok(());
         }
         _ => {}
@@ -401,7 +406,7 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
         None
     };
     if d.join("assigned").exists() {
-        return Err("control the assigned job directly on its worker".into());
+        return Err("assignment changed, retry the command".into());
     }
     match action {
         "pause" => publish(&d, "paused", b"")?,

@@ -1,4 +1,4 @@
-//! Optional durable store-and-forward scheduling. Never reassign a delivery
+//! Durable store-and-forward scheduling. Never reassign a delivery
 //! once a worker may have accepted it, even if SSH loses the acknowledgement.
 use crate::{
     jobs::read,
@@ -15,7 +15,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn workers() -> Result<Vec<String>> {
+pub fn workers() -> Result<Vec<String>> {
     let list = env::var("COMPUTE_WORKERS")
         .or_else(|_| fs::read_to_string("/etc/compute/workers"))
         .map_err(|_| "this host has no scheduler configured")?;
@@ -47,8 +47,11 @@ pub fn hold(data: &[u8], input: Option<&str>, target: &str, wake: bool) -> Resul
     queue::store(data, input, Some((target, wake)), None)
 }
 
-fn ssh(host: &str) -> Command {
+pub fn ssh(host: &str) -> Command {
     let mut cmd = Command::new("ssh");
+    if Path::new(SSH_CONFIG).is_file() {
+        cmd.args(["-F", SSH_CONFIG]);
+    }
     cmd.args([
         "-T",
         "-o",
@@ -90,7 +93,8 @@ pub fn worker(action: &str, id: &str, key: &str) -> Result<()> {
         }
         println!("done");
     } else if queue::root().join("pending").join(id).exists() {
-        println!("pending");
+        let job = queue::decode(&fs::read(dir.join("command"))?)?;
+        println!("pending {}", crate::jobs::state(&dir, job.request.gpu));
     } else {
         return Err("incomplete delivery".into());
     }
@@ -102,8 +106,8 @@ fn collect(dir: &Path, id: &str, host: &str, key: &str) -> Result<()> {
     if !response.status.success() {
         return Err("worker unavailable or receipt missing, keeping assignment".into());
     }
-    if response.stdout == b"pending\n" {
-        publish(dir, "progress", b"accepted")?;
+    if let Some(state) = response.stdout.strip_prefix(b"pending ") {
+        publish(dir, "progress", state.trim_ascii())?;
         return Ok(());
     }
     if response.stdout != b"done\n" {
@@ -155,9 +159,7 @@ fn dispatch(dir: &Path, id: &str) -> Result<()> {
         }
         return Ok(());
     }
-    // A local handoff can be interrupted after the pending link is durable.
-    // Do not choose another worker when recovering that transaction.
-    if dir.join("result").exists() || queue::root().join("pending").join(id).exists() {
+    if dir.join("result").exists() {
         fs::remove_file(dir.join("route"))?;
         File::open(dir)?.sync_all()?;
         return Ok(());
@@ -180,7 +182,7 @@ fn dispatch(dir: &Path, id: &str) -> Result<()> {
                 .and_then(|m| m.elapsed().ok())
                 .is_none_or(|t| t >= Duration::from_secs(300))
         {
-            for h in hosts.iter().filter(|s| *s != "local") {
+            for h in &hosts {
                 if Path::new("/etc/compute/wake").join(h).exists() {
                     crate::wake::send(h)?;
                 }
@@ -189,24 +191,11 @@ fn dispatch(dir: &Path, id: &str) -> Result<()> {
         }
         return Ok(());
     };
-    let root = queue::root();
-    if host == "local" {
-        let pending = root.join("pending");
-        let lock = File::open(&pending)?;
-        lock.lock()?;
-        if !pending.join(id).exists() && !dir.join("result").exists() {
-            fs::hard_link(dir.join("command"), pending.join(id))?;
-            lock.sync_all()?;
-        }
-        fs::remove_file(dir.join("route"))?;
-        File::open(dir)?.sync_all()?;
-        return Ok(());
-    }
     if let Some(env) = job.environment {
         let (_, path) = env.split_once('=').ok_or("missing environment")?;
         crate::nix::copy(&host, Path::new(path))?;
     }
-    let key = transfer::stage(Some(host.as_ref()), &dir.join("work"))?;
+    let key = transfer::stage(queue::DEFAULT_ROOT, Some(host.as_ref()), &dir.join("work"))?;
     let mut child = ssh(&host)
         .args(["queue-deliver", id, &key])
         .stdin(Stdio::piped())
@@ -251,4 +240,88 @@ pub fn tick() -> Result<()> {
         }
     }
     Ok(())
+}
+
+const SSH_CONFIG: &str = "/etc/compute/ssh_config";
+
+// Only fixed verbs and previously validated arguments cross the SSH shell.
+// Wait and retry use the collected copy, so wait also guarantees fetch is ready.
+pub fn route(action: &str, name: Option<&str>, args: &[std::ffi::OsString]) -> Result<bool> {
+    use std::os::unix::process::CommandExt;
+    let inventory = workers()?;
+    match action {
+        "nodes" => {
+            select::nodes()?;
+            return Ok(true);
+        }
+        "wake" => {
+            eligible(name.ok_or("missing worker")?)?;
+            return Ok(false);
+        }
+        "clean" => return Ok(false),
+        "status" if name.is_none() => return Ok(false),
+        "mode" | "load" | "pause" | "resume" if !name.is_some_and(queue::is_id) => {
+            // A disconnected worker must not prevent the others receiving controls.
+            if action == "pause" && name.is_none() {
+                queue::pause(Some(""))?;
+            }
+            if action == "resume" {
+                queue::pause(None)?;
+            }
+            let mut failed = Vec::new();
+            for host in inventory {
+                println!("{host}:");
+                if !ssh(&host).arg("worker").args(args).status()?.success() {
+                    failed.push(host);
+                }
+            }
+            if !failed.is_empty() {
+                return Err(format!("unreachable or failed: {}", failed.join(", ")).into());
+            }
+            return Ok(true);
+        }
+        _ => {}
+    }
+    let id = name
+        .filter(|s| queue::is_id(s))
+        .ok_or("expected scheduler job ID")?;
+    if matches!(action, "wait" | "retry" | "ready") {
+        return Ok(false);
+    }
+    let dir = queue::root().join(id);
+    loop {
+        if !dir.join("command").is_file() {
+            return Err("unknown job".into());
+        }
+        if dir.join("result").exists() {
+            return Ok(false);
+        }
+        let assigned = read(&dir, "assigned");
+        if let Some((host, key)) = assigned.split_once(' ') {
+            if !inventory.iter().any(|h| h == host) {
+                return Err("assigned worker removed".into());
+            }
+            token(key)?;
+            return Err(ssh(host)
+                .args(["worker-control", id, key])
+                .args(args)
+                .exec()
+                .into());
+        }
+        if action != "follow" {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+pub fn control(id: &str, key: &str, args: Vec<std::ffi::OsString>) -> Result<()> {
+    token(key)?;
+    if !queue::is_id(id)
+        || args.get(1).is_none_or(|s| s != id)
+        || read(&queue::root().join(id), "delivery") != key
+    {
+        return Err("missing or mismatched delivery receipt".into());
+    }
+    crate::client::manage(args, false)
 }
