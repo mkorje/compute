@@ -109,7 +109,7 @@ impl Request {
         header
     }
 
-    pub fn apply(&self, cmd: &mut Command) -> Result<()> {
+    pub fn apply(&self, cmd: &mut Command, cores: &[usize]) -> Result<()> {
         if self.threads > 0 {
             for var in [
                 "OMP_NUM_THREADS",
@@ -134,18 +134,15 @@ impl Request {
             if unsafe { sched_getaffinity(0, len, mask.as_mut_ptr()) } != 0 {
                 return Err(io::Error::last_os_error().into());
             }
-            let mut remaining = self.cpus;
-            for word in &mut mask {
-                let mut bits = *word;
-                *word = 0;
-                while bits != 0 && remaining > 0 {
-                    *word |= bits & bits.wrapping_neg();
-                    bits &= bits - 1;
-                    remaining -= 1;
+            let allowed = mask;
+            mask.fill(0);
+            for &cpu in cores {
+                let word = cpu / usize::BITS as usize;
+                let bit = 1usize << (cpu % usize::BITS as usize);
+                if allowed.get(word).is_none_or(|bits| bits & bit == 0) {
+                    return Err("requested CPU unavailable".into());
                 }
-            }
-            if remaining > 0 {
-                return Err("insufficient CPUs at launch".into());
+                mask[word] |= bit;
             }
             // SAFETY: the child makes only a syscall with the captured bitset.
             unsafe {
@@ -165,6 +162,19 @@ impl Request {
 unsafe extern "C" {
     fn sched_getaffinity(pid: i32, len: usize, mask: *mut usize) -> i32;
     fn sched_setaffinity(pid: i32, len: usize, mask: *const usize) -> i32;
+}
+
+pub fn cores() -> Result<Vec<usize>> {
+    let mut mask = [0usize; 128];
+    // SAFETY: the kernel fills a writable bitset for the calling thread.
+    if unsafe { sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let width = usize::BITS as usize;
+    Ok((0..mask.len() * width)
+        .filter(|n| mask[n / width] & (1 << (n % width)) != 0)
+        .take(std::thread::available_parallelism()?.get())
+        .collect())
 }
 
 pub fn policy(key: &str) -> Option<String> {
@@ -223,6 +233,7 @@ pub fn gpu() -> Option<(u64, String)> {
     }
     let output = cmd
         .args([
+            "--id=0",
             "--query-gpu=uuid,memory.free",
             "--format=csv,noheader,nounits",
         ])

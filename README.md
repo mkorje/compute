@@ -109,7 +109,7 @@ compute submit --host auto --gpu --vram 6G --input . -- python train.py
 system memory and remaining batch.slice capacity. ARCH and KERNEL identify
 the host platform. ACCELERATOR shows worker policy, while VRAM depends on
 a successful probe. VRAM is free memory on
-the NVIDIA GPU with the most space. A dash means GPU access is disabled
+the first NVIDIA GPU. A dash means GPU access is disabled
 or nvidia-smi could not report it. Sizes use bytes or binary K, M, G, T.
 
 Automatic selection filters by requested resources and CRIU support before
@@ -117,7 +117,18 @@ ranking. Named workers also check requests on receipt. The NixOS queue
 enforces `--memory` with cgroup v2 memory.max inside the shared batch limit.
 Include space for checkpoint helpers and file cache. Running queue-drain
 manually outside the delegated service only checks RAM at admission.
-The queue stays serial. At launch, GPU requests check VRAM again and set
+Set `services.compute.queue.parallelism = 2;` for two CPU workers (default
+one). Jobs with both `--cpus` and `--memory` can overlap when they fit.
+The scheduler assigns disjoint logical CPUs and conservatively subtracts
+active reservations from available memory. Jobs omitting either request
+run exclusively. Each slot owns its own service, cgroup and checkpoint
+runtime. A shared lock protects admission. A job lock protects execution.
+
+Enabling queue.gpu adds a dedicated service allowed to use NVIDIA device
+zero. CPU services cannot open GPU devices. Only one queued GPU job runs
+at once, reserving the whole device among queue users. Foreground programs
+can still consume VRAM. Use `--gpu` explicitly even with `--criu`.
+At launch, GPU requests check VRAM again and set
 CUDA_VISIBLE_DEVICES to a GPU UUID. A failed GPU check fails the job.
 `--vram` implies `--gpu`, which requires queue.gpu and uses CRIU unless
 you pass `--no-checkpoint`. `--checkpoint auto` selects this default
@@ -156,7 +167,7 @@ the parked state directly. An uncheckpointed job cannot survive shutdown.
 
 ### Automatic resource management
 
-These illustrative settings apply to the serial queue on a desktop.
+These illustrative settings apply to the queue on a desktop.
 
 ```nix
 services.compute.queue.automatic = {
@@ -218,7 +229,7 @@ services.compute.queue = {
 ```
 
 ```sh
-compute submit --criu --interval 1800 -- python3 train.py
+compute submit --gpu --criu --interval 1800 -- python3 train.py
 ```
 
 `queue.gpu` opens only the NVIDIA device nodes. Leave it off on a worker

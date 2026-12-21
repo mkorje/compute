@@ -18,6 +18,11 @@ let
       default = null;
       description = "Pause at this percentage of ${resource} stalls averaged over 10 seconds.";
     };
+  slots = [
+    "compute-queue"
+  ]
+  ++ builtins.genList (i: "compute-slot-${toString (i + 2)}") (cfg.queue.parallelism - 1)
+  ++ lib.optional cfg.queue.gpu "compute-gpu";
   queueDir = "/var/lib/compute-queue";
   workerConfig = {
     Slice = "batch.slice";
@@ -141,6 +146,11 @@ in
         description = "Seconds of continuous quiet before automatic resume.";
       };
     };
+    queue.parallelism = mkOption {
+      type = types.ints.between 1 64;
+      default = 1;
+      description = "Concurrent CPU jobs with explicit CPU and RAM requests.";
+    };
     queue.gpu = lib.mkEnableOption "NVIDIA GPU access for queued jobs";
     queue.user = mkOption {
       type = types.nullOr types.str;
@@ -214,11 +224,13 @@ in
       "d ${queueDir} 0700 ${queueUser} - -"
       "d ${queueDir}/pending 0700 ${queueUser} - -"
     ];
-    systemd.paths.compute-queue = lib.mkIf hasQueue {
-      wantedBy = [ "multi-user.target" ];
-      after = [ "systemd-tmpfiles-setup.service" ];
-      pathConfig.DirectoryNotEmpty = "${queueDir}/pending";
-    };
+    systemd.paths = lib.mkIf hasQueue (
+      lib.genAttrs slots (_: {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "systemd-tmpfiles-setup.service" ];
+        pathConfig.DirectoryNotEmpty = "${queueDir}/pending";
+      })
+    );
     systemd.services =
       lib.mapAttrs' jobService cfg.jobs
       // lib.optionalAttrs policy.enable {
@@ -245,61 +257,67 @@ in
           };
         };
       }
-      // lib.optionalAttrs hasQueue {
-        compute-queue = {
-          description = "Drain the persistent compute queue";
-          restartIfChanged = false;
-          serviceConfig =
-            workerConfig
-            // {
-              User = queueUser;
-              WorkingDirectory = queueDir;
-              Delegate = "memory cpu";
-              DelegateSubgroup = "supervisor";
-              OOMPolicy = "continue";
-              ReadWritePaths = [ queueDir ];
-              ProtectHome = "read-only";
-              ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
-              Environment =
-                workerConfig.Environment
-                ++ [
-                  "COMPUTE_DELEGATED=1"
-                  "PATH=${lib.optionalString cfg.queue.criu "${pkgs.criu}/bin:"}/run/current-system/sw/bin"
-                ]
-                ++ lib.optional cfg.queue.snapshotWork "COMPUTE_SNAPSHOT_WORK=1"
-                # Saving GPU memory can take minutes. Stay inside TimeoutStopSec.
-                ++ lib.optional cfg.queue.criu "COMPUTE_STOP_TIMEOUT=540";
-            }
-            // lib.optionalAttrs cfg.queue.criu {
-              # compute passes these to CRIU alone. Without CAP_SYS_PTRACE,
-              # Yama lets CRIU dump only its own descendants.
-              AmbientCapabilities = [
-                "CAP_CHECKPOINT_RESTORE"
-                "CAP_SYS_PTRACE"
-              ];
-              CapabilityBoundingSet = [
-                "CAP_CHECKPOINT_RESTORE"
-                "CAP_SYS_PTRACE"
-              ];
-              TimeoutStopSec = 600;
-            }
-            // lib.optionalAttrs (cfg.queue.criu || cfg.queue.gpu) {
-              # PrivateDevices also adds a seccomp filter, and CRIU needs
-              # CAP_SYS_ADMIN to suspend one. The device policy alone still
-              # allows only the standard pseudo devices.
-              PrivateDevices = false;
-              DevicePolicy = "closed";
-              DeviceAllow = lib.optionals cfg.queue.gpu (
-                map (class: "char-${class} rw") [
-                  "nvidia"
-                  "nvidiactl"
-                  "nvidia-modeset"
-                  "nvidia-uvm"
-                  "nvidia-caps"
-                ]
-              );
-            };
-        };
-      };
+      // lib.optionalAttrs hasQueue (
+        lib.genAttrs slots (
+          name:
+          let
+            gpu = name == "compute-gpu";
+          in
+          {
+            description = "Drain the persistent compute queue";
+            restartIfChanged = false;
+            serviceConfig =
+              workerConfig
+              // {
+                User = queueUser;
+                WorkingDirectory = queueDir;
+                Delegate = "memory cpu";
+                DelegateSubgroup = "supervisor";
+                OOMPolicy = "continue";
+                ReadWritePaths = [ queueDir ];
+                ProtectHome = "read-only";
+                ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
+                Environment =
+                  workerConfig.Environment
+                  ++ [
+                    "COMPUTE_DELEGATED=1"
+                    "COMPUTE_SLOT=${if gpu then "gpu" else "cpu"}"
+                    "PATH=${lib.optionalString cfg.queue.criu "${pkgs.criu}/bin:"}/run/current-system/sw/bin"
+                  ]
+                  ++ lib.optional cfg.queue.snapshotWork "COMPUTE_SNAPSHOT_WORK=1"
+                  # Saving GPU memory can take minutes. Stay inside TimeoutStopSec.
+                  ++ lib.optional cfg.queue.criu "COMPUTE_STOP_TIMEOUT=540";
+              }
+              // lib.optionalAttrs cfg.queue.criu {
+                # compute passes these to CRIU alone. Without CAP_SYS_PTRACE,
+                # Yama lets CRIU dump only its own descendants.
+                AmbientCapabilities = [
+                  "CAP_CHECKPOINT_RESTORE"
+                  "CAP_SYS_PTRACE"
+                ];
+                CapabilityBoundingSet = [
+                  "CAP_CHECKPOINT_RESTORE"
+                  "CAP_SYS_PTRACE"
+                ];
+                TimeoutStopSec = 600;
+              }
+              // lib.optionalAttrs (cfg.queue.criu || gpu) {
+                # PrivateDevices also adds a seccomp filter, and CRIU needs
+                # CAP_SYS_ADMIN to suspend one. The device policy alone still
+                # allows only the standard pseudo devices.
+                PrivateDevices = false;
+                DevicePolicy = "closed";
+                DeviceAllow = lib.optionals gpu [
+                  "/dev/nvidia0 rw"
+                  "/dev/nvidiactl rw"
+                  "/dev/nvidia-uvm rw"
+                  "/dev/nvidia-uvm-tools rw"
+                  "/dev/nvidia-modeset rw"
+                  "char-nvidia-caps rw"
+                ];
+              };
+          }
+        )
+      );
   };
 }

@@ -269,7 +269,7 @@ fn note(dir: &Path, message: &str) {
     }
 }
 
-fn execute(root: &Path, dir: &Path) -> Result<Outcome> {
+fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     let Submission {
         interval,
         request,
@@ -308,7 +308,7 @@ fn execute(root: &Path, dir: &Path) -> Result<Outcome> {
         }
         cmd
     };
-    request.apply(&mut command)?;
+    request.apply(&mut command, cores)?;
     let _budget = crate::resources::Budget::attach(&mut command, request.memory)?;
     // Only the CRIU supervisor keeps a CRIU worker's capabilities.
     if !criu {
@@ -462,49 +462,118 @@ fn finish(root: &Path, id: &str, result: &str) -> Result<()> {
     Ok(())
 }
 
-// Nothing runs while paused, so cancellations can complete here.
-fn wait_while_paused(root: &Path) -> Result<()> {
-    while paused(root) && !crate::shutdown::stopping() {
-        for id in ids(&root.join("pending"))? {
-            if root.join(&id).join("cancel").exists() {
-                finish(root, &id, "cancelled")?;
+// Hold the job directory lock through execution. The pending lock serializes
+// allocation only. A crashed service releases its reservations automatically.
+struct Claim {
+    id: String,
+    cores: Vec<usize>,
+    _lock: File,
+}
+
+fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
+    let pending = root.join("pending");
+    let guard = File::open(&pending)?;
+    guard.lock()?;
+    let mut cores = crate::resources::cores()?;
+    let mut memory = crate::resources::memory();
+    let mut active = false;
+    let mut gpu = false;
+    let mut waiting = Vec::new();
+    for id in ids(&pending)? {
+        let dir = root.join(&id);
+        let lock = File::open(&dir)?;
+        let job = decode(&fs::read(dir.join("command"))?)?;
+        let r = job.request;
+        match lock.try_lock() {
+            Ok(()) => {
+                if dir.join("result").exists() || dir.join("cancel").exists() {
+                    finish(root, &id, "cancelled")?;
+                } else if slot.is_none_or(|s| (s == "gpu") == r.gpu) && !dir.join("paused").exists()
+                {
+                    waiting.push((id, r));
+                }
             }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if r.cpus == 0 || r.memory == 0 {
+                    return Ok(None);
+                }
+                active = true;
+                gpu |= r.gpu;
+                memory = memory.saturating_sub(r.memory);
+                for cpu in fs::read_to_string(dir.join("cores"))?.split_whitespace() {
+                    let cpu = cpu.parse::<usize>()?;
+                    cores.retain(|n| *n != cpu);
+                }
+            }
+            Err(e) => return Err(e.into()),
         }
-        std::thread::sleep(Duration::from_millis(500));
     }
-    Ok(())
+    if paused(root) || crate::shutdown::stopping() {
+        return Ok(None);
+    }
+    for (id, r) in waiting {
+        if active
+            && (r.cpus == 0
+                || r.memory == 0
+                || r.memory > memory
+                || r.cpus > cores.len()
+                || r.gpu && gpu)
+        {
+            continue;
+        }
+        if r.memory > memory {
+            continue;
+        }
+        let dir = root.join(&id);
+        let lock = File::open(&dir)?;
+        lock.lock()?;
+        cores.truncate(r.cpus);
+        publish(
+            &dir,
+            "cores",
+            cores
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .as_bytes(),
+        )?;
+        return Ok(Some(Claim {
+            id,
+            cores,
+            _lock: lock,
+        }));
+    }
+    Ok(None)
 }
 
 pub fn drain() -> Result<()> {
     let root = root();
+    let slot = env::var("COMPUTE_SLOT").ok();
     let lock = File::open(&root)?;
-    // Cancel holds this lock briefly when no worker is running.
-    lock.lock()?;
-    supervise::adopt_orphans()?;
-    let pending = root.join("pending");
-    'batches: loop {
-        let batch = ids(&pending)?;
-        if batch.is_empty() {
-            return Ok(());
-        }
-        for id in batch {
-            wait_while_paused(&root)?;
-            if crate::shutdown::stopping() {
-                return Ok(());
-            }
-            let dir = root.join(&id);
-            let result = if dir.join("result").exists() {
-                String::new()
-            } else {
-                match execute(&root, &dir) {
-                    Ok(Outcome::Paused) => continue 'batches,
-                    Ok(Outcome::Finished(result)) => result,
-                    Err(err) => format!("failed ({err})"),
-                }
-            };
-            finish(&root, &id, &result)?;
-        }
+    if slot.is_none() {
+        lock.lock()?;
     }
+    supervise::adopt_orphans()?;
+    while !crate::shutdown::stopping() {
+        let Some(claim) = claim(&root, slot.as_deref())? else {
+            if ids(&root.join("pending"))?.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            continue;
+        };
+        let dir = root.join(&claim.id);
+        let result = match execute(&root, &dir, &claim.cores) {
+            Ok(Outcome::Paused) => continue,
+            Ok(Outcome::Finished(result)) => result,
+            Err(err) => format!("failed ({err})"),
+        };
+        let pending = File::open(root.join("pending"))?;
+        pending.lock()?;
+        finish(&root, &claim.id, &result)?;
+    }
+    Ok(())
 }
 
 pub fn cancel(id: &str) -> Result<()> {
@@ -520,9 +589,9 @@ pub fn cancel(id: &str) -> Result<()> {
     {
         let pending = File::open(root.join("pending"))?;
         pending.lock()?;
-        let worker = File::open(&root)?;
+        let worker = File::open(&dir)?;
         // An unstarted job, or any job without a running worker, ends here.
-        if !dir.join("started").exists() || worker.try_lock().is_ok() {
+        if worker.try_lock().is_ok() {
             finish(&root, id, "cancelled")?;
         }
     }

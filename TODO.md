@@ -53,8 +53,8 @@ compute nodes
 - [x] Show host state and resource availability with `compute nodes`.
 - [x] Restrict jobs to their requested CPUs and support a separate thread-count hint.
 - [x] Enforce hard per-job memory budgets inside the NixOS worker-wide limit.
-- [ ] Isolate GPU devices per job and reserve VRAM across concurrent users.
-- [ ] Run independent jobs concurrently when they fit available budgets.
+- [x] Isolate CPU and GPU jobs and reserve the entire GPU for one queued job.
+- [x] Run independent jobs concurrently when they fit available budgets.
 - [x] Report architecture, kernel, accelerator policy and checkpoint support.
 
 Illustrative output:
@@ -66,14 +66,9 @@ auseklis   online    4%      11/32 GiB    1.2/8 GiB        0
 aizsaule   battery   8%       6/16 GiB    -                0
 ```
 
-### Implementation notes for the next session
-
-The queue currently runs a single drain with a single coordinator runtime.
-Parallel jobs need separate process supervision and checkpoint control per
-job. Keep cancellation and shutdown scoped to the right job. Allocate CPU
-sets and RAM under a shared lock before launching. GPU visibility through
-CUDA_VISIBLE_DEVICES alone does not enforce isolation. Test a dedicated
-device policy and exclusive GPU lease before enabling concurrent GPU use.
+The NixOS queue reserves the entire first NVIDIA device for one GPU
+job at a time. This protects compute jobs from competing queue users.
+Foreground applications remain outside this reservation.
 
 ## 2. Native Nix integration · very high
 

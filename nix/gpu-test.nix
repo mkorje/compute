@@ -58,7 +58,10 @@ pkgs.testers.runNixOSTest {
       "nvidia"
       "nvidia_uvm"
     ];
-    systemd.services.compute-queue =
+    environment.systemPackages = lib.optional (!hardware) (
+      pkgs.writeShellScriptBin "nvidia-smi" "echo GPU-test, 8192"
+    );
+    systemd.services.compute-gpu =
       if hardware then
         {
           after = [ "systemd-modules-load.service" ];
@@ -85,16 +88,16 @@ pkgs.testers.runNixOSTest {
         try:
             worker.wait_until_succeeds(command, timeout=120)
         except Exception:
-            print(worker.execute(f"cat {job}/log; journalctl -u compute-queue.service")[1])
+            print(worker.execute(f"cat {job}/log; journalctl -u compute-gpu.service")[1])
             raise
 
     with subtest("the device-restricted queue runs a counter"):
-        job_id = user("submit --criu --interval 3600 -- ${command}")
+        job_id = user("submit --gpu --criu --interval 3600 -- ${command}")
         job = f"{root}/{job_id}"
         task = f"{job}/compute/jobs/task"
         wait(f"grep -qx 10 {job}/log")
         pid = worker.succeed(f"cat {task}/pid").strip()
-        worker.succeed("test $(systemctl show -P DevicePolicy compute-queue.service) = closed")
+        worker.succeed("test $(systemctl show -P DevicePolicy compute-gpu.service) = closed")
         worker.succeed(f"grep -Eq '^CapEff:[[:space:]]+0+$' /proc/{pid}/status")
 
     with subtest("foreground activity parks the GPU without a disk image"):

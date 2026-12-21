@@ -26,7 +26,8 @@ pkgs.testers.runNixOSTest {
     worker1 = worker // {
       virtualisation.cores = 1;
     };
-    worker2 = worker // {
+    worker2 = pkgs.lib.recursiveUpdate worker {
+      services.compute.queue.parallelism = 2;
       virtualisation.cores = 2;
     };
     client = {
@@ -100,9 +101,18 @@ pkgs.testers.runNixOSTest {
         t.assertIn("x86_64 disabled", nodes)
         selected = alice(f"{hosts} compute submit --host auto --cpus 2 --memory 64M --no-checkpoint -- sleep 10").strip()
         t.assertTrue(selected.startswith("worker2:q-"), selected)
-        limit = "/sys/fs/cgroup/batch.slice/compute-queue.service/workload/memory.max"
+        limit = "/sys/fs/cgroup/batch.slice/compute-*.service/workload/memory.max"
         worker2.wait_until_succeeds(f"grep -qx 67108864 {limit}", timeout=15)
         worker2.wait_until_succeeds(f"grep -qx completed {queue}/{job_id(selected)}/result", timeout=30)
+
+    with subtest("independent workers own disjoint CPUs and cancellation"):
+        cmd = "compute --host worker2 submit --cpus 1 --memory 32M --no-checkpoint -- sleep 90"
+        a, b = alice(cmd).strip(), alice(cmd).strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/{a}/started && test -e {queue}/{b}/started", timeout=25)
+        t.assertNotEqual(worker2.succeed(f"cat {queue}/{a}/cores"), worker2.succeed(f"cat {queue}/{b}/cores"))
+        alice(f"compute cancel worker2:{a}")
+        worker2.fail(f"test -e {queue}/{b}/result")
+        alice(f"compute cancel worker2:{b}")
 
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute --host worker1 submit --no-checkpoint -- sleep 600").strip()

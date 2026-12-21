@@ -20,7 +20,7 @@ practical and ordinary commands such as `compute status` over SSH.
   Preserve argument boundaries. Submission uses a length-prefixed payload.
   src/select.rs probes COMPUTE_HOSTS for --host auto and --host all.
   Automatic submissions print HOST:ID, which other commands accept.
-- src/queue.rs owns a persistent, serial queue per host. A systemd path unit
+- src/queue.rs owns a persistent queue per host. A systemd path unit
   watches pending links. Publish results before unlinking. Keep uncheckpointed
   jobs from replaying after an interruption. The queue runs trusted commands
   as the configured login user. Pause and cancel are marker files, so they
@@ -58,7 +58,10 @@ practical and ordinary commands such as `compute status` over SSH.
   with availability before ranking workers. The worker checks admission
   too. The NixOS worker enforces requested RAM via a delegated cgroup
   under the service, with the drain in supervisor and the child in workload.
-  VRAM is an estimate. The queue remains serial.
+  Each CPU slot and the optional GPU slot has a separate service.
+  The pending lock protects assignment and job directory locks track
+  running jobs. GPU jobs require --gpu and reserve device zero exclusively
+  among queued jobs.
 - src/nix.rs builds one output or shell profile on the client, copies it
   via ssh-ng, then registers roots on the worker. Keep Bash and DMTCP on
   the same nixpkgs pin. Remote store trust is separate from SSH login.
