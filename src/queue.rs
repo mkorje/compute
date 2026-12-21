@@ -165,8 +165,20 @@ fn finished(status: ExitStatus) -> Outcome {
     })
 }
 
+fn automatic_pause() -> Option<Vec<u8>> {
+    fs::read(Path::new(crate::pressure::DIRECTORY).join("paused")).ok()
+}
+
+pub fn gpu_pause(root: &Path) -> bool {
+    let manual = fs::read(root.join("paused")).ok();
+    let automatic = automatic_pause();
+    // A full pause wins if both a user and the monitor have requested one.
+    (manual.is_some() || automatic.is_some())
+        && manual.iter().chain(&automatic).all(|mode| mode == b"--gpu")
+}
+
 fn paused(root: &Path) -> bool {
-    root.join("paused").exists()
+    root.join("paused").exists() || automatic_pause().is_some()
 }
 
 // Record queue actions alongside the job's own output.
@@ -243,14 +255,20 @@ fn execute(root: &Path, dir: &Path) -> Result<Outcome> {
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
-    let outcome = watch(root, dir, &mut child, interval != 0);
+    let outcome = watch(root, dir, &mut child, interval != 0, criu);
     // A killed job cannot remove its coordinator port itself.
     crate::shutdown::unregister();
     supervise::reap();
     outcome
 }
 
-fn watch(root: &Path, dir: &Path, child: &mut Child, checkpointed: bool) -> Result<Outcome> {
+fn watch(
+    root: &Path,
+    dir: &Path,
+    child: &mut Child,
+    checkpointed: bool,
+    criu: bool,
+) -> Result<Outcome> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(finished(status));
@@ -260,6 +278,8 @@ fn watch(root: &Path, dir: &Path, child: &mut Child, checkpointed: bool) -> Resu
         }
         if paused(root)
             && !crate::shutdown::stopping()
+            // CRIU must serialize the GPU transition with its own periodic dumps.
+            && !(criu && gpu_pause(root))
             && let Some(outcome) = pause_running(root, dir, child, checkpointed)?
         {
             return Ok(outcome);
@@ -285,7 +305,9 @@ fn pause_running(
     child: &mut Child,
     checkpointed: bool,
 ) -> Result<Option<Outcome>> {
+    let gpu = gpu_pause(root);
     if checkpointed
+        && !gpu
         && let Some(runtime) = crate::shutdown::runtime()
         && crate::shutdown::registered(&runtime)
     {
@@ -304,16 +326,25 @@ fn pause_running(
             ),
         }
     }
+    let suspended = if gpu && !checkpointed {
+        crate::criu::release_gpu(child.id(), |message| note(dir, message))
+    } else {
+        Vec::new()
+    };
     supervise::signal_all(supervise::SIGSTOP)?;
     note(dir, "suspended in memory");
     // ExecStop needs a running job to checkpoint it.
-    while paused(root) && !crate::shutdown::stopping() {
+    while paused(root) && (!gpu || gpu_pause(root)) && !crate::shutdown::stopping() {
         if dir.join("cancel").exists() {
             return cancel_running(dir, child).map(Some);
         }
         std::thread::sleep(Duration::from_millis(500));
     }
     supervise::signal_all(supervise::SIGCONT)?;
+    if let Err(err) = crate::criu::restore_gpu(&suspended) {
+        supervise::kill_all(child)?;
+        return Err(err);
+    }
     note(dir, "resumed");
     Ok(None)
 }
@@ -423,21 +454,29 @@ pub fn cancel(id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn pause(pause: bool) -> Result<()> {
+pub fn pause(mode: Option<&str>) -> Result<()> {
     let root = root();
     if !available() {
         return Err(UNAVAILABLE.into());
     }
-    if pause {
-        publish(&root, "paused", b"")?;
-        println!("Queue paused. A running checkpointed job stops after a new checkpoint.");
+    if let Some(mode) = mode {
+        publish(&root, "paused", mode.as_bytes())?;
+        if mode == "--gpu" {
+            println!("GPU pause requested. Check the job log for GPU release.");
+        } else {
+            println!("Queue paused. A running checkpointed job stops after a new checkpoint.");
+        }
     } else {
         match fs::remove_file(root.join("paused")) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             other => other?,
         }
         File::open(&root)?.sync_all()?;
-        println!("Queue resumed");
+        if automatic_pause().is_some() {
+            println!("Manual pause cleared. Automatic pause still active.");
+        } else {
+            println!("Queue resumed");
+        }
     }
     Ok(())
 }
@@ -447,6 +486,16 @@ pub fn status(name: Option<&str>) -> Result<()> {
     let paused = paused(&root);
     if paused && name.is_none() {
         println!("Queue paused");
+        if let Some(reason) = automatic_pause() {
+            println!(
+                "Automatic pause: {}",
+                if reason == b"--gpu" {
+                    "foreground application"
+                } else {
+                    "resource pressure"
+                }
+            );
+        }
     }
     let jobs = match name {
         Some(id) => vec![id.to_owned()],

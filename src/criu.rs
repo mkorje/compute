@@ -233,6 +233,32 @@ fn cuda(action: &str, pids: &[u32]) -> Result<Vec<u32>> {
     }
 }
 
+/// Park CUDA contexts while their CPU threads can still respond to the driver.
+pub fn release_gpu(pid: u32, log: impl Fn(&str)) -> Vec<u32> {
+    match supervise::tree(pid)
+        .map_err(Into::into)
+        .and_then(|pids| cuda("suspend", &pids))
+    {
+        Ok(pids) => {
+            if pids.is_empty() {
+                log("no CUDA contexts released");
+            } else {
+                log("released GPU state to host memory");
+            }
+            pids
+        }
+        Err(err) => {
+            log(&format!("GPU release failed: {err}"));
+            Vec::new()
+        }
+    }
+}
+
+pub fn restore_gpu(pids: &[u32]) -> Result<()> {
+    cuda("resume", pids).map_err(|err| format!("cannot resume GPU state: {err}"))?;
+    Ok(())
+}
+
 fn read_pids(path: &Path) -> Result<Vec<u32>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text
@@ -269,7 +295,7 @@ enum Saved {
 
 /// Write a new image generation and point `current` at it. An error means
 /// the job cannot continue, because its GPU state could not be resumed.
-fn checkpoint(dir: &Path, pid: u32, keep_running: bool) -> Result<Saved> {
+fn checkpoint(dir: &Path, pid: u32, keep_running: bool, parked: Option<Vec<u32>>) -> Result<Saved> {
     let images = dir.join("images");
     fs::create_dir_all(&images)?;
     let number = generations(&images)?.into_iter().max().map_or(0, |n| n + 1);
@@ -278,11 +304,17 @@ fn checkpoint(dir: &Path, pid: u32, keep_running: bool) -> Result<Saved> {
         fs::remove_dir_all(&partial)?;
     }
     fs::create_dir(&partial)?;
-    let suspended = match cuda("suspend", &supervise::tree(pid)?) {
-        Ok(suspended) => suspended,
-        Err(err) => {
-            fs::remove_dir_all(&partial)?;
-            return Ok(Saved::No(format!("cannot suspend GPU state: {err}")));
+    // If a foreground app still owns the GPU on shutdown, dump the
+    // already parked contexts without trying to allocate VRAM again.
+    let suspended = if let Some(pids) = parked {
+        pids
+    } else {
+        match cuda("suspend", &supervise::tree(pid)?) {
+            Ok(suspended) => suspended,
+            Err(err) => {
+                fs::remove_dir_all(&partial)?;
+                return Ok(Saved::No(format!("cannot suspend GPU state: {err}")));
+            }
         }
     };
     let mut dump = criu("dump", &partial);
@@ -343,19 +375,47 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
     mark(runtime, "criu", &std::process::id().to_string());
     let mut due = Instant::now() + interval;
     let mut refused = false;
+    let root = queue::root();
+    let stop_requested = || {
+        runtime.is_some_and(|runtime| {
+            runtime.join("stopping").exists() || runtime.join("stop").exists()
+        })
+    };
     loop {
         if let Some(status) = supervise::reap_until(pid) {
             shutdown::unregister();
             return Ok(status);
         }
         // ExecStop marks the unit as stopping. Pausing asks with "stop".
-        let requested = runtime.is_some_and(|runtime| {
-            runtime.join("stopping").exists() || runtime.join("stop").exists()
-        });
+        let mut parked = None;
+        if !stop_requested() && queue::gpu_pause(&root) {
+            let tree = supervise::tree(pid)?;
+            let pids = release_gpu(pid, |message| eprintln!("compute: {message}"));
+            supervise::signal(&tree, supervise::SIGSTOP);
+            eprintln!("compute: suspended in memory");
+            let started = Instant::now();
+            while queue::gpu_pause(&root) && !stop_requested() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            supervise::signal(&tree, supervise::SIGCONT);
+            due += started.elapsed();
+            if stop_requested() {
+                parked = Some(pids);
+                refused = false;
+            } else {
+                if let Err(err) = restore_gpu(&pids) {
+                    supervise::signal(&tree, supervise::SIGKILL);
+                    shutdown::unregister();
+                    return Err(err);
+                }
+                eprintln!("compute: resumed");
+            }
+        }
+        let requested = parked.is_some() || stop_requested();
         refused &= requested;
         if (requested && !refused) || Instant::now() >= due {
             let stop = requested && !refused;
-            match checkpoint(dir, pid, !stop) {
+            match checkpoint(dir, pid, !stop, parked) {
                 Ok(Saved::Yes) if stop => {
                     mark(runtime, "stopped", "");
                     // CRIU killed the job. Whoever asked now stops this process.

@@ -1,6 +1,7 @@
 mod caps;
 mod client;
 mod criu;
+mod pressure;
 mod queue;
 mod roots;
 mod select;
@@ -30,7 +31,8 @@ const HELP: &str = "Usage:
   compute [--host SSH_ALIAS|local] start NAME
   compute [--host SSH_ALIAS|local] logs NAME
   compute [--host SSH_ALIAS|local] cancel ID
-  compute [--host SSH_ALIAS|local] pause|resume|load
+  compute [--host SSH_ALIAS|local] pause [--gpu]
+  compute [--host SSH_ALIAS|local] resume|load
 
 Runs a single CPU process in the foreground at nice 19.
 Checkpoints every 3600 seconds by default. Use a fresh name for each run.
@@ -72,6 +74,10 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     if first == "checkpoint-active" {
         shutdown::checkpoint()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "monitor-pressure" {
+        pressure::monitor()?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-drain" {

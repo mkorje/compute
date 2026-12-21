@@ -169,3 +169,45 @@ fn automatic_submission_names_the_worker_in_the_job_id() {
             .success()
     );
 }
+
+#[test]
+fn gpu_pause_keeps_a_plain_job_in_ram_and_restores_its_cuda_processes() {
+    use std::os::unix::fs::PermissionsExt;
+    let queue = Queue::new("gpu-pause");
+    let helper = queue.0.join("cuda");
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+echo "$@" >> "$COMPUTE_QUEUE_DIR/calls"
+if [ "$1" = suspend ]; then echo "$2"; fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_, dir) = queue.submit(&[
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        "echo $$ > pid; while ! test -f done; do sleep 0.1; done",
+    ]);
+    let drain = queue
+        .compute(&["queue-drain"])
+        .env("COMPUTE_CUDA_HELPER", helper)
+        .spawn()
+        .unwrap();
+    wait_for("the job", || dir.join("work/pid").exists());
+    let pid = read(&dir.join("work/pid"));
+    queue.run(&["pause", "--gpu"]);
+    wait_for("GPU pause", || {
+        read(&dir.join("log")).contains("suspended in memory")
+    });
+    assert!(!dir.join("compute").exists());
+    fs::write(dir.join("work/done"), "").unwrap();
+    queue.run(&["resume"]);
+    exits(drain);
+    let calls = read(&queue.0.join("calls"));
+    assert!(calls.starts_with(&format!("suspend {}", pid.trim())));
+    assert!(calls.ends_with(&format!("resume {pid}")));
+    assert_eq!(read(&dir.join("result")), "completed");
+}

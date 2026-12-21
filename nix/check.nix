@@ -14,6 +14,11 @@ let
         users.users.tester.isNormalUser = true;
         services.compute = {
           queue.user = "tester";
+          queue.automatic = {
+            enable = true;
+            cpu = 40;
+            gpuProcesses = [ "example" ];
+          };
           queue.snapshotWork = true;
           wakeTargets.desktop = {
             mac = "02:00:00:00:00:01";
@@ -47,6 +52,7 @@ assert services.compute-manual.wantedBy == [ ];
 assert slices.batch.sliceConfig.CPUWeight == "idle";
 pkgs.runCommand "compute-module-check" { } ''
   mkdir "$out"
+  cp ${units."compute-pressure.service".unit}/compute-pressure.service "$out/"
   cp ${units."compute-queue.path".unit}/compute-queue.path "$out/"
   cp ${units."compute-queue.service".unit}/compute-queue.service "$out/"
   cp ${units."compute-demo.service".unit}/compute-demo.service "$out/"

@@ -106,6 +106,7 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             (action, name),
             ("status", _)
                 | ("pause" | "resume" | "load", None)
+                | ("pause", Some("--gpu"))
                 | ("start" | "logs" | "wake" | "cancel", Some(_))
         )
     {
@@ -139,8 +140,8 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         };
     }
     match (action, name) {
-        ("pause", None) => return queue::pause(true),
-        ("resume", None) => return queue::pause(false),
+        ("pause", mode) => return queue::pause(Some(mode.unwrap_or(""))),
+        ("resume", None) => return queue::pause(None),
         ("load", None) => return select::report(),
         ("cancel", Some(_)) => {
             return Err(

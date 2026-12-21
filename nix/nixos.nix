@@ -10,6 +10,14 @@ let
   inherit (lib) mkOption types;
   queueUser = cfg.queue.user;
   hasQueue = queueUser != null;
+  policy = cfg.queue.automatic;
+  pressureLimit =
+    resource:
+    mkOption {
+      type = types.nullOr (types.ints.between 1 100);
+      default = null;
+      description = "Pause at this percentage of ${resource} stalls averaged over 10 seconds.";
+    };
   queueDir = "/var/lib/compute-queue";
   workerConfig = {
     Slice = "batch.slice";
@@ -117,6 +125,22 @@ in
       CUDA state. The queue service receives CAP_CHECKPOINT_RESTORE and
       CAP_SYS_PTRACE, and passes neither to jobs
     '';
+    queue.automatic = {
+      enable = lib.mkEnableOption "pausing background jobs during foreground contention";
+      cpu = pressureLimit "user.slice CPU";
+      io = pressureLimit "user.slice I/O";
+      memory = pressureLimit "system memory";
+      gpuProcesses = mkOption {
+        type = types.listOf (types.strMatching "[a-zA-Z0-9._+-]{1,15}");
+        default = [ ];
+        description = "Exact Linux task names in user.slice that request an in-memory GPU pause.";
+      };
+      cooldown = mkOption {
+        type = types.ints.unsigned;
+        default = 30;
+        description = "Seconds of continuous quiet before automatic resume.";
+      };
+    };
     queue.gpu = lib.mkEnableOption "NVIDIA GPU access for queued jobs";
     queue.user = mkOption {
       type = types.nullOr types.str;
@@ -137,6 +161,15 @@ in
 
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion =
+          !policy.enable
+          || (
+            hasQueue
+            && (policy.cpu != null || policy.io != null || policy.memory != null || policy.gpuProcesses != [ ])
+          );
+        message = "Automatic pauses require a queue user and at least one pressure limit or GPU process name.";
+      }
       {
         assertion =
           !hasQueue
@@ -183,6 +216,30 @@ in
     };
     systemd.services =
       lib.mapAttrs' jobService cfg.jobs
+      // lib.optionalAttrs policy.enable {
+        compute-pressure = {
+          description = "Pause compute jobs for foreground workloads";
+          wantedBy = [ "multi-user.target" ];
+          before = [ "compute-queue.service" ];
+          environment = {
+            COMPUTE_COOLDOWN = toString policy.cooldown;
+          }
+          // lib.optionalAttrs (policy.cpu != null) { COMPUTE_CPU_PRESSURE = toString policy.cpu; }
+          // lib.optionalAttrs (policy.io != null) { COMPUTE_IO_PRESSURE = toString policy.io; }
+          // lib.optionalAttrs (policy.memory != null) { COMPUTE_MEMORY_PRESSURE = toString policy.memory; };
+          serviceConfig = {
+            User = queueUser;
+            RuntimeDirectory = "compute-pressure";
+            RuntimeDirectoryMode = "0700";
+            ExecStart = "${lib.getExe' cfg.package "compute"} monitor-pressure ${lib.escapeShellArgs policy.gpuProcesses}";
+            Restart = "on-failure";
+            NoNewPrivileges = true;
+            PrivateDevices = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+          };
+        };
+      }
       // lib.optionalAttrs hasQueue {
         compute-queue = {
           description = "Drain the persistent compute queue";
