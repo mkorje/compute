@@ -156,10 +156,22 @@ fn run(mut command: Command, images: &Path, action: &str) -> Result<()> {
     if output.status.success() {
         return Ok(());
     }
-    // The cause comes last. Earlier errors are often ones CRIU tolerates.
     let log = fs::read_to_string(images.join(format!("{action}.log"))).unwrap_or_default();
-    let errors: Vec<_> = log.lines().filter(|line| line.contains("Error")).collect();
-    let mut detail = errors[errors.len().saturating_sub(2)..].join(" | ");
+    // CRIU carries on without raising its file limit or probing binfmt_misc.
+    let errors: Vec<_> = log
+        .lines()
+        .filter(|line| {
+            line.contains("Error")
+                && !line.contains("RLIMIT_NOFILE")
+                && !line.contains("binfmt_misc")
+        })
+        .collect();
+    // The first error is usually the cause, and the last says what failed.
+    let mut detail = match errors.as_slice() {
+        [] => String::new(),
+        [only] => only.to_string(),
+        [first, .., last] => format!("{first} | {last}"),
+    };
     // The pre-resume hook's output lands in the log too, and explains more.
     if let Some(hook) = log.lines().find(|line| line.starts_with("compute: ")) {
         detail = format!("{} ({detail})", &hook["compute: ".len()..]);
@@ -265,6 +277,8 @@ fn checkpoint(dir: &Path, pid: u32, keep_running: bool) -> Result<Saved> {
         return Err(format!("cannot resume GPU state: {err}").into());
     }
     if let Err(err) = dumped {
+        // Keep the log of the last failed dump for diagnosis.
+        let _ = fs::rename(partial.join("dump.log"), dir.join("criu-dump.log"));
         fs::remove_dir_all(&partial)?;
         return Ok(Saved::No(err.to_string()));
     }
