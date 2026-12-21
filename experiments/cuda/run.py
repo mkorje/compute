@@ -17,7 +17,8 @@ Usage: python3 run.py BUILD_DIR [STEPS] [ARM...]
 The default arms need no privileges. The criu arm needs the ambient
 capabilities CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE, which it passes to
 CRIU alone. The counter and toggle get none, and the restore runs without
-CAP_SYS_PTRACE, so a tampered image cannot hand that to the job. Grant them
+CAP_SYS_PTRACE when it can, so a tampered image cannot hand that to the job.
+It retries with CAP_SYS_PTRACE and reports whether it needed it. Grant them
 to a transient unit that runs as you:
 
   nix build .#cuda-experiment --out-link result-cuda
@@ -48,13 +49,21 @@ CAP_SYS_PTRACE, CAP_CHECKPOINT_RESTORE = 19, 40
 CRIU_CAPS = (1 << CAP_SYS_PTRACE) | (1 << CAP_CHECKPOINT_RESTORE)
 
 
+def prctl(*args):
+    if LIBC.prctl(*args, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "cannot change ambient capabilities")
+
+
+def unprivileged():
+    """Run before exec, so that the program starts without capabilities."""
+    prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0)
+
+
 def without(*caps):
-    """Drop CAPS, or every capability, from the ambient set before exec."""
+    """Remove only CAPS from the ambient set before exec."""
     def drop():
-        if not caps:
-            LIBC.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)
         for cap in caps:
-            LIBC.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, cap, 0, 0)
+            prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, cap)
     return drop
 
 
@@ -99,7 +108,7 @@ def toggle(build, action, pid, join=None):
     if join:
         command = ["dmtcp_launch", "--join-coordinator", "--coord-port", join, *command]
     result = subprocess.run(
-        command, capture_output=True, text=True, env=ENV, timeout=60, preexec_fn=without()
+        command, capture_output=True, text=True, env=ENV, timeout=60, preexec_fn=unprivileged
     )
     if result.returncode != 0:
         detail = result.stderr.strip().splitlines() or [f"exit {result.returncode}"]
@@ -188,8 +197,8 @@ def run_arm(build, steps, name):
     return report
 
 
-def criu(work, action, *args, drop=()):
-    log = work / f"{action}.log"
+def criu(work, action, *args, drop=(), attempt=""):
+    log = work / f"{action}{attempt}.log"
     command = ["criu", action, "--unprivileged", "--images-dir", work / "images",
                "--work-dir", work, "--log-file", log.name, "-v4",
                # toggle moves the GPU state, so CRIU needs no CUDA plugin.
@@ -198,10 +207,11 @@ def criu(work, action, *args, drop=()):
         command, capture_output=True, text=True, timeout=300, preexec_fn=without(*drop)
     )
     if result.returncode != 0:
-        lines = log.read_text().splitlines() if log.exists() else result.stderr.splitlines()
+        lines = log.read_text().splitlines() if log.exists() else []
         # Raising RLIMIT_NOFILE needs CAP_SYS_RESOURCE. CRIU carries on without it.
         errors = [line for line in lines if "Error" in line and "RLIMIT_NOFILE" not in line]
-        raise RuntimeError(f"criu {action}: " + " | ".join(errors[:2] or lines[-1:]))
+        detail = errors[:2] or result.stderr.strip().splitlines()[-3:] or lines[-1:]
+        raise RuntimeError(f"criu {action}: " + " | ".join(detail))
 
 
 def reaped(pid):
@@ -221,7 +231,7 @@ def run_criu(build, steps):
     with open(out, "a") as stdout, open(err, "a") as stderr:
         counter = subprocess.Popen(
             [build / "counter", str(steps)], stdout=stdout, stderr=stderr,
-            start_new_session=True, env=ENV, preexec_fn=without(),
+            start_new_session=True, env=ENV, preexec_fn=unprivileged,
         )
         try:
             wait("progress", lambda: len(lines(out)) >= 20)
@@ -234,8 +244,18 @@ def run_criu(build, steps):
                 sum(f.stat().st_size for f in (work / "images").iterdir()) / 2**20, 1
             )
             # --restore-sibling makes the restored counter our child again.
-            criu(work, "restore", "--restore-detached", "--restore-sibling",
-                 drop=(CAP_SYS_PTRACE,))
+            restore = ("restore", "--restore-detached", "--restore-sibling")
+            try:
+                criu(work, *restore, drop=(CAP_SYS_PTRACE,))
+                report["restore without CAP_SYS_PTRACE"] = "ok"
+            except RuntimeError as error:
+                report["restore without CAP_SYS_PTRACE"] = str(error)[:200]
+                # Free the PID if CRIU left a killed sibling behind.
+                try:
+                    os.waitpid(counter.pid, os.WNOHANG)
+                except ChildProcessError:
+                    pass
+                criu(work, *restore, attempt="-with-ptrace")
             restored = counter.pid
             report["restored caps"] = hex(capabilities(restored))
             report["restored state"] = toggle(build, "state", restored)
