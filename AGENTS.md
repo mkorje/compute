@@ -109,9 +109,10 @@ sibling dotfiles input.
   CRIU restored a CUDA process on auseklis when the user granted a
   transient unit CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE. The user
   accepted this route if it stays safely scoped, and src/criu.rs follows
-  it. The experiment's compute arm drives the real queue with the CUDA
-  counter, but it has not run on a GPU yet. Ask the user to run it with
-  the command in experiments/cuda/README.md.
+  it. The experiment's compute arm passed on auseklis: the real queue
+  stopped, killed and restored the CUDA counter, which printed every step
+  once. That ran in a transient unit within one boot, not in the worker
+  service, so a GPU restore after a real reboot is untested.
 - The driver's suspend alone frees the GPU without a checkpoint. A pause
   that releases the GPU for Frigate or AI is a possible follow-up.
   Coordinate any real suspend, reboot or deployment with the user.
@@ -121,5 +122,6 @@ cancel, pause, automatic machine selection and the CUDA/CRIU experiments.
 Queued jobs can now use CRIU, which also keeps CUDA state. nix/criu-test.nix
 found that PrivateDevices blocks CRIU and that a reboot reuses job PIDs.
 Both are handled. nix flake check passed with all three VM tests. Neither
-queue.criu nor queue.gpu is enabled on a real host. Decide that with the
-user after the compute arm passes on auseklis.
+queue.criu nor queue.gpu is enabled on a real host. The compute arm
+passed on auseklis, so whether and where to enable them is now the user's
+decision. Keep the meness GPU free for Frigate and AI.

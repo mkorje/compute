@@ -100,6 +100,12 @@ sudo systemd-run --uid="$USER" --pipe --wait --collect --same-dir \
   "$PWD/result-cuda/bin/cuda-experiment" 100 criu compute
 ```
 
+On auseklis both arms passed. In the compute arm the job held no
+capabilities. The queue stopped it after 31 of 100 steps, as ExecStop
+would. The drain was then killed and restarted, and compute restored the
+job from its last CRIU checkpoint. The job completed and printed every
+step exactly once.
+
 Integrating it found more constraints:
 
 - CRIU dumps whole sessions, so the job leads its own.
@@ -119,5 +125,7 @@ Integrating it found more constraints:
 The CRIU route works for a single CUDA process. A worker that offers it
 must grant the queue service these two capabilities, so it is opt-in per
 worker and per job. The residual risk is CRIU's dump, which holds
-CAP_SYS_PTRACE while it parses state from the job it is dumping. The
-compute arm has not yet run on a GPU host.
+CAP_SYS_PTRACE while it parses state from the job it is dumping.
+
+Both GPU runs restored within one boot, from a transient unit rather than
+the worker service. A GPU restore after a real reboot is untested.
