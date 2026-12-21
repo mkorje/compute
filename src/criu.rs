@@ -1,0 +1,350 @@
+//! Checkpoint queued jobs with CRIU, which can also restore CUDA state.
+//! compute-cuda moves GPU memory into host memory before each dump.
+//!
+//! The worker holds CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE, and jobs
+//! receive neither. Dumps need both, because Yama lets a process without
+//! CAP_SYS_PTRACE trace only its descendants and the job is CRIU's sibling.
+//! Restores keep only CAP_CHECKPOINT_RESTORE. The job returns as CRIU's
+//! child and this process adopts it as a subreaper. CRIU restores
+//! capabilities from the image unchecked, so the pre-resume hook kills any
+//! restored task that holds one before it runs.
+use std::env;
+use std::error::Error;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::symlink;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::{caps, queue, shutdown, supervise};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+unsafe extern "C" {
+    fn setsid() -> std::ffi::c_int;
+}
+
+/// Start JOB under DIR and supervise it until it exits.
+pub fn launch(dir: &Path, job: Vec<OsString>) -> Result<ExitStatus> {
+    supervise::adopt_orphans()?;
+    let mut command = Command::new("nice");
+    command.args(["-n", "19"]).args(job).stdin(Stdio::null());
+    // SAFETY: both only make system calls. CRIU dumps a whole session, so
+    // the job leads its own rather than sharing the worker's.
+    unsafe {
+        command.pre_exec(|| {
+            if setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            caps::drop_all()
+        })
+    };
+    let pid = command.spawn()?.id();
+    // CRIU restores the same PID, which resume needs to find the job.
+    queue::publish(dir, "pid", pid.to_string().as_bytes())?;
+    supervise_job(dir, pid)
+}
+
+/// Restore the job under DIR from its last image and supervise it.
+pub fn resume(dir: &Path) -> Result<ExitStatus> {
+    let pid: u32 = fs::read_to_string(dir.join("pid"))?.trim().parse()?;
+    let image = dir.join("current");
+    if !image.exists() {
+        return Err("no checkpoint to resume from".into());
+    }
+    supervise::adopt_orphans()?;
+    let mut restore = criu("restore", &image);
+    restore
+        .arg("--restore-detached")
+        .arg("--action-script")
+        .arg(env::current_exe()?);
+    // SAFETY: lower only makes a system call.
+    unsafe { restore.pre_exec(|| caps::lower(caps::CAP_SYS_PTRACE)) };
+    run(restore, &image, "restore")?;
+    // CRIU has exited, so the restored job is our child now.
+    let suspended = read_pids(&image.join("cuda"))?;
+    if let Err(err) = cuda("resume", &suspended) {
+        supervise::signal(&supervise::tree(pid)?, supervise::SIGKILL);
+        return Err(format!("cannot restore GPU state: {err}").into());
+    }
+    eprintln!("compute: restored the job from its last CRIU checkpoint");
+    supervise_job(dir, pid)
+}
+
+/// Ask the job's supervisor to save the job and stop it. Used by ExecStop
+/// and by pausing. Returns once the image is durable or the job has ended.
+pub fn request(runtime: &Path) -> Result<()> {
+    File::create(runtime.join("stop"))?;
+    let seconds = env::var("COMPUTE_STOP_TIMEOUT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while runtime.join("criu").exists() {
+        if runtime.join("stopped").exists() {
+            return Ok(());
+        }
+        if let Ok(err) = fs::read_to_string(runtime.join("stop-failed")) {
+            let _ = fs::remove_file(runtime.join("stop-failed"));
+            let _ = fs::remove_file(runtime.join("stop"));
+            return Err(err.into());
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for a CRIU checkpoint".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// CRIU runs this program as its action script. After credentials are
+/// restored and before any restored task runs, kill them all if one holds
+/// a capability. Only a tampered image can arrange that.
+pub fn hook(action: &OsStr) -> ExitCode {
+    if action != "pre-resume" {
+        return ExitCode::SUCCESS;
+    }
+    let Some(root) = env::var("CRTOOLS_INIT_PID")
+        .ok()
+        .and_then(|pid| pid.parse().ok())
+    else {
+        eprintln!("compute: CRIU did not name the restored process");
+        return ExitCode::FAILURE;
+    };
+    let tasks = match supervise::tree(root) {
+        Ok(tasks) => tasks,
+        Err(err) => {
+            eprintln!("compute: cannot inspect the restored processes: {err}");
+            supervise::signal(&[root], supervise::SIGKILL);
+            return ExitCode::FAILURE;
+        }
+    };
+    // An unreadable task counts as privileged.
+    if tasks
+        .iter()
+        .all(|&pid| caps::held(pid).is_ok_and(|held| !held))
+    {
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("compute: a restored process holds capabilities, so it was killed");
+    supervise::signal(&tasks, supervise::SIGKILL);
+    ExitCode::FAILURE
+}
+
+fn criu(action: &str, images: &Path) -> Command {
+    let mut command = Command::new("criu");
+    command
+        .arg(action)
+        .arg("--unprivileged")
+        .arg("--images-dir")
+        .arg(images)
+        .arg("--log-file")
+        .arg(format!("{action}.log"))
+        // compute-cuda moves GPU state, so CRIU's CUDA plugin stays unloaded.
+        .args(["--libdir", "/var/empty", "--manage-cgroups=ignore"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn run(mut command: Command, images: &Path, action: &str) -> Result<()> {
+    let output = command.output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    // The cause comes last. Earlier errors are often ones CRIU tolerates.
+    let log = fs::read_to_string(images.join(format!("{action}.log"))).unwrap_or_default();
+    let errors: Vec<_> = log.lines().filter(|line| line.contains("Error")).collect();
+    let mut detail = errors[errors.len().saturating_sub(2)..].join(" | ");
+    // The pre-resume hook's output lands in the log too, and explains more.
+    if let Some(hook) = log.lines().find(|line| line.starts_with("compute: ")) {
+        detail = format!("{} ({detail})", &hook["compute: ".len()..]);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        detail = format!("{} {detail}", stderr.trim());
+    }
+    Err(format!("criu {action} failed: {detail}").into())
+}
+
+fn cuda(action: &str, pids: &[u32]) -> Result<Vec<u32>> {
+    let Some(helper) = env::var_os("COMPUTE_CUDA_HELPER") else {
+        return Ok(Vec::new());
+    };
+    if pids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut command = Command::new(helper);
+    command
+        .arg(action)
+        .args(pids.iter().map(u32::to_string))
+        .stdin(Stdio::null());
+    // SAFETY: drop_all only makes system calls.
+    unsafe { command.pre_exec(caps::drop_all) };
+    let output = command.output()?;
+    match output.status.code() {
+        Some(0) => Ok(String::from_utf8(output.stdout)?
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<std::result::Result<_, _>>()?),
+        // Without a driver, no process can be using CUDA.
+        Some(3) if action == "suspend" => Ok(Vec::new()),
+        _ => Err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_owned()
+            .into()),
+    }
+}
+
+fn read_pids(path: &Path) -> Result<Vec<u32>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<std::result::Result<_, _>>()?),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn generations(images: &Path) -> io::Result<Vec<u64>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(images)? {
+        if let Ok(number) = entry?.file_name().to_string_lossy().parse() {
+            found.push(number);
+        }
+    }
+    Ok(found)
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        File::open(entry?.path())?.sync_all()?;
+    }
+    File::open(dir)?.sync_all()
+}
+
+enum Saved {
+    Yes,
+    // The dump failed and the job runs on.
+    No(String),
+}
+
+/// Write a new image generation and point `current` at it. An error means
+/// the job cannot continue, because its GPU state could not be resumed.
+fn checkpoint(dir: &Path, pid: u32, keep_running: bool) -> Result<Saved> {
+    let images = dir.join("images");
+    fs::create_dir_all(&images)?;
+    let number = generations(&images)?.into_iter().max().map_or(0, |n| n + 1);
+    let partial = images.join(format!(".{number}"));
+    if partial.exists() {
+        fs::remove_dir_all(&partial)?;
+    }
+    fs::create_dir(&partial)?;
+    let suspended = match cuda("suspend", &supervise::tree(pid)?) {
+        Ok(suspended) => suspended,
+        Err(err) => {
+            fs::remove_dir_all(&partial)?;
+            return Ok(Saved::No(format!("cannot suspend GPU state: {err}")));
+        }
+    };
+    let mut dump = criu("dump", &partial);
+    dump.arg("--tree").arg(pid.to_string());
+    if keep_running {
+        dump.arg("--leave-running");
+    }
+    let dumped = run(dump, &partial, "dump");
+    // A failed dump leaves the job running.
+    if (keep_running || dumped.is_err())
+        && let Err(err) = cuda("resume", &suspended)
+    {
+        return Err(format!("cannot resume GPU state: {err}").into());
+    }
+    if let Err(err) = dumped {
+        fs::remove_dir_all(&partial)?;
+        return Ok(Saved::No(err.to_string()));
+    }
+    let pids: Vec<_> = suspended.iter().map(u32::to_string).collect();
+    fs::write(partial.join("cuda"), pids.join("\n"))?;
+    sync_dir(&partial)?;
+    let complete = images.join(number.to_string());
+    fs::rename(&partial, &complete)?;
+    File::open(&images)?.sync_all()?;
+    let link = dir.join(".current.tmp");
+    if link.is_symlink() {
+        fs::remove_file(&link)?;
+    }
+    symlink(PathBuf::from("images").join(number.to_string()), &link)?;
+    fs::rename(&link, dir.join("current"))?;
+    File::open(dir)?.sync_all()?;
+    for old in generations(&images)? {
+        if old != number {
+            fs::remove_dir_all(images.join(old.to_string()))?;
+        }
+    }
+    Ok(Saved::Yes)
+}
+
+fn mark(runtime: Option<&Path>, name: &str, text: &str) {
+    if let Some(runtime) = runtime {
+        let _ = fs::write(runtime.join(name), text);
+    }
+}
+
+// Checkpoint on schedule and on request until the job exits.
+fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
+    let interval = Duration::from_secs(fs::read_to_string(dir.join("interval"))?.trim().parse()?);
+    let runtime = shutdown::runtime();
+    let runtime = runtime.as_deref();
+    if let Some(runtime) = runtime {
+        for stale in ["stop", "stopped", "stop-failed"] {
+            let _ = fs::remove_file(runtime.join(stale));
+        }
+    }
+    mark(runtime, "criu", &std::process::id().to_string());
+    let mut due = Instant::now() + interval;
+    let mut refused = false;
+    loop {
+        if let Some(status) = supervise::reap_until(pid) {
+            shutdown::unregister();
+            return Ok(status);
+        }
+        // ExecStop marks the unit as stopping. Pausing asks with "stop".
+        let requested = runtime.is_some_and(|runtime| {
+            runtime.join("stopping").exists() || runtime.join("stop").exists()
+        });
+        refused &= requested;
+        if (requested && !refused) || Instant::now() >= due {
+            let stop = requested && !refused;
+            match checkpoint(dir, pid, !stop) {
+                Ok(Saved::Yes) if stop => {
+                    mark(runtime, "stopped", "");
+                    // CRIU killed the job. Whoever asked now stops this process.
+                    loop {
+                        supervise::reap_until(pid);
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
+                Ok(Saved::Yes) => {}
+                Ok(Saved::No(err)) => {
+                    eprintln!("compute: checkpoint failed: {err}");
+                    if stop {
+                        refused = true;
+                        mark(runtime, "stop-failed", &err);
+                    }
+                }
+                Err(err) => {
+                    supervise::signal(&supervise::tree(pid)?, supervise::SIGKILL);
+                    shutdown::unregister();
+                    return Err(err);
+                }
+            }
+            due = Instant::now() + interval;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}

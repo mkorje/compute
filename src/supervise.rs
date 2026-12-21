@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::ffi::{c_int, c_ulong};
 use std::fs;
 use std::io;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
@@ -29,8 +30,8 @@ pub fn adopt_orphans() -> io::Result<()> {
     }
 }
 
-// Process IDs and states below this process. Entries can vanish while we scan.
-fn descendants() -> io::Result<Vec<(c_int, u8)>> {
+// Process IDs and states below ROOT. Entries can vanish while we scan.
+fn descendants_of(root: c_int) -> io::Result<Vec<(c_int, u8)>> {
     let mut children: HashMap<c_int, Vec<(c_int, u8)>> = HashMap::new();
     for entry in fs::read_dir("/proc")? {
         let Ok(pid) = entry?.file_name().to_string_lossy().parse::<c_int>() else {
@@ -50,7 +51,7 @@ fn descendants() -> io::Result<Vec<(c_int, u8)>> {
         }
     }
     let mut found = Vec::new();
-    let mut parents = vec![std::process::id() as c_int];
+    let mut parents = vec![root];
     while let Some(parent) = parents.pop() {
         for &(pid, state) in children.get(&parent).into_iter().flatten() {
             found.push((pid, state));
@@ -58,6 +59,45 @@ fn descendants() -> io::Result<Vec<(c_int, u8)>> {
         }
     }
     Ok(found)
+}
+
+fn descendants() -> io::Result<Vec<(c_int, u8)>> {
+    descendants_of(std::process::id() as c_int)
+}
+
+/// ROOT and every live process below it.
+pub fn tree(root: u32) -> io::Result<Vec<u32>> {
+    let mut pids = vec![root];
+    for (pid, state) in descendants_of(root as c_int)? {
+        if state != b'Z' {
+            pids.push(pid as u32);
+        }
+    }
+    Ok(pids)
+}
+
+pub fn signal(pids: &[u32], signal: c_int) {
+    for &pid in pids {
+        // SAFETY: kill has no memory effects. A vanished process returns ESRCH.
+        unsafe { kill(pid as c_int, signal) };
+    }
+}
+
+/// Collect exited children without blocking, and return the status of PID if
+/// it was among them. A subreaper also collects orphans this way.
+pub fn reap_until(pid: u32) -> Option<ExitStatus> {
+    let mut found = None;
+    loop {
+        let mut status = 0;
+        // SAFETY: status points to a live integer.
+        let reaped = unsafe { waitpid(-1, &mut status, WNOHANG) };
+        if reaped <= 0 {
+            return found;
+        }
+        if reaped as u32 == pid {
+            found = Some(ExitStatus::from_raw(status));
+        }
+    }
 }
 
 pub fn signal_all(signal: c_int) -> io::Result<()> {

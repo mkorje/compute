@@ -1,4 +1,4 @@
-//! Coordinate systemd's ExecStop with the DMTCP process in this unit.
+//! Coordinate systemd's ExecStop with the DMTCP or CRIU job in this unit.
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -30,7 +30,13 @@ pub fn register(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 pub fn unregister() {
     if let Some(runtime) = runtime() {
         let _ = fs::remove_file(runtime.join("port"));
+        let _ = fs::remove_file(runtime.join("criu"));
     }
+}
+
+/// Whether a job in this unit can be asked for a checkpoint.
+pub fn registered(runtime: &Path) -> bool {
+    runtime.join("port").exists() || runtime.join("criu").exists()
 }
 
 fn image(dir: &Path) -> std::io::Result<Option<(PathBuf, u64)>> {
@@ -55,6 +61,9 @@ pub fn checkpoint() -> Result<(), Box<dyn Error>> {
 
 /// Request a checkpoint from the job registered in RUNTIME and wait until it is published.
 pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
+    if runtime.join("criu").exists() {
+        return crate::criu::request(runtime);
+    }
     let port_file = runtime.join("port");
     if !port_file.exists() {
         return Ok(());

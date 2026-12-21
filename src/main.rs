@@ -1,4 +1,6 @@
+mod caps;
 mod client;
+mod criu;
 mod queue;
 mod roots;
 mod select;
@@ -21,7 +23,7 @@ use std::process::{Command, ExitCode};
 const HELP: &str = "Usage:
   compute local run NAME [--interval SECONDS] -- COMMAND [ARG...]
   compute local resume NAME
-  compute [--host SSH_ALIAS|local|auto] submit [--input DIR] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
+  compute [--host SSH_ALIAS|local|auto] submit [--input DIR] [--criu] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
   compute [--host SSH_ALIAS|local] wake TARGET
   compute [--host SSH_ALIAS|local] fetch ID NEW_DIR
   compute [--host SSH_ALIAS|local|all] status [NAME|HOST:ID]
@@ -33,7 +35,9 @@ const HELP: &str = "Usage:
 Runs a single CPU process in the foreground at nice 19.
 Checkpoints every 3600 seconds by default. Use a fresh name for each run.
 With --host auto, submit picks the least busy worker in COMPUTE_HOSTS and
-prints HOST:ID. Commands accept HOST:ID in place of --host and an ID.";
+prints HOST:ID. Commands accept HOST:ID in place of --host and an ID.
+--criu checkpoints with CRIU, which also saves CUDA state, on workers that
+enable it.";
 
 fn validate_name(name: &str) -> Result<(), Box<dyn Error>> {
     if name.is_empty()
@@ -57,6 +61,9 @@ fn job_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
 }
 
 fn run() -> Result<ExitCode, Box<dyn Error>> {
+    if let Some(action) = env::var_os("CRTOOLS_SCRIPT_ACTION") {
+        return Ok(criu::hook(&action));
+    }
     let mut args = env::args_os().skip(1);
     let first = args.next().unwrap_or_default();
     if first.is_empty() || first == "--help" || first == "-h" {
@@ -92,6 +99,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     command.args(["-n", "19"]);
     let lock;
     let mut snapshots = None;
+    // Some(job) launches with CRIU, and Some(None) resumes with CRIU.
+    let mut criu_job = None;
     let open_snapshots = || {
         let root = dir.ancestors().nth(3).ok_or("invalid queue layout")?;
         if !queued
@@ -110,6 +119,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             let mut interval = NonZeroU32::new(3600).unwrap();
             if separator == "--interval" {
                 interval = args.next().ok_or(HELP)?.to_str().ok_or(HELP)?.parse()?;
+                separator = args.next().ok_or(HELP)?;
+            }
+            let criu = separator == "--criu";
+            if criu {
+                if !queued {
+                    return Err("CRIU jobs run only in a worker's queue".into());
+                }
                 separator = args.next().ok_or(HELP)?;
             }
             if separator != "--" || args.len() == 0 {
@@ -134,22 +150,27 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 File::open(path)?.sync_all()?;
             }
             roots::try_protect(&dir, &job);
-            command
-                .args(["dmtcp_launch", "--new-coordinator", "--coord-port", "0"])
-                .args(shutdown::register(&dir)?);
-            if queued && env::var_os("COMPUTE_SNAPSHOT_WORK").is_some() {
-                let plugin =
-                    env::var_os("COMPUTE_DMTCP_PLUGIN").ok_or("missing DMTCP snapshot plugin")?;
-                snapshots = Some(open_snapshots()?);
-                queue::publish(&dir, "paired", b"")?;
-                command.arg("--with-plugin").arg(plugin);
+            if criu {
+                queue::publish(&dir, "criu", b"")?;
+                criu_job = Some(Some(job));
+            } else {
+                command
+                    .args(["dmtcp_launch", "--new-coordinator", "--coord-port", "0"])
+                    .args(shutdown::register(&dir)?);
+                if queued && env::var_os("COMPUTE_SNAPSHOT_WORK").is_some() {
+                    let plugin = env::var_os("COMPUTE_DMTCP_PLUGIN")
+                        .ok_or("missing DMTCP snapshot plugin")?;
+                    snapshots = Some(open_snapshots()?);
+                    queue::publish(&dir, "paired", b"")?;
+                    command.arg("--with-plugin").arg(plugin);
+                }
+                command
+                    .arg("--interval")
+                    .arg(interval.to_string())
+                    .arg("--ckptdir")
+                    .arg(&dir)
+                    .args(job);
             }
-            command
-                .arg("--interval")
-                .arg(interval.to_string())
-                .arg("--ckptdir")
-                .arg(&dir)
-                .args(job);
         }
         Some("resume") if args.len() == 0 => {
             lock = File::open(&dir)?;
@@ -157,35 +178,40 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             if dir.join("finished").exists() {
                 return Err("job already completed".into());
             }
-            let image = if dir.join("paired").exists() {
-                let manager = open_snapshots()?;
-                let image = manager.restore()?;
-                snapshots = Some(manager);
-                image
+            if dir.join("criu").exists() {
+                criu_job = Some(None);
             } else {
-                snapshot::single_image(&dir)?
-            };
-            use std::os::unix::ffi::OsStringExt;
-            let cwd = OsString::from_vec(fs::read(dir.join("cwd"))?);
-            command
-                .current_dir(cwd)
-                .args(["dmtcp_restart", "--new-coordinator", "--coord-port", "0"])
-                .args(shutdown::register(&dir)?)
-                .arg("--interval")
-                .arg(fs::read_to_string(dir.join("interval"))?)
-                .arg("--ckptdir")
-                .arg(&dir)
-                .arg(image);
+                let image = if dir.join("paired").exists() {
+                    let manager = open_snapshots()?;
+                    let image = manager.restore()?;
+                    snapshots = Some(manager);
+                    image
+                } else {
+                    snapshot::single_image(&dir)?
+                };
+                use std::os::unix::ffi::OsStringExt;
+                let cwd = OsString::from_vec(fs::read(dir.join("cwd"))?);
+                command
+                    .current_dir(cwd)
+                    .args(["dmtcp_restart", "--new-coordinator", "--coord-port", "0"])
+                    .args(shutdown::register(&dir)?)
+                    .arg("--interval")
+                    .arg(fs::read_to_string(dir.join("interval"))?)
+                    .arg("--ckptdir")
+                    .arg(&dir)
+                    .arg(image);
+            }
         }
         _ => return Err(HELP.into()),
     }
     eprintln!("Job directory: {}", dir.display());
-    let status = match snapshots {
-        Some(manager) => manager.run(&mut command),
-        None => command.status(),
+    let status = match (criu_job, snapshots) {
+        (Some(Some(job)), _) => criu::launch(&dir, job)?,
+        (Some(None), _) => criu::resume(&dir)?,
+        (None, Some(manager)) => manager.run(&mut command)?,
+        (None, None) => command.status()?,
     };
     shutdown::unregister();
-    let status = status?;
     if status.success() {
         queue::publish(&dir, "finished", b"")?;
         if let Err(err) = roots::release(&dir) {

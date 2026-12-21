@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,31 +37,64 @@ pub fn publish(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-fn decode(data: &[u8]) -> Result<(u32, Vec<OsString>)> {
+struct Submission {
+    // Seconds between checkpoints, or zero for none.
+    interval: u32,
+    criu: bool,
+    args: Vec<OsString>,
+}
+
+// The first field holds the interval, then " criu" for CRIU checkpoints.
+fn decode(data: &[u8]) -> Result<Submission> {
     let data = data.strip_suffix(&[0]).ok_or("incomplete submission")?;
     let mut fields = data.split(|b| *b == 0);
-    let interval = std::str::from_utf8(fields.next().unwrap())?.parse()?;
+    let header = std::str::from_utf8(fields.next().unwrap())?;
+    let (interval, criu) = match header.split_once(' ') {
+        Some((interval, "criu")) => (interval.parse()?, true),
+        Some(_) => return Err("this worker does not understand the submission".into()),
+        None => (header.parse()?, false),
+    };
     let args: Vec<_> = fields.map(|s| OsString::from_vec(s.to_vec())).collect();
     if args.first().is_none_or(|s| s.is_empty()) {
         return Err("missing command".into());
     }
-    Ok((interval, args))
+    if criu && interval == 0 {
+        return Err("CRIU jobs need checkpoints".into());
+    }
+    Ok(Submission {
+        interval,
+        criu,
+        args,
+    })
 }
 
 pub fn submit(args: &[OsString]) -> Result<Vec<u8>> {
-    let (interval, command) = match args {
-        [flag, rest @ ..] if flag == "--" => (3600, rest),
-        [flag, sep, rest @ ..] if flag == "--no-checkpoint" && sep == "--" => (0, rest),
-        [flag, seconds, sep, rest @ ..] if flag == "--interval" && sep == "--" => {
-            let seconds = seconds
-                .to_str()
-                .ok_or(crate::HELP)?
-                .parse::<std::num::NonZeroU32>()?;
-            (seconds.get(), rest)
-        }
-        _ => return Err(crate::HELP.into()),
+    let mut interval = 3600;
+    let mut criu = false;
+    let mut rest = args;
+    let command = loop {
+        rest = match rest {
+            [flag, command @ ..] if flag == "--" => break command,
+            [flag, tail @ ..] if flag == "--criu" => {
+                criu = true;
+                tail
+            }
+            [flag, tail @ ..] if flag == "--no-checkpoint" => {
+                interval = 0;
+                tail
+            }
+            [flag, seconds, tail @ ..] if flag == "--interval" => {
+                let seconds = seconds
+                    .to_str()
+                    .ok_or(crate::HELP)?
+                    .parse::<std::num::NonZeroU32>()?;
+                interval = seconds.get();
+                tail
+            }
+            _ => return Err(crate::HELP.into()),
+        };
     };
-    let mut data = format!("{interval}\0").into_bytes();
+    let mut data = format!("{interval}{}\0", if criu { " criu" } else { "" }).into_bytes();
     for arg in command {
         data.extend_from_slice(arg.as_encoded_bytes());
         data.push(0);
@@ -84,7 +117,7 @@ pub fn receive(upload: Option<&str>) -> Result<()> {
 }
 
 pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<String> {
-    let (_, args) = decode(data)?;
+    let args = decode(data)?.args;
     let root = root();
     let pending = root.join("pending");
     if !pending.is_dir() {
@@ -148,7 +181,11 @@ fn note(dir: &Path, message: &str) {
 }
 
 fn execute(root: &Path, dir: &Path) -> Result<Outcome> {
-    let (interval, args) = decode(&fs::read(dir.join("command"))?)?;
+    let Submission {
+        interval,
+        criu,
+        args,
+    } = decode(&fs::read(dir.join("command"))?)?;
     let state = dir.join("compute/jobs/task");
     let mut command = if interval == 0 {
         if dir.join("started").exists() {
@@ -169,12 +206,19 @@ fn execute(root: &Path, dir: &Path) -> Result<Outcome> {
             cmd.args(["queue-task", "resume", "task"]);
         } else {
             cmd.args(["queue-task", "run", "task", "--interval"])
-                .arg(interval.to_string())
-                .arg("--")
-                .args(args);
+                .arg(interval.to_string());
+            if criu {
+                cmd.arg("--criu");
+            }
+            cmd.arg("--").args(args);
         }
         cmd
     };
+    // Only the CRIU supervisor keeps a CRIU worker's capabilities.
+    if !criu {
+        // SAFETY: drop_all only makes system calls.
+        unsafe { command.pre_exec(crate::caps::drop_all) };
+    }
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -243,7 +287,7 @@ fn pause_running(
 ) -> Result<Option<Outcome>> {
     if checkpointed
         && let Some(runtime) = crate::shutdown::runtime()
-        && runtime.join("port").exists()
+        && crate::shutdown::registered(&runtime)
     {
         match crate::shutdown::request(&runtime) {
             Ok(()) => {
@@ -428,9 +472,8 @@ pub fn status(name: Option<&str>) -> Result<()> {
         } else {
             continue;
         };
-        let command = fs::read(dir.join("command"))?;
-        let (_, args) = decode(&command)?;
-        println!("{id}  {result}  {:?}", args[0]);
+        let command = decode(&fs::read(dir.join("command"))?)?;
+        println!("{id}  {result}  {:?}", command.args[0]);
     }
     Ok(())
 }
@@ -451,4 +494,29 @@ pub fn backlog() -> Result<(usize, bool)> {
 
 pub fn available() -> bool {
     root().join("pending").is_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn submission(args: &[&str]) -> Result<Submission> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        decode(&submit(&args)?)
+    }
+
+    #[test]
+    fn submissions_record_how_to_checkpoint() {
+        let plain = submission(&["--", "true"]).unwrap();
+        assert_eq!((plain.interval, plain.criu), (3600, false));
+        let criu = submission(&["--criu", "--interval", "60", "--", "nvidia-smi"]).unwrap();
+        assert_eq!((criu.interval, criu.criu), (60, true));
+        assert_eq!(criu.args, [OsString::from("nvidia-smi")]);
+        let off = submission(&["--no-checkpoint", "--", "true"]).unwrap();
+        assert_eq!((off.interval, off.criu), (0, false));
+        assert!(submission(&["--criu", "--no-checkpoint", "--", "true"]).is_err());
+        assert!(submission(&["--criu"]).is_err());
+        // Older workers wrote the interval alone.
+        assert!(decode(b"3600\0true\0").is_ok_and(|s| !s.criu));
+    }
 }

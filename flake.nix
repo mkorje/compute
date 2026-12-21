@@ -12,6 +12,12 @@
           ''
             cc -shared -fPIC -O2 -I${pkgs.dmtcp}/include ${./src/hook.c} -o "$out"
           '';
+      # Finds the NVIDIA driver where NixOS installs it, or reports none. The
+      # linker wrapper drops search paths outside the store, so add it after.
+      cudaHelper = pkgs.runCommandCC "compute-cuda" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
+        cc -O2 -Wall -Wextra ${./src/cuda.c} -o "$out"
+        patchelf --add-rpath ${pkgs.addDriverRunpath.driverLink}/lib "$out"
+      '';
     in
     {
       homeManagerModules.default = import ./nix/home-manager.nix { compute = self; };
@@ -50,6 +56,7 @@
           postInstall = ''
             wrapProgram $out/bin/compute \
               --set COMPUTE_DMTCP_PLUGIN ${snapshotPlugin} \
+              --set COMPUTE_CUDA_HELPER ${cudaHelper} \
               --prefix PATH : ${
                 pkgs.lib.makeBinPath [
                   pkgs.coreutils
@@ -64,15 +71,17 @@
         # Probe whether DMTCP or CRIU can checkpoint CUDA processes. Needs an NVIDIA GPU.
         cuda-experiment =
           let
-            binaries = pkgs.runCommandCC "cuda-experiment-binaries" { } ''
-              mkdir "$out"
-              for program in counter toggle; do
-                cc -O2 -Wall -Wextra -o "$out/$program" ${./experiments/cuda}/$program.c \
-                  -Wl,-rpath,${pkgs.addDriverRunpath.driverLink}/lib
-              done
-              install -m755 ${./experiments/cuda/pre-resume.sh} "$out/pre-resume"
-              patchShebangs "$out/pre-resume"
-            '';
+            binaries =
+              pkgs.runCommandCC "cuda-experiment-binaries" { nativeBuildInputs = [ pkgs.patchelf ]; }
+                ''
+                  mkdir "$out"
+                  for program in counter toggle; do
+                    cc -O2 -Wall -Wextra -o "$out/$program" ${./experiments/cuda}/$program.c
+                    patchelf --add-rpath ${pkgs.addDriverRunpath.driverLink}/lib "$out/$program"
+                  done
+                  install -m755 ${./experiments/cuda/pre-resume.sh} "$out/pre-resume"
+                  patchShebangs "$out/pre-resume"
+                '';
           in
           pkgs.writeShellApplication {
             name = "cuda-experiment";
