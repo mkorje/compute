@@ -111,6 +111,50 @@ cancelled. Processes the job started, including daemons, are killed. The
 working tree remains for `compute fetch`. Declared jobs are removed from
 the configuration instead.
 
+Use `compute pause --gpu` to keep a job in RAM and release supported CUDA
+contexts without requesting a disk checkpoint. Resume with `compute resume`.
+The request is asynchronous. Check `compute logs ID` for "released GPU state
+to host memory". If the driver refuses, the CPU threads still pause and the
+log records the failure. The worker needs enough RAM for the GPU allocation
+and enough free VRAM to restore it. A failed restore fails the job.
+
+This mode supports CUDA jobs submitted with `--criu` or `--no-checkpoint`.
+DMTCP jobs suspend their CPU processes only. A planned shutdown still requests
+a disk checkpoint for checkpointable jobs. For a paused CRIU job it saves
+the parked state directly. An uncheckpointed job cannot survive shutdown.
+
+### Automatic resource management
+
+These illustrative settings apply to the serial queue on a desktop.
+
+```nix
+services.compute.queue.automatic = {
+  enable = true;
+  cpu = 40;
+  io = 15;
+  memory = 5;
+  gpuProcesses = [ "blender" ];
+  cooldown = 30;
+};
+```
+
+The unprivileged monitor samples once a second. Each optional threshold is
+a Linux pressure stall percentage (`some avg10`, the 10-second average).
+CPU and I/O track `user.slice`, keeping the batch slice out of the samples.
+Memory tracks the whole host. A threshold crossing requests the normal
+checkpointing pause. Missing pressure files are skipped.
+
+`gpuProcesses` requests the in-memory GPU pause while any matching process
+exists under `user.slice`. Use exact Linux task names from `ps -o comm`
+(up to 15 characters). This includes idle matching applications. Choose
+specific applications that need the GPU. A normal pause takes priority
+over a GPU pause. The monitor waits for all triggers to clear for the
+configured number of seconds before resuming. The default is 30.
+
+Manual and automatic requests are independent. `compute resume` clears only
+the manual request. `compute status` reports automatic pauses, and automatic
+worker selection skips paused queues. The monitor is disabled by default.
+
 ### Inputs and outputs
 
 To copy a local directory to the worker and retrieve the working tree:
@@ -298,3 +342,22 @@ Use `nix develop` or review `.envrc` and run `direnv allow`. Run
 The flake check boots a NixOS VM and needs KVM. It covers queue activation,
 planned stops, a failed snapshot, simulated power loss and a planned reboot.
 Run it alone with `nix build -L .#checks.x86_64-linux.vm`.
+
+### GPU verification
+
+- `nix run .#cuda-experiment -- 100 pause` exercises a real CUDA counter
+  locally, checks release of NVIDIA descriptors and mappings and verifies
+  all 100 steps after resuming. This arm runs without elevated capabilities.
+- `nix build -L .#checks.x86_64-linux.gpu` runs a KVM guest with the
+  device-restricted queue, real CRIU and a test double for the CUDA driver.
+  It verifies automatic pause and resume, manual overrides, a shutdown while
+  parked, and recovery after a fresh guest boot. It exercises the protocol
+  and PID bookkeeping. CUDA memory and kernels require the hardware test.
+- `nix run .#gpu-vm -- 0000:03:00.0` runs the same test with the actual
+  CUDA counter and NVIDIA driver. Substitute the PCI address of a dedicated
+  non-boot NVIDIA GPU already bound to `vfio-pci`. The runner checks the
+  binding and never detaches devices. The host needs KVM, an accessible
+  viable VFIO group and enough locked memory for the 8 GiB guest. The GPU
+  must support the open NVIDIA driver, CUDA checkpointing and device reset.
+  The test shuts down and starts the guest again on its persistent disk.
+  The host remains running. This hardware test is separate from flake checks.

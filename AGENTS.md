@@ -113,15 +113,14 @@ sibling dotfiles input.
   stopped, killed and restored the CUDA counter, which printed every step
   once. That ran in a transient unit within one boot, not in the worker
   service, so a GPU restore after a real reboot is untested.
-- The driver's suspend alone frees the GPU without a checkpoint. A pause
-  that releases the GPU for Frigate or AI is a possible follow-up.
-  Coordinate any real suspend, reboot or deployment with the user.
-
-At handoff, every item from the earlier follow-up list is done: GC roots,
-cancel, pause, automatic machine selection and the CUDA/CRIU experiments.
-Queued jobs can now use CRIU, which also keeps CUDA state. nix/criu-test.nix
-found that PrivateDevices blocks CRIU and that a reboot reuses job PIDs.
-Both are handled. nix flake check passed with all three VM tests. Neither
-queue.criu nor queue.gpu is enabled on a real host. The compute arm
-passed on auseklis, so whether and where to enable them is now the user's
-decision. Keep the meness GPU free for Frigate and AI.
+- `compute pause --gpu` parks CUDA state for CRIU and plain jobs. The
+  CRIU supervisor serializes this with periodic and shutdown dumps. Keep
+  the pause marker independent of the monitor in src/pressure.rs. The
+  optional queue.automatic policy samples PSI and foreground task names.
+- `nix run .#cuda-experiment -- 100 pause` passed on the desktop with
+  zero job capabilities and no disk image. `nix/gpu-test.nix` exercises
+  the real queue service across guest reboot. Flake checks inject a test
+  driver, while `nix run .#gpu-vm -- PCI_ADDRESS` needs a spare NVIDIA
+  GPU already bound to vfio-pci. The desktop's only GPU is its boot
+  adapter. No physical GPU reboot has been verified. Coordinate any real
+  suspend, reboot or deployment with the user.

@@ -8,6 +8,7 @@ restart   As in-place, but everything is killed and DMTCP restarts the
           the driver to restore the GPU state under the original PID.
 criu      The driver suspends the counter. CRIU dumps and kills it, then
           restores it under the same PID, and the driver resumes it.
+pause     Park a queued CUDA counter in host RAM and resume it without a dump.
 compute   compute's own queue runs the counter with --criu, checkpoints it
           periodically, stops it as ExecStop would, and resumes it.
 
@@ -312,9 +313,16 @@ def run_criu(build, steps):
     return report
 
 
-def run_compute(build, steps):
-    report = {"arm": "compute", "passed": False}
-    if CRIU_CAPS & ~capabilities(kind="CapAmb"):
+def holds_gpu(pid):
+    # Calling cuCheckpointProcessGetState on a SIGSTOP'd task can block.
+    proc = Path("/proc") / str(pid)
+    return ("/dev/nvidia" in (proc / "maps").read_text() or
+            any(os.readlink(fd).startswith("/dev/nvidia") for fd in (proc / "fd").iterdir()))
+
+
+def run_compute(build, steps, pause=False):
+    report = {"arm": "pause" if pause else "compute", "passed": False}
+    if not pause and CRIU_CAPS & ~capabilities(kind="CapAmb"):
         report["error"] = "needs ambient CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE"
         return report
     work = Path(tempfile.mkdtemp(prefix="cuda-compute-"))
@@ -334,7 +342,7 @@ def run_compute(build, steps):
 
     try:
         submitted = subprocess.run(
-            ["compute", "--host", "local", "submit", "--criu", "--interval", "2", "--",
+            ["compute", "--host", "local", "submit", "--criu", "--interval", "3600" if pause else "2", "--",
              build / "counter", str(steps)],
             env=env, capture_output=True, text=True, check=True,
         )
@@ -342,19 +350,34 @@ def run_compute(build, steps):
         task = job / "compute/jobs/task"
         log = job / "log"
         drain()
-        wait("a checkpoint", lambda: (task / "current").is_symlink(), 120)
+        if not pause:
+            wait("a checkpoint", lambda: (task / "current").is_symlink(), 120)
         wait("progress", lambda: len(steps_in(log)) >= 30, 120)
-        report["job caps"] = held(int((task / "pid").read_text()))
-        stop = subprocess.run(["compute", "checkpoint-active"], env=env,
-                              capture_output=True, text=True, timeout=300)
-        if stop.returncode != 0:
-            raise RuntimeError(f"stop: {stop.stderr.strip()}")
-        os.killpg(drains[-1].pid, signal.SIGKILL)
-        drains[-1].wait()
-        report["steps at stop"] = len(steps_in(log))
-        for name in runtime.iterdir():
-            name.unlink()
-        drain()
+        pid = int((task / "pid").read_text())
+        report["job caps"] = held(pid)
+        if pause:
+            if not holds_gpu(pid):
+                raise RuntimeError("counter has no observable NVIDIA devices")
+            cli = ["compute", "--host", "local"]
+            subprocess.run([*cli, "pause", "--gpu"], env=env, check=True)
+            try:
+                wait("GPU pause", lambda: "suspended in memory" in log.read_text(), 60)
+                report["GPU released"] = not holds_gpu(pid)
+                if not report["GPU released"] or (task / "current").exists():
+                    raise RuntimeError("expected parked CUDA state and no disk image")
+            finally:
+                subprocess.run([*cli, "resume"], env=env, check=True)
+        else:
+            stop = subprocess.run(["compute", "checkpoint-active"], env=env,
+                                  capture_output=True, text=True, timeout=300)
+            if stop.returncode != 0:
+                raise RuntimeError(f"stop: {stop.stderr.strip()}")
+            os.killpg(drains[-1].pid, signal.SIGKILL)
+            drains[-1].wait()
+            report["steps at stop"] = len(steps_in(log))
+            for name in runtime.iterdir():
+                name.unlink()
+            drain()
         report["exit"] = drains[-1].wait(timeout=300)
         report["result"] = (job / "result").read_text()
         printed = steps_in(log)
@@ -366,6 +389,10 @@ def run_compute(build, steps):
     except (TimeoutError, RuntimeError, OSError, subprocess.SubprocessError) as error:
         report["error"] = f"{type(error).__name__}: {error}"
     finally:
+        if not report["passed"] and drains and drains[-1].poll() is None:
+            # The CRIU job leads its own session. Let the drain reap it before exiting.
+            subprocess.run(["compute", "--host", "local", "cancel", job.name],
+                           env=env, capture_output=True)
         for process in drains:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -385,7 +412,8 @@ def main():
     build = Path(sys.argv[1]).resolve()
     steps = int(sys.argv[2]) if len(sys.argv) > 2 else 100
     arms = sys.argv[3:] or ["control", "in-place", "restart"]
-    special = {"criu": run_criu, "compute": run_compute}
+    special = {"criu": run_criu, "compute": run_compute,
+               "pause": lambda build, steps: run_compute(build, steps, pause=True)}
     unknown = set(arms) - {"control", "in-place", "restart", *special}
     if unknown:
         sys.exit(f"unknown arms: {' '.join(sorted(unknown))}")
@@ -395,7 +423,7 @@ def main():
         print("; ".join(f"{key}: {value}" for key, value in report.items()))
     # Suspending must make an in-place checkpoint harmless, or the harness is
     # broken. The criu arm passes only if GPU state survives a restore.
-    expected = [r["passed"] for r in results if r["arm"] in ("in-place", "criu", "compute")]
+    expected = [r["passed"] for r in results if r["arm"] in ("in-place", "criu", "compute", "pause")]
     sys.exit(0 if expected and all(expected) else 1)
 
 

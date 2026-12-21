@@ -7,6 +7,17 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      binaries =
+        pkgs.runCommandCC "cuda-experiment-binaries" { nativeBuildInputs = [ pkgs.patchelf ]; }
+          ''
+            mkdir "$out"
+            for program in counter toggle; do
+              cc -O2 -Wall -Wextra -o "$out/$program" ${./experiments/cuda}/$program.c
+              patchelf --add-rpath ${pkgs.addDriverRunpath.driverLink}/lib "$out/$program"
+            done
+            install -m755 ${./experiments/cuda/pre-resume.sh} "$out/pre-resume"
+            patchShebangs "$out/pre-resume"
+          '';
       snapshotPlugin =
         pkgs.runCommand "compute-snapshot.so" { nativeBuildInputs = [ pkgs.stdenv.cc ]; }
           ''
@@ -28,6 +39,10 @@
           module = self.nixosModules.default;
         };
         vm = import ./nix/vm-test.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+        };
+        gpu = import ./nix/gpu-test.nix {
           inherit pkgs;
           module = self.nixosModules.default;
         };
@@ -72,31 +87,21 @@
               }
           '';
         };
+        gpu-vm = import ./nix/gpu-vm.nix {
+          inherit system nixpkgs binaries;
+          module = self.nixosModules.default;
+        };
         # Probe whether DMTCP or CRIU can checkpoint CUDA processes. Needs an NVIDIA GPU.
-        cuda-experiment =
-          let
-            binaries =
-              pkgs.runCommandCC "cuda-experiment-binaries" { nativeBuildInputs = [ pkgs.patchelf ]; }
-                ''
-                  mkdir "$out"
-                  for program in counter toggle; do
-                    cc -O2 -Wall -Wextra -o "$out/$program" ${./experiments/cuda}/$program.c
-                    patchelf --add-rpath ${pkgs.addDriverRunpath.driverLink}/lib "$out/$program"
-                  done
-                  install -m755 ${./experiments/cuda/pre-resume.sh} "$out/pre-resume"
-                  patchShebangs "$out/pre-resume"
-                '';
-          in
-          pkgs.writeShellApplication {
-            name = "cuda-experiment";
-            runtimeInputs = [
-              pkgs.criu
-              pkgs.dmtcp
-              pkgs.python3
-              self.packages.${system}.default
-            ];
-            text = ''exec python3 -I ${./experiments/cuda/run.py} ${binaries} "$@"'';
-          };
+        cuda-experiment = pkgs.writeShellApplication {
+          name = "cuda-experiment";
+          runtimeInputs = [
+            pkgs.criu
+            pkgs.dmtcp
+            pkgs.python3
+            self.packages.${system}.default
+          ];
+          text = ''exec python3 -I ${./experiments/cuda/run.py} ${binaries} "$@"'';
+        };
       };
       devShells.${system}.default = pkgs.mkShell {
         COMPUTE_DMTCP_PLUGIN = snapshotPlugin;

@@ -129,3 +129,16 @@ CAP_SYS_PTRACE while it parses state from the job it is dumping.
 
 Both GPU runs restored within one boot, from a transient unit rather than
 the worker service. A GPU restore after a real reboot is untested.
+
+## In-memory pause
+
+Run `nix run .#cuda-experiment -- 100 pause` as an ordinary user.
+This arm uses the CRIU supervisor with an hour-long dump interval. It
+requires the driver's checkpoint API but performs no CRIU dump. While the
+counter is stopped, the test inspects its device mappings and descriptors.
+Querying the stopped process with cuCheckpointProcessGetState can hang.
+
+On auseklis the RTX 3060 Ti released its devices and completed all 100
+steps without capabilities. The separate `--no-checkpoint` path also
+completed a 65-step counter. See the top-level README for the two VM
+variants. A reboot with actual NVIDIA hardware still requires passthrough.
