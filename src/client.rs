@@ -1,4 +1,4 @@
-use crate::{queue, transfer};
+use crate::{queue, select, transfer};
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use crate::{HELP, validate_name};
 
 pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
-    let host = if args.first().is_some_and(|arg| arg == "--host") {
+    let mut host = if args.first().is_some_and(|arg| arg == "--host") {
         if args.len() < 3 {
             return Err(HELP.into());
         }
@@ -19,7 +19,38 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     } else {
         env::var_os("COMPUTE_HOST")
     };
-    let action = args.first().and_then(|s| s.to_str()).ok_or(HELP)?;
+    let action = args
+        .first()
+        .and_then(|s| s.to_str())
+        .ok_or(HELP)?
+        .to_owned();
+    let action = action.as_str();
+    // An automatic submission prints HOST:ID, which names the worker.
+    let named = args
+        .get(1)
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.split_once(':'))
+        .filter(|(worker, id)| !worker.is_empty() && queue::is_id(id))
+        .map(|(worker, id)| (worker.to_owned(), id.to_owned()));
+    if let Some((worker, id)) = named {
+        host = Some(worker.into());
+        args[1] = id.into();
+    }
+    let mut prefix = String::new();
+    if host
+        .as_ref()
+        .is_some_and(|host| host == "auto" || host == "all")
+    {
+        match action {
+            "status" if args.len() == 1 => return select::status_all(),
+            "submit" if host.as_ref().is_some_and(|host| host == "auto") => {
+                let worker = select::auto()?;
+                prefix = format!("{worker}:");
+                host = Some(worker.into());
+            }
+            _ => return Err("name a worker with --host, or use the HOST:ID from submit".into()),
+        }
+    }
     let remote = host.filter(|host| host != "local");
     if action == "fetch" && args.len() == 3 {
         return transfer::fetch(
@@ -38,7 +69,8 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             .map(|path| transfer::stage(remote.as_deref(), path.as_ref()))
             .transpose()?;
         let Some(host) = remote else {
-            return queue::enqueue(&data, upload.as_deref());
+            println!("{prefix}{}", queue::enqueue(&data, upload.as_deref())?);
+            return Ok(());
         };
         let mut ssh = Command::new("ssh");
         ssh.arg("-T").arg("--").arg(host).arg("compute");
@@ -47,19 +79,22 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         } else {
             ssh.arg("queue-receive");
         }
-        let mut ssh = ssh.stdin(Stdio::piped()).spawn()?;
+        let mut ssh = ssh.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let mut stdin = ssh.stdin.take().unwrap();
         let sent = stdin
             .write_all(&(data.len() as u64).to_be_bytes())
             .and_then(|_| stdin.write_all(&data));
         drop(stdin);
-        let status = ssh.wait()?;
+        let output = ssh.wait_with_output()?;
         sent?;
-        if !status.success() {
-            return Err(
-                format!("submission failed ({status}), check status before retrying").into(),
-            );
+        if !output.status.success() {
+            return Err(format!(
+                "submission failed ({}), check status before retrying",
+                output.status
+            )
+            .into());
         }
+        print!("{prefix}{}", String::from_utf8_lossy(&output.stdout));
         return Ok(());
     }
     let name = args
@@ -70,7 +105,7 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
         || !matches!(
             (action, name),
             ("status", _)
-                | ("pause" | "resume", None)
+                | ("pause" | "resume" | "load", None)
                 | ("start" | "logs" | "wake" | "cancel", Some(_))
         )
     {
@@ -106,6 +141,7 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
     match (action, name) {
         ("pause", None) => return queue::pause(true),
         ("resume", None) => return queue::pause(false),
+        ("load", None) => return select::report(),
         ("cancel", Some(_)) => {
             return Err(
                 "only queued jobs can be cancelled. Remove declared jobs from the configuration"

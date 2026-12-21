@@ -1,6 +1,7 @@
 mod client;
 mod queue;
 mod roots;
+mod select;
 mod shutdown;
 mod snapshot;
 mod supervise;
@@ -20,17 +21,19 @@ use std::process::{Command, ExitCode};
 const HELP: &str = "Usage:
   compute local run NAME [--interval SECONDS] -- COMMAND [ARG...]
   compute local resume NAME
-  compute [--host SSH_ALIAS|local] submit [--input DIR] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
+  compute [--host SSH_ALIAS|local|auto] submit [--input DIR] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
   compute [--host SSH_ALIAS|local] wake TARGET
   compute [--host SSH_ALIAS|local] fetch ID NEW_DIR
-  compute [--host SSH_ALIAS|local] status [NAME]
+  compute [--host SSH_ALIAS|local|all] status [NAME|HOST:ID]
   compute [--host SSH_ALIAS|local] start NAME
   compute [--host SSH_ALIAS|local] logs NAME
   compute [--host SSH_ALIAS|local] cancel ID
-  compute [--host SSH_ALIAS|local] pause|resume
+  compute [--host SSH_ALIAS|local] pause|resume|load
 
 Runs a single CPU process in the foreground at nice 19.
-Checkpoints every 3600 seconds by default. Use a fresh name for each run.";
+Checkpoints every 3600 seconds by default. Use a fresh name for each run.
+With --host auto, submit picks the least busy worker in COMPUTE_HOSTS and
+prints HOST:ID. Commands accept HOST:ID in place of --host and an ID.";
 
 fn validate_name(name: &str) -> Result<(), Box<dyn Error>> {
     if name.is_empty()

@@ -16,8 +16,10 @@ practical and ordinary commands such as `compute status` over SSH.
 
 - src/roots.rs registers indirect GC roots in job directories through
   nix-store and the daemon. Declared job services need Nix on PATH.
-- src/client.rs and transfer.rs handle explicit host selection, SSH and rsync.
+- src/client.rs and transfer.rs handle host selection, SSH and rsync.
   Preserve argument boundaries. Submission uses a length-prefixed payload.
+  src/select.rs probes COMPUTE_HOSTS for --host auto and --host all.
+  Automatic submissions print HOST:ID, which other commands accept.
 - src/queue.rs owns a persistent, serial queue per host. A systemd path unit
   watches pending links. Publish results before unlinking. Keep uncheckpointed
   jobs from replaying after an interruption. The queue runs trusted commands
@@ -62,7 +64,9 @@ an isolated queue. The flake check builds generated units and the package,
 then boots nix/vm-test.nix with KVM. That test puts the queue on Btrfs and
 covers path activation, planned stops, a declared job, a failed snapshot,
 a forced crash and a planned reboot. Run it alone with
-`nix build -L .#checks.x86_64-linux.vm`. Nix may warn about the custom
+`nix build -L .#checks.x86_64-linux.vm`. nix/ssh-test.nix boots a client
+and two workers to cover staging, fetching and automatic selection over
+real SSH. Nix may warn about the custom
 homeManagerModules output. Evaluate Home Manager separately with the
 sibling dotfiles input.
 
@@ -71,6 +75,8 @@ sibling dotfiles input.
 - meness is a custom-built always-on server. Its dotfiles README hardware
   description is stale. The SSH alias targets 172.16.1.100 and uses admin
   with a hardware-backed key. Keep the GPU available for Frigate and AI.
+  Selection probes use BatchMode, so a key that prompts for a PIN makes a
+  worker look unreachable. Check this before relying on --host auto.
 - auseklis is the desktop. The user confirmed enp7s0 reports
   `Supports Wake-on: pumbg` and `Wake-on: g`. A real wake cycle is untested.
   Tailscale was stopped on the desktop. A relay on meness can broadcast
@@ -78,12 +84,11 @@ sibling dotfiles input.
   Verify connectivity and SSH aliases before assuming access.
 - Both main workers use impermanence. Persist /var/lib/compute-queue with
   mode 0700 and the correct user, plus any declared job state directories.
-  The transfer tests used real rsync with a stand-in for SSH. Live SSH and
-  the real hosts remain unverified. The VM test covers systemd stops,
-  crashes and reboots on a single machine.
+  The SSH VM test covers the client against real OpenSSH and rsync, but
+  the real hosts, their aliases and hardware-backed keys remain unverified.
 - While jobs are pending, compute-queue.path restarts a stopped worker.
   A paused drain therefore waits rather than exiting.
-- Next, consider machine selection, and later optional CUDA/CRIU experiments.
+- Next, consider optional CUDA/CRIU experiments.
   GPU recovery is unimplemented. Coordinate any real suspend, reboot or
   deployment with the user.
 

@@ -25,6 +25,11 @@
           inherit pkgs;
           module = self.nixosModules.default;
         };
+        ssh = import ./nix/ssh-test.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+          package = self.packages.${system}.default;
+        };
       };
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
         pname = "compute";

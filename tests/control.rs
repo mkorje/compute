@@ -126,3 +126,46 @@ fn pause_suspends_a_job_without_checkpoints_until_resumed() {
     assert_eq!(ticks(), 40);
     assert!(read(&dir.join("log")).ends_with("compute: resumed\n"));
 }
+
+#[test]
+fn automatic_submission_names_the_worker_in_the_job_id() {
+    let queue = Queue::new("auto");
+    let output = queue
+        .compute(&["--host", "auto", "submit", "--no-checkpoint", "--", "true"])
+        .env("COMPUTE_HOSTS", "local")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let named = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    let id = named.strip_prefix("local:").expect(&named);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("submitting to local"));
+
+    let report = String::from_utf8(queue.run(&["load"]).stdout).unwrap();
+    assert!(report.starts_with("queued=1 paused=0 cpus="), "{report}");
+    exits(queue.drain());
+    // HOST:ID overrides the default host.
+    let status = queue
+        .compute(&["status", &named])
+        .env("COMPUTE_HOST", "elsewhere")
+        .output()
+        .unwrap();
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(status.starts_with(&format!("{id}  completed")), "{status}");
+    let all = queue
+        .compute(&["--host", "all", "status"])
+        .env("COMPUTE_HOSTS", "local")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(all.stdout)
+            .unwrap()
+            .starts_with("local:\n")
+    );
+    assert!(
+        !queue
+            .compute(&["--host", "auto", "pause"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}

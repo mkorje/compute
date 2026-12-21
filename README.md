@@ -164,7 +164,34 @@ compute --host local status
 The client uses OpenSSH to invoke compute on the selected worker.
 For declared jobs the account needs journal access for logs and systemd authorization for starts.
 The modules leave these permissions to the host. Each worker manages its own
-declared jobs. Host selection is explicit and there is no central queue.
+declared jobs and queue. There is no central queue.
+
+### Choose a worker automatically
+
+List the workers and make `auto` the default host.
+
+```nix
+programs.compute = {
+  enable = true;
+  host = "auto";
+  hosts = [ "meness" "auseklis" ];
+};
+```
+
+```sh
+id=$(compute submit --input ./project -- python3 simulate.py)
+compute status
+compute logs "$id"
+compute fetch "$id" ./results
+```
+
+An automatic submission asks every listed worker for its queue length
+and load over SSH, in parallel and without prompts. It skips workers that
+are unreachable, paused or without a queue. The shortest queue wins, then
+the lowest load per CPU, then list order. It prints `HOST:ID`, and other
+commands accept that in place of `--host` and an ID. `compute status`
+then lists every worker. Probes need non-interactive SSH, such as keys in
+an agent. A sleeping worker counts as unreachable, so wake it first.
 
 ## Checkpoint the working directory
 

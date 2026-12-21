@@ -79,10 +79,11 @@ pub fn receive(upload: Option<&str>) -> Result<()> {
     if data.len() as u64 != u64::from_be_bytes(header) {
         return Err("truncated submission".into());
     }
-    enqueue(&data, upload)
+    println!("{}", enqueue(&data, upload)?);
+    Ok(())
 }
 
-pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<()> {
+pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<String> {
     let (_, args) = decode(data)?;
     let root = root();
     let pending = root.join("pending");
@@ -114,8 +115,7 @@ pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<()> {
     File::open(root)?.sync_all()?;
     fs::hard_link(dir.join("command"), pending.join(&id))?;
     lock.sync_all()?;
-    println!("{id}");
-    Ok(())
+    Ok(id)
 }
 
 enum Outcome {
@@ -441,6 +441,12 @@ pub fn logs(id: &str) -> Result<()> {
         &mut io::stdout(),
     )?;
     Ok(())
+}
+
+/// Pending jobs and whether the worker is paused, for host selection.
+pub fn backlog() -> Result<(usize, bool)> {
+    let root = root();
+    Ok((ids(&root.join("pending"))?.len(), paused(&root)))
 }
 
 pub fn available() -> bool {
