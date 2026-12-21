@@ -76,11 +76,12 @@ compute submit --package nixpkgs#sage -- sage calculation.sage
 
 - [x] Stage working directories, including uncommitted edits, with rsync.
 - [x] Keep referenced local store paths alive with indirect GC roots.
-- [ ] Resolve and build a flake executable on the submitting host.
-- [ ] Supply a development shell to a job without interactive setup on the worker.
-- [ ] Add a package's executables to the job environment.
-- [ ] Use `nix copy` to transfer missing closures before enqueueing.
-- [ ] Retain transferred environments for queued jobs and checkpoint recovery.
+- [x] Resolve and build a flake executable on the submitting host.
+- [x] Supply a development shell to a job without interactive setup on the worker.
+- [x] Add a package's executables to the job environment.
+- [x] Use `nix copy` to transfer missing closures before enqueueing.
+- [x] Retain transferred environments for queued jobs and checkpoint recovery.
+- [ ] Configure signing for local builds and verify remote dev shells with the real workers' trust settings.
 - [ ] Verify cross-generation restores and glibc compatibility with DMTCP.
 - [ ] Exercise a university project with unpublished changes end to end.
 

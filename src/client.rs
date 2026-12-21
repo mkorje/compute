@@ -69,7 +69,21 @@ pub fn manage(mut args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
             args[2].as_ref(),
         );
     }
-    if let Some(queue::Options { job, input, .. }) = submission {
+    if let Some(queue::Options {
+        mut job,
+        input,
+        nix,
+        ..
+    }) = submission
+    {
+        let _root = if let Some((kind, spec)) = nix {
+            let (guard, environment) =
+                crate::nix::resolve(&kind, &spec, remote.as_deref(), &mut job.args)?;
+            job.environment = Some(environment);
+            Some(guard)
+        } else {
+            None
+        };
         let data = job.encode();
         let upload = input
             .map(|path| transfer::stage(remote.as_deref(), path.as_ref()))

@@ -53,7 +53,13 @@ practical and ordinary commands such as `compute status` over SSH.
   client.
 - HTCondor was marked broken in the original nixpkgs pin and a scoped linker
   workaround failed. The current backend uses systemd and SSH. Central
-  scheduling and automatic placement remain open design questions.
+  scheduling remains optional. See TODO.md for the wider roadmap.
+- src/resources.rs handles resource requests. src/select.rs compares them
+  with availability before ranking workers. The worker checks admission
+  too. RAM and VRAM are estimates. The queue remains serial.
+- src/nix.rs builds one output or shell profile on the client, copies it
+  via ssh-ng, then registers roots on the worker. Keep Bash and DMTCP on
+  the same nixpkgs pin. Remote store trust is separate from SSH login.
 
 ## Development and verification
 
@@ -67,6 +73,7 @@ cargo test --offline
 nixfmt --check flake.nix nix/*.nix
 nix flake check
 nix build
+python3 tests/nix.py ./result/bin/compute
 python3 tests/recovery.py ./result/bin/compute
 ```
 
@@ -78,7 +85,9 @@ covers path activation, planned stops, a declared job, a failed snapshot,
 a forced crash and a planned reboot. Run it alone with
 `nix build -L .#checks.x86_64-linux.vm`. nix/ssh-test.nix boots a client
 and two workers to cover staging, fetching and automatic selection over
-real SSH. nix/criu-test.nix enables queue.criu with Yama at 1 and covers
+real SSH. It also transfers a signed client-only Nix package with an
+ephemeral test key. tests/nix.py uses the live daemon and packaged binary
+to run all three Nix modes with DMTCP. nix/criu-test.nix enables queue.criu with Yama at 1 and covers
 CRIU jobs without a GPU: capabilities, stops, a crash, a reboot, pause,
 cancel and a tampered image. Nix may warn about the custom
 homeManagerModules output. Evaluate Home Manager separately with the

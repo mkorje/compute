@@ -1,0 +1,56 @@
+"""Test local Nix submission from the repository root with a live Nix daemon."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+binary = Path(sys.argv[1]).resolve()
+pkgs = run("nix", "eval", "--impure", "--raw", "--expr",
+           "(builtins.getFlake (toString ./.)).inputs.nixpkgs.outPath")
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / "pending").mkdir()
+    os.environ.update(COMPUTE_QUEUE_DIR=tmp, COMPUTE_HOST="local", COMPUTE_HOSTS="local")
+    project = root / "project"
+    project.mkdir()
+    (project / "flake.nix").write_text("""
+    {
+      inputs.nixpkgs.url = "path:SOURCE";
+      outputs = { self, nixpkgs }:
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          demo = pkgs.writeShellScriptBin "compute-greeting" ''
+            echo "$1" > result
+          '';
+        in {
+          packages.x86_64-linux.demo = demo;
+          devShells.x86_64-linux.default = pkgs.mkShell {
+            packages = [ demo ];
+            shellHook = "export WORD=ready";
+          };
+        };
+    }
+    """.replace("SOURCE", pkgs))
+    (project / "input").write_text("unstaged")
+    demo = str(project) + "#demo"
+    for kind, ref, command, expected in [
+        ("--flake", demo, ["a b"], "a b"),
+        ("--package", demo, ["compute-greeting", "c $d"], "c $d"),
+        ("--devshell", project, ["bash", "-c", 'compute-greeting "$WORD $(cat input)"'], "ready unstaged"),
+    ]:
+        named = run(binary, "submit", "--host", "auto", kind, ref, "--cpus", "1",
+                    "--memory", "1M", "--input", project, "--checkpoint", "auto", "--", *command)
+        job = root / named.removeprefix("local:")
+        assert (job / "roots/path").exists()
+        run(binary, "queue-drain")
+        assert (job / "result").read_text().strip() == "completed", (job / "log").read_text()
+        assert (job / "work/result").read_text().strip() == expected
+        assert not (job / "roots").exists()
+        print(kind, "passed")

@@ -5,7 +5,9 @@
 }:
 let
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
+  demo = pkgs.writeShellScriptBin "compute-demo" ''echo "$1" > answer'';
   worker = {
+    nix.extraOptions = "!include /etc/compute-test-signing.conf";
     imports = [ module ];
     services.openssh.enable = true;
     users.users.tester = {
@@ -28,6 +30,7 @@ pkgs.testers.runNixOSTest {
       virtualisation.cores = 2;
     };
     client = {
+      virtualisation.additionalPaths = [ demo ];
       users.users.alice.isNormalUser = true;
       environment.systemPackages = [ package ];
       programs.ssh.extraConfig = ''
@@ -75,6 +78,21 @@ pkgs.testers.runNixOSTest {
         t.assertIn(f"{job}  completed", alice(f"compute --host worker1 status {job}"))
         alice(f"compute --host worker1 fetch {job} results")
         t.assertEqual(alice("cat results/output"), "DATA\n")
+
+    with subtest("transfer a client-only Nix closure"):
+        worker1.fail("nix-store --query --hash ${demo}")
+        client.succeed(
+            "nix-store --generate-binary-cache-key vm-test /root/secret /root/public",
+            "nix --extra-experimental-features nix-command store sign --key-file /root/secret ${demo}",
+        )
+        key = client.succeed("cat /root/public").strip()
+        worker1.succeed(
+            f"echo extra-trusted-public-keys = {key} > /etc/compute-test-signing.conf",
+            "systemctl restart nix-daemon.service",
+        )
+        job = alice("compute --host worker1 submit --package ${demo} --no-checkpoint -- compute-demo 'a b'").strip()
+        worker1.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=60)
+        t.assertEqual("a b", worker1.succeed(f"cat {queue}/{job}/work/answer").strip())
 
     with subtest("requests filter workers before ranking"):
         t.assertIn("worker2 online 2", alice(f"{hosts} compute nodes"))

@@ -38,11 +38,12 @@ pub fn publish(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
 }
 
 pub struct Submission {
+    pub environment: Option<String>,
     pub request: crate::resources::Request,
     // Seconds between checkpoints, or zero for none.
     interval: u32,
     pub criu: bool,
-    args: Vec<OsString>,
+    pub args: Vec<OsString>,
 }
 
 // The first field holds the interval and optional checkpoint and resource flags.
@@ -52,6 +53,7 @@ fn decode(data: &[u8]) -> Result<Submission> {
     let header = std::str::from_utf8(fields.next().unwrap())?;
     let mut parts = header.split(' ');
     let interval = parts.next().unwrap().parse()?;
+    let mut environment = None;
     let mut criu = false;
     let mut request = crate::resources::Request::default();
     for field in parts {
@@ -60,7 +62,11 @@ fn decode(data: &[u8]) -> Result<Submission> {
             "gpu" => request.gpu = true,
             _ => {
                 let (key, value) = field.split_once('=').ok_or("unknown submission field")?;
-                request.set(key, value)?;
+                if matches!(key, "flake" | "devshell" | "package") && environment.is_none() {
+                    environment = Some(field.to_owned());
+                } else {
+                    request.set(key, value)?;
+                }
             }
         }
     }
@@ -75,6 +81,7 @@ fn decode(data: &[u8]) -> Result<Submission> {
         return Err("CRIU jobs need checkpoints".into());
     }
     Ok(Submission {
+        environment,
         interval,
         request,
         criu,
@@ -86,16 +93,19 @@ pub struct Options {
     pub job: Submission,
     pub input: Option<OsString>,
     pub host: Option<OsString>,
+    pub nix: Option<(String, OsString)>,
 }
 
 pub fn submit(args: &[OsString]) -> Result<Options> {
     let mut args = args.iter();
     let mut job = Submission {
         interval: 3600,
+        environment: None,
         criu: false,
         request: Default::default(),
         args: vec![],
     };
+    let mut nix = None;
     let mut input = None;
     let mut host = None;
     loop {
@@ -104,6 +114,9 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
         match flag {
             "--" => break,
             "--criu" => job.criu = true,
+            "--devshell" | "--flake" | "--package" if nix.is_none() => {
+                nix = Some((flag[2..].to_owned(), value()?.clone()))
+            }
             "--gpu" => job.request.gpu = true,
             "--input" if input.is_none() => input = Some(value()?.clone()),
             "--host" if host.is_none() => host = Some(value()?.clone()),
@@ -124,17 +137,30 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
     }
     job.criu |= job.request.gpu && job.interval != 0;
     job.args = args.cloned().collect();
-    decode(&job.encode())?;
-    Ok(Options { job, input, host })
+    if nix.as_ref().is_none_or(|(kind, _)| kind != "flake") {
+        decode(&job.encode())?;
+    } else if job.interval == 0 && job.criu {
+        return Err("CRIU jobs need checkpoints".into());
+    }
+    Ok(Options {
+        job,
+        input,
+        host,
+        nix,
+    })
 }
 
 impl Submission {
     pub fn encode(&self) -> Vec<u8> {
         let mut data = format!(
-            "{}{}{}\0",
+            "{}{}{}{}\0",
             self.interval,
             if self.criu { " criu" } else { "" },
-            self.request.header()
+            self.request.header(),
+            self.environment
+                .as_ref()
+                .map(|s| format!(" {s}"))
+                .unwrap_or_default()
         )
         .into_bytes();
         for arg in &self.args {
@@ -187,7 +213,14 @@ pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<String> {
     } else {
         fs::create_dir(dir.join("work"))?;
     }
-    crate::roots::try_protect(&dir, &args);
+    if let Some(env) = job.environment {
+        if let Err(error) = crate::nix::prepare(&dir, &env, &args) {
+            crate::roots::release(&dir)?;
+            return Err(error);
+        }
+    } else {
+        crate::roots::try_protect(&dir, &args);
+    }
     publish(&dir, "command", data)?;
     File::open(root)?.sync_all()?;
     fs::hard_link(dir.join("command"), pending.join(&id))?;
@@ -241,8 +274,12 @@ fn execute(root: &Path, dir: &Path) -> Result<Outcome> {
         interval,
         request,
         criu,
-        args,
+        environment,
+        mut args,
     } = decode(&fs::read(dir.join("command"))?)?;
+    if let Some(env) = environment {
+        crate::nix::wrap(dir, &env, &mut args);
+    }
     let state = dir.join("compute/jobs/task");
     let mut command = if interval == 0 {
         if dir.join("started").exists() {

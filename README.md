@@ -101,7 +101,7 @@ before resubmitting. Completed job directories remain until manually removed.
 
 ```sh
 compute nodes
-compute submit --host auto --cpus 4 --memory 8G --threads 4 -- ./simulate
+compute submit --host auto --cpus 4 --memory 8G --threads 4 --input . -- ./simulate
 compute submit --host auto --gpu --vram 6G --input . -- python train.py
 ```
 
@@ -244,6 +244,41 @@ queue, run only trusted commands. experiments/cuda records the reasoning.
 - Established TCP connections and files in the service's private /tmp do
   not survive a restore.
 - Paired working-tree snapshots apply only to DMTCP jobs.
+
+## Nix environments
+
+Choose one environment per job. Pass `--input` separately for working files.
+
+```sh
+compute submit --host auto --devshell . --cpus 8 --memory 16G \
+  --checkpoint auto --input . -- python experiment.py
+compute submit --flake .#simulation -- --iterations 100000
+compute submit --package nixpkgs#sage --input . -- sage calculation.sage
+```
+
+- `--flake` builds a package and runs its sole executable or the one
+  matching the attribute after `#`. Use `--package` for ambiguous names.
+  Flakes exposing only apps aren't supported. Keep the `--` even for zero arguments.
+- `--package` prepends the built output's bin directory to PATH.
+- `--devshell` resolves a Nix development shell profile locally. The worker
+  generates its activation script offline during submission. Bash loads it
+  in the job directory at launch, including its shell hook, then executes
+  your command. Use shells you trust with noninteractive hooks.
+
+The client builds for its own system, so choose a compatible worker.
+It uses `nix copy` over ssh-ng with the same SSH alias before staging
+inputs, and keeps its temporary root until submission returns. The worker
+must have Nix, nix-store and Bash available and accept the closure under
+its store trust policy. For local builds, sign missing
+paths with a key trusted by the worker before submission. Unsigned outputs
+can be rejected even when SSH login succeeds. Compute
+doesn't change this policy or configure signing. A failed copy stops
+submission. The worker roots the output or profile until the job finishes.
+Store transfer covers Nix references, so include other files with `--input`.
+Flake evaluation follows Nix's usual source filtering. Untracked files in
+a Git checkout can be staged as inputs while absent from the flake build.
+The packaged client includes Bash from the same nixpkgs as DMTCP. Keep
+your workload's glibc compatible as well, especially for development shells.
 
 ## Store paths and garbage collection
 

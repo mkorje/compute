@@ -78,6 +78,7 @@
               --set COMPUTE_CUDA_HELPER ${cudaHelper} \
               --prefix PATH : ${
                 pkgs.lib.makeBinPath [
+                  pkgs.bash
                   pkgs.coreutils
                   pkgs.dmtcp
                   pkgs.gzip
