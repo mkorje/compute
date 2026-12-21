@@ -13,6 +13,11 @@ let
   queueDir = "/var/lib/compute-queue";
   workerConfig = {
     Slice = "batch.slice";
+    RuntimeDirectory = "compute/%N";
+    RuntimeDirectoryMode = "0700";
+    Environment = [ "COMPUTE_RUNTIME=/run/compute/%N" ];
+    ExecStop = "${lib.getExe' cfg.package "compute"} checkpoint-active";
+    TimeoutStopSec = 75;
     Nice = 19;
     IOSchedulingClass = "idle";
     PrivateDevices = true;
@@ -179,7 +184,7 @@ in
             ReadWritePaths = [ queueDir ];
             ProtectHome = "read-only";
             ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
-            Environment = "PATH=/run/current-system/sw/bin";
+            Environment = workerConfig.Environment ++ [ "PATH=/run/current-system/sw/bin" ];
           };
         };
       };

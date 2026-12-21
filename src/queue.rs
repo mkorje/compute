@@ -180,6 +180,9 @@ pub fn drain() -> Result<()> {
             return Ok(());
         }
         for id in batch {
+            if crate::shutdown::stopping() {
+                return Ok(());
+            }
             let dir = root.join(&id);
             if !dir.join("result").exists() {
                 let result = execute(&dir).unwrap_or_else(|err| format!("failed ({err})"));

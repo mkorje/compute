@@ -15,7 +15,9 @@ After a checkpoint finishes, interrupt the job with Ctrl+C and run
 `nix run . -- local resume demo` on the same machine. The original working
 directory, dependencies and input files must still exist. Checkpoints live
 under `$XDG_STATE_HOME/compute/jobs` (default `~/.local/state/compute/jobs`).
-Keep that directory persistent. Completed jobs retain their images until
+Keep that directory persistent. DMTCP loads libraries into the program, so
+use compatible glibc builds. Prefer building jobs with the worker's nixpkgs
+revision. For incompatible programs, queued jobs support `--no-checkpoint`. Completed jobs retain their images until
 you remove the job directory.
 
 Use disposable or replay-safe outputs. A restore can repeat writes, and
@@ -54,8 +56,9 @@ the compute account outside home directories.
 On service start an existing job resumes from its last complete image.
 A completed job is skipped. If interrupted before the first image, recovery
 fails visibly and a fresh name is needed to start over. Boot recovery requires
-compatible binaries and a persistent working directory. There is no final
-checkpoint on shutdown. The example limits apply to all jobs combined.
+compatible binaries and a persistent working directory. On planned service stops, systemd requests a final checkpoint and waits
+up to 60 seconds for a new image, within a 75-second stop timeout.
+Abrupt power loss can only recover a previously saved checkpoint. The example limits apply to all jobs combined.
 
 ## Persistent queue
 

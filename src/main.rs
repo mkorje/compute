@@ -1,5 +1,6 @@
 mod client;
 mod queue;
+mod shutdown;
 mod transfer;
 mod wake;
 
@@ -54,6 +55,10 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         println!("{HELP}");
         return Ok(ExitCode::SUCCESS);
     }
+    if first == "checkpoint-active" {
+        shutdown::checkpoint()?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if first == "queue-drain" {
         queue::drain()?;
         return Ok(ExitCode::SUCCESS);
@@ -101,13 +106,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 env::current_dir()?.as_os_str().as_encoded_bytes(),
             )?;
             command
-                .args([
-                    "dmtcp_launch",
-                    "--new-coordinator",
-                    "--coord-port",
-                    "0",
-                    "--interval",
-                ])
+                .args(["dmtcp_launch", "--new-coordinator", "--coord-port", "0"])
+                .args(shutdown::register(&dir)?)
+                .arg("--interval")
                 .arg(interval.to_string())
                 .arg("--ckptdir")
                 .arg(&dir)
@@ -133,13 +134,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             let cwd = OsString::from_vec(fs::read(dir.join("cwd"))?);
             command
                 .current_dir(cwd)
-                .args([
-                    "dmtcp_restart",
-                    "--new-coordinator",
-                    "--coord-port",
-                    "0",
-                    "--interval",
-                ])
+                .args(["dmtcp_restart", "--new-coordinator", "--coord-port", "0"])
+                .args(shutdown::register(&dir)?)
+                .arg("--interval")
                 .arg(fs::read_to_string(dir.join("interval"))?)
                 .arg("--ckptdir")
                 .arg(&dir)
@@ -148,7 +145,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         _ => return Err(HELP.into()),
     }
     eprintln!("Job directory: {}", dir.display());
-    let status = command.status()?;
+    let status = command.status();
+    shutdown::unregister();
+    let status = status?;
     if status.success() {
         File::create(dir.join("finished"))?;
     }
