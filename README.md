@@ -90,7 +90,10 @@ holds relative outputs. The service sees the home directory read-only.
 Standard input is closed. Logs combine stdout and stderr.
 
 A systemd path unit activates the worker when jobs arrive and after boot.
-It runs one queued job at a time. Checkpointing defaults to once an hour.
+It runs one queued job at a time. While jobs are pending, the path unit
+restarts a stopped worker. To pause the queue, stop both units with
+`systemctl stop compute-queue.path compute-queue.service`. Start the
+path unit to resume. Checkpointing defaults to once an hour.
 An interruption before the first checkpoint can leave the job failed.
 `--no-checkpoint` runs without DMTCP and marks interrupted commands instead
 of replaying them. If SSH disconnects before an ID comes back, check status
@@ -195,3 +198,6 @@ configure SSH access, DNS or network routes.
 
 Use `nix develop` or review `.envrc` and run `direnv allow`. Run
 `cargo clippy --offline -- -D warnings` and `nix flake check` before committing.
+The flake check boots a NixOS VM and needs KVM. It covers queue activation,
+planned stops, a failed snapshot, simulated power loss and a planned reboot.
+Run it alone with `nix build -L .#checks.x86_64-linux.vm`.

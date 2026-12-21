@@ -16,9 +16,15 @@
     {
       homeManagerModules.default = import ./nix/home-manager.nix { compute = self; };
       nixosModules.default = import ./nix/nixos.nix { compute = self; };
-      checks.${system}.module = import ./nix/check.nix {
-        inherit nixpkgs system;
-        module = self.nixosModules.default;
+      checks.${system} = {
+        module = import ./nix/check.nix {
+          inherit nixpkgs system;
+          module = self.nixosModules.default;
+        };
+        vm = import ./nix/vm-test.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+        };
       };
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
         pname = "compute";

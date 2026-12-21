@@ -1,0 +1,180 @@
+{ pkgs, module }:
+let
+  python = pkgs.lib.getExe pkgs.python3;
+  # Appends consecutive integers until released. Pairing an image with the
+  # wrong working tree leaves a gap or a duplicate line.
+  queued = pkgs.writeText "queued.py" ''
+    import os, sys, time
+    i = 0
+    while not os.path.exists(sys.argv[1]):
+        with open("numbers", "a") as output:
+            print(i, file=output)
+        i += 1
+        time.sleep(0.1)
+  '';
+  # A restored image continues inside the loop, so only fresh starts append.
+  # Declared jobs have no file rollback, so the job syncs its own output.
+  declared = pkgs.writeText "declared.py" ''
+    import os, time
+    with open("starts", "a") as output:
+        print("start", file=output)
+        output.flush()
+        os.fsync(output.fileno())
+    while not os.path.exists("release"):
+        time.sleep(0.2)
+  '';
+in
+pkgs.testers.runNixOSTest {
+  name = "compute";
+  nodes.worker = {
+    imports = [ module ];
+    virtualisation = {
+      memorySize = 2048;
+      cores = 2;
+      emptyDiskImages = [ 512 ];
+      # Paired snapshots need reflinks, which the default ext4 root lacks.
+      fileSystems."/var/lib/compute-queue" = {
+        device = "/dev/vdb";
+        fsType = "btrfs";
+        autoFormat = true;
+      };
+    };
+    services.journald.settings.Journal.Storage = "persistent";
+    users.users.tester.isNormalUser = true;
+    services.compute = {
+      enable = true;
+      queue.user = "tester";
+      queue.snapshotWork = true;
+      jobs.demo.command = [
+        python
+        "${declared}"
+      ];
+      jobs.manual = {
+        startAtBoot = false;
+        command = [ "${pkgs.coreutils}/bin/true" ];
+      };
+    };
+  };
+
+  testScript = ''
+    queue = "/var/lib/compute-queue"
+    release = f"{queue}/release"
+    demo = "/var/lib/compute-demo"
+
+
+    def lines():
+        return int(worker.succeed(f"wc -l < {numbers}"))
+
+
+    def wait_for_lines(minimum):
+        try:
+            worker.wait_until_succeeds(f"test $(wc -l < {numbers}) -ge {minimum}", timeout=120)
+        except Exception:
+            print(worker.execute(f"cat {job}/result; cat {job}/log")[1])
+            raise
+        return lines()
+
+
+    def pair():
+        return worker.succeed(
+            f"readlink {task}/current && stat -L -c %i {task}/current/image.dmtcp"
+        )
+
+
+    def stopped_cleanly(unit):
+        # A failed ExecStop leaves Result=exit-code even though the unit stops.
+        result = worker.succeed(f"systemctl show -P Result {unit}").strip()
+        t.assertEqual(result, "success", worker.succeed(f"journalctl -o cat -u {unit}"))
+
+
+    start_all()
+    worker.wait_for_unit("multi-user.target")
+
+    with subtest("declared jobs start at boot and the queue waits for work"):
+        worker.succeed(f"findmnt -no FSTYPE {queue} | grep -qx btrfs")
+        worker.wait_for_unit("compute-demo.service")
+        worker.wait_until_succeeds(f"test -s {demo}/starts")
+        worker.require_unit_state("compute-manual.service", "inactive")
+        worker.require_unit_state("compute-queue.path", "active")
+        worker.require_unit_state("compute-queue.service", "inactive")
+
+    with subtest("a submission activates the queue"):
+        job_id = worker.succeed(
+            f"runuser -u tester -- compute submit --interval 2 -- ${python} ${queued} {release}"
+        ).strip()
+        job = f"{queue}/{job_id}"
+        task = f"{job}/compute/jobs/task"
+        numbers = f"{job}/work/numbers"
+        worker.wait_for_unit("compute-queue.service")
+        worker.wait_until_succeeds(f"test -L {task}/current", timeout=60)
+        count = wait_for_lines(20)
+
+    with subtest("planned stops publish a fresh pair and roll back later writes"):
+        for marker in ["extra0", "extra1"]:
+            before = pair()
+            # The path unit restarts the service while work is pending.
+            worker.succeed("systemctl stop compute-queue.path compute-queue.service")
+            stopped_cleanly("compute-queue.service")
+            t.assertNotEqual(pair(), before)
+            count = lines()
+            worker.succeed(f"echo stale >> {numbers}", f"touch {job}/work/{marker}")
+            worker.succeed("systemctl start compute-queue.path")
+            worker.wait_for_unit("compute-queue.service")
+            worker.wait_until_succeeds(f"test -e {task}/interrupted/{marker}", timeout=60)
+            worker.succeed(f"test ! -e {job}/work/{marker}")
+            count = wait_for_lines(count + 20)
+
+    with subtest("a planned stop checkpoints a declared job"):
+        worker.succeed("systemctl stop compute-demo.service")
+        stopped_cleanly("compute-demo.service")
+        worker.succeed(f"ls {demo}/compute/jobs/demo/*.dmtcp")
+        worker.succeed("systemctl start compute-demo.service")
+        worker.wait_for_unit("compute-demo.service")
+
+    with subtest("a failed snapshot keeps the previous pair"):
+        # The queue user cannot read this file, so cloning the tree fails.
+        worker.succeed(f"install -m 000 /dev/null {job}/work/blocker")
+        worker.wait_until_succeeds(f"grep -q 'could not save snapshot' {job}/log", timeout=60)
+        kept = pair()
+        worker.wait_until_succeeds(
+            f"test $(grep -c 'could not save snapshot' {job}/log) -ge 2", timeout=60
+        )
+        t.assertEqual(pair(), kept)
+        worker.succeed(f"grep -q 'no confirmed filesystem snapshot' {job}/log")
+        count = lines()
+
+    with subtest("power loss recovers from the last complete pair"):
+        worker.crash()
+        worker.start()
+        worker.wait_for_unit("compute-queue.service")
+        worker.wait_until_succeeds(f"test -e {task}/interrupted/blocker", timeout=60)
+        worker.succeed(f"test ! -e {job}/work/blocker")
+        count = wait_for_lines(count + 20)
+        worker.wait_for_unit("compute-demo.service")
+
+    with subtest("a planned shutdown checkpoints every worker"):
+        worker.shutdown()
+        worker.start()
+        worker.wait_for_unit("multi-user.target")
+        for unit in ["compute-queue.service", "compute-demo.service"]:
+            journal = worker.succeed(f"journalctl -b -1 -o cat -u {unit}")
+            t.assertIn("Deactivated successfully", journal)
+            t.assertNotIn("Failed with result", journal)
+        worker.wait_for_unit("compute-queue.service")
+        worker.wait_for_unit("compute-demo.service")
+        count = wait_for_lines(count + 20)
+
+    with subtest("released jobs complete with consistent output"):
+        worker.succeed(f"touch {release} {demo}/release")
+        worker.wait_until_succeeds(f"grep -qx completed {job}/result", timeout=60)
+        worker.wait_until_fails("systemctl is-active compute-queue.service")
+        output = worker.succeed(f"cat {numbers}").split()
+        t.assertGreaterEqual(len(output), count)
+        t.assertEqual(output, [str(i) for i in range(len(output))])
+        worker.fail(f"find {job}/work -name 'extra*' -o -name blocker | grep .")
+        t.assertIn(f"{job_id}  completed", worker.succeed("runuser -u tester -- compute status"))
+        worker.wait_until_succeeds(f"test -e {demo}/compute/jobs/demo/finished", timeout=60)
+        t.assertEqual(worker.succeed(f"cat {demo}/starts"), "start\n")
+        worker.require_unit_state("compute-demo.service", "active")
+  '';
+}

@@ -20,9 +20,11 @@ practical and ordinary commands such as `compute status` over SSH.
   watches pending links. Publish results before unlinking. Keep uncheckpointed
   jobs from replaying after an interruption. The queue runs trusted commands
   as the configured login user.
-- src/main.rs launches or resumes single-process DMTCP jobs. src/shutdown.rs
-  requests a fresh image before planned stops. DMTCP can acknowledge a
-  checkpoint before the writer finishes. Wait for publication.
+- src/main.rs launches or resumes single-process DMTCP jobs. DMTCP syncs
+  compressed images, but compute must sync its own job metadata before
+  launch. src/shutdown.rs requests a fresh image before planned stops.
+  DMTCP can acknowledge a checkpoint before the writer finishes. Wait for
+  publication. It refuses requests during a periodic checkpoint, so retry.
 - src/hook.c and src/snapshot.rs implement opt-in paired working-tree recovery
   using a DMTCP RESUME hook, Unix socket and reflink copies. Only managed
   work directories may be rolled back. Preserve the last complete pair on
@@ -51,9 +53,13 @@ python3 tests/recovery.py ./result/bin/compute
 
 The last test needs a short reflink-capable temporary path, a compatible
 Python runtime and local DMTCP sockets. It simulates two interruptions in
-an isolated queue. The flake check builds generated units and the package.
-It does not boot a VM. Nix may warn about the custom homeManagerModules
-output. Evaluate Home Manager separately with the sibling dotfiles input.
+an isolated queue. The flake check builds generated units and the package,
+then boots nix/vm-test.nix with KVM. That test puts the queue on Btrfs and
+covers path activation, planned stops, a declared job, a failed snapshot,
+a forced crash and a planned reboot. Run it alone with
+`nix build -L .#checks.x86_64-linux.vm`. Nix may warn about the custom
+homeManagerModules output. Evaluate Home Manager separately with the
+sibling dotfiles input.
 
 ## Host context and follow-up
 
@@ -67,13 +73,17 @@ output. Evaluate Home Manager separately with the sibling dotfiles input.
   Verify connectivity and SSH aliases before assuming access.
 - Both main workers use impermanence. Persist /var/lib/compute-queue with
   mode 0700 and the correct user, plus any declared job state directories.
-  The transfer tests used real rsync with a stand-in for SSH. Live SSH,
-  actual systemd stop/start and reboots remain unverified.
-- Next, validate worker activation and shutdown in an isolated NixOS test,
-  including recovery after one failed snapshot and repeated interruptions.
-  Consider Nix GC roots for active jobs, cancellation, machine selection,
-  and later optional CUDA/CRIU experiments. GPU recovery is unimplemented.
-  Coordinate any real suspend, reboot or deployment with the user.
+  The transfer tests used real rsync with a stand-in for SSH. Live SSH and
+  the real hosts remain unverified. The VM test covers systemd stops,
+  crashes and reboots on a single machine.
+- While jobs are pending, compute-queue.path restarts a stopped worker.
+  Stop the path unit first to pause the queue.
+- Next, consider Nix GC roots for active jobs, cancellation, a pause
+  command, machine selection, and later optional CUDA/CRIU experiments.
+  GPU recovery is unimplemented. Coordinate any real suspend, reboot or
+  deployment with the user.
 
-At handoff, commit 9e3fa42 passed Clippy, Cargo tests, nix flake check and
-the packaged recovery test with two forced worker interruptions on Btrfs.
+At handoff, the commit adding nix/vm-test.nix passed Clippy, Cargo tests,
+nix flake check including the VM test, and the packaged recovery test on
+Btrfs. The VM test found unsynced job metadata after a crash and refused
+stop checkpoints during a periodic checkpoint. Both are fixed.
