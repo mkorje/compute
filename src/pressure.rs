@@ -1,5 +1,6 @@
 //! A separate, unprivileged monitor owns a volatile pause request. Manual
 //! pauses live in the queue and survive both monitor restarts and reboots.
+mod gpu;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -326,6 +327,7 @@ pub fn monitor() -> io::Result<()> {
     let dir = Path::new(DIRECTORY);
     let mut policy = Policy::default();
     let mut activity = Activity::default();
+    let mut gpu = gpu::Monitor::default();
     let mut previous = String::new();
     let mut last_action = None;
     loop {
@@ -335,7 +337,12 @@ pub fn monitor() -> io::Result<()> {
             previous = mode.clone();
         }
         let s = sample(&mut activity, &mode, &names);
-        let response = policy.update(Instant::now(), decide(&s, &limits, &mode), cooldown);
+        let reading = gpu.poll(&mode);
+        let mut decision = decide(&s, &limits, &mode);
+        if reading.response.0 > decision.0 {
+            decision = reading.response;
+        }
+        let response = policy.update(Instant::now(), decision, cooldown);
         let Response(level, reason) = response;
         let action = match level {
             Level::Hold => "hold",
@@ -354,6 +361,7 @@ pub fn monitor() -> io::Result<()> {
             metric(s.temp),
             metric(s.available)
         );
+        let summary = summary + &reading.summary;
         queue::publish(dir, "state", summary.as_bytes())?;
         if last_action != Some((level, reason, quota)) {
             eprintln!("compute: {summary}");

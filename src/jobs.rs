@@ -154,16 +154,16 @@ impl<'a> Usage<'a> {
                 if !force && let Err(error) = g.refresh() {
                     eprintln!("compute: cannot update CPU quota: {error}");
                 }
-                let cpu = read(&g.0, "cpu.stat")
+                let cpu = read(&g.path, "cpu.stat")
                     .lines()
                     .find_map(|l| l.strip_prefix("usage_usec ")?.parse::<u64>().ok())
                     .unwrap_or(0);
                 put(self.dir, "cpu_us", self.cpu + cpu);
-                put(self.dir, "memory_bytes", number(&g.0, "memory.current"));
+                put(self.dir, "memory_bytes", number(&g.path, "memory.current"));
                 put(
                     self.dir,
                     "peak_bytes",
-                    number(&g.0, "memory.peak").max(number(self.dir, "peak_bytes")),
+                    number(&g.path, "memory.peak").max(number(self.dir, "peak_bytes")),
                 );
             }
         }
@@ -191,14 +191,19 @@ fn quote(s: &str) -> String {
     out
 }
 
-pub fn state(dir: &Path) -> String {
+pub fn state(dir: &Path, gpu: bool) -> String {
     if dir.join("result").exists() {
         return read(dir, "result");
     }
     if dir.join("cancel").exists() {
         return "cancelling".into();
     }
-    if dir.join("paused").exists() || queue::paused(&queue::root()) {
+    if dir.join("paused").exists()
+        || queue::paused(&queue::root())
+        || (gpu
+            && !dir.join("route").exists()
+            && crate::pressure::pause().as_deref() == Some(b"--gpu"))
+    {
         return "paused".into();
     }
     if dir.join("route").exists() {
@@ -250,7 +255,7 @@ pub fn inspect(id: &str, json: bool) -> Result<()> {
         ("id", quote(id)),
         ("name", quote(&meta.name)),
         ("description", quote(&meta.description)),
-        ("status", quote(&state(&d))),
+        ("status", quote(&state(&d, job.request.gpu))),
         ("priority", quote(&read(&d, "priority"))),
         (
             "checkpoint",
@@ -409,7 +414,10 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
         "priority" => publish(&d, "priority", extra.ok_or("missing priority")?.as_bytes())?,
         "checkpoint" => {
             let job = queue::decode(&fs::read(d.join("command"))?)?;
-            if job.interval == 0 || !d.join("started").exists() || state(&d) == "paused" {
+            if job.interval == 0
+                || !d.join("started").exists()
+                || state(&d, job.request.gpu) == "paused"
+            {
                 return Err("expected a running checkpointable job".into());
             }
             publish(&d, "checkpoint", b"")?;

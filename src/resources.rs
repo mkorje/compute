@@ -33,21 +33,25 @@ pub fn size(value: &str) -> Result<u64> {
 
 /// A worker owns one delegated service subtree. Move the child before exec
 /// so allocations from the workload, its helpers and restored tasks count.
-pub struct Budget(pub std::path::PathBuf, u64, std::cell::Cell<u64>);
+pub struct Budget {
+    pub path: std::path::PathBuf,
+    cpus: u64,
+    applied: std::cell::Cell<u64>,
+}
 
 impl Budget {
     pub fn refresh(&self) -> io::Result<()> {
         let percent = crate::pressure::quota().clamp(1, 100);
-        if self.2.get() == percent {
+        if self.applied.get() == percent {
             return Ok(());
         }
         let quota = if percent == 100 {
             "max 100000".into()
         } else {
-            format!("{} 100000", self.1 * percent * 1000)
+            format!("{} 100000", self.cpus * percent * 1000)
         };
-        fs::write(self.0.join("cpu.max"), quota)?;
-        self.2.set(percent);
+        fs::write(self.path.join("cpu.max"), quota)?;
+        self.applied.set(percent);
         Ok(())
     }
     pub fn attach(cmd: &mut Command, limit: u64, cpus: usize) -> Result<Option<Self>> {
@@ -73,15 +77,19 @@ impl Budget {
         } else {
             cpus
         };
-        let budget = Self(dir, count as u64, std::cell::Cell::new(100));
+        let budget = Self {
+            path: dir,
+            cpus: count as u64,
+            applied: std::cell::Cell::new(100),
+        };
         budget.refresh()?;
         if limit != 0 {
-            fs::write(budget.0.join("memory.max"), limit.to_string())?;
-            fs::write(budget.0.join("memory.oom.group"), "1")?;
+            fs::write(budget.path.join("memory.max"), limit.to_string())?;
+            fs::write(budget.path.join("memory.oom.group"), "1")?;
         }
         let mut procs = fs::OpenOptions::new()
             .write(true)
-            .open(budget.0.join("cgroup.procs"))?;
+            .open(budget.path.join("cgroup.procs"))?;
         // SAFETY: a single write of 0 moves the calling process into this group.
         unsafe {
             cmd.pre_exec(move || procs.write_all(b"0"));
@@ -91,8 +99,8 @@ impl Budget {
 }
 impl Drop for Budget {
     fn drop(&mut self) {
-        let _ = fs::write(self.0.join("cgroup.kill"), "1");
-        let _ = fs::remove_dir(&self.0);
+        let _ = fs::write(self.path.join("cgroup.kill"), "1");
+        let _ = fs::remove_dir(&self.path);
     }
 }
 
@@ -207,6 +215,13 @@ pub fn policy(key: &str) -> Option<String> {
         })
 }
 
+fn reserve(key: &str) -> u64 {
+    policy(key)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_mul(1 << 20)
+}
+
 pub fn memory() -> u64 {
     let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let bytes = |name: &str| {
@@ -221,7 +236,7 @@ pub fn memory() -> u64 {
             .unwrap_or(0)
             * 1024
     };
-    let available = bytes("MemAvailable:");
+    let available = bytes("MemAvailable:").saturating_sub(reserve("ramReserve"));
     let limit = fs::read_to_string("/sys/fs/cgroup/batch.slice/memory.max")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -262,7 +277,8 @@ pub fn gpu() -> Option<(u64, String)> {
     if !output.status.success() {
         return None;
     }
-    best_gpu(std::str::from_utf8(&output.stdout).ok()?)
+    let (free, id) = best_gpu(std::str::from_utf8(&output.stdout).ok()?)?;
+    Some((free.checked_sub(reserve("vramReserve"))?, id))
 }
 
 fn best_gpu(csv: &str) -> Option<(u64, String)> {

@@ -109,7 +109,8 @@ compute submit --host auto --gpu --vram 6G --input . -- python train.py
 system memory and remaining batch.slice capacity. ARCH and KERNEL identify
 the host platform. ACCELERATOR shows worker policy, while VRAM depends on
 a successful probe. VRAM is free memory on
-the first NVIDIA GPU. A dash means GPU access is disabled
+the first NVIDIA GPU. Configured RAM and VRAM reserves reduce advertised
+capacity. A parked GPU slot reports no available VRAM to automatic placement. A dash means GPU access is disabled
 or nvidia-smi could not report it. Sizes use bytes or binary K, M, G, T.
 
 Automatic selection filters by requested resources and CRIU support before
@@ -248,7 +249,7 @@ manual pauses and configured temperature and memory safeguards.
 
 CPU quotas apply to each queued job's assigned logical CPUs via cgroup v2.
 A four-CPU job at 25% gets one CPU's worth of time across its four CPUs.
-Declared services are unaffected. The monitor samples roughly once a second.
+Declared services are unaffected. The monitor sleeps one second between samples. NVIDIA polling adds latency.
 `busy` measures user.slice CPU consumption as a percentage of machine
 capacity. `cpu`, `io` and `memory` are optional Linux pressure stall
 percentages (some avg10). CPU and I/O pressure in user.slice throttle at
@@ -268,6 +269,48 @@ run at reduced quota. Manual `pause --gpu` still applies queue-wide.
 Each level clears after continuous relief for `cooldown` seconds.
 Manual and automatic holds are independent. `resume` clears only the
 manual hold. The monitor is disabled by default.
+
+#### Yielding to other GPU users
+
+On a desktop already configured for GPU jobs, enable the optional reader
+for device zero. The values below illustrate thresholds for reserving
+VRAM and reacting to other applications. Tune them from `compute mode`.
+Leave GPU access and telemetry off on meness if Frigate and AI own the
+device. The reader opens NVIDIA device nodes and polling can keep a GPU
+awake.
+
+```nix
+services.compute.queue = {
+  gpu = true;
+  automatic = {
+    enable = true;
+    gpu = {
+      enable = true;
+      reserveMiB = 1024;
+      externalPercent = 75;
+      videoPercent = 15;
+    };
+  };
+};
+```
+
+The monitor reads free VRAM, GPU utilization, watts, temperature and
+encoder and decoder load with nvidia-smi. It uses pmon to count processes
+outside the GPU slot and sum their SM and video engine percentages.
+Device-wide utilization alone does not trigger a pause. A busy compute
+job contributes to that number. External activity can include the desktop
+compositor, cameras and system services. Per-process readings depend on
+driver support. A dash in pmon counts as zero for that engine.
+
+All thresholds are optional. `reserveMiB` reduces advertised VRAM and
+parks GPU work if free memory falls below the reserve. The monitor tracks
+the job's last measured footprint when parking to avoid immediately
+reclaiming released memory. This estimate cannot enforce a hardware quota.
+`maxWatts` parks GPU work. `maxTempC` checkpoints and pauses all slots.
+These and the VRAM reserve remain active in unlimited mode. Missing
+device readings trigger their configured safeguards. If pmon fails, an
+enabled external activity threshold requests a GPU pause. A CPU-only
+job can continue during GPU parking if the scheduler budgets permit it.
 
 ### Inputs and outputs
 

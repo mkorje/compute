@@ -43,6 +43,14 @@ pkgs.testers.runNixOSTest {
         automatic = {
           enable = true;
           gpuProcesses = [ "test-game" ];
+          gpu = lib.mkIf (!hardware) {
+            enable = true;
+            externalPercent = 35;
+            videoPercent = 10;
+            reserveMiB = 512;
+            maxWatts = 200;
+            maxTempC = 85;
+          };
           cooldown = 2;
         };
       };
@@ -59,7 +67,18 @@ pkgs.testers.runNixOSTest {
       "nvidia_uvm"
     ];
     environment.systemPackages = lib.optional (!hardware) (
-      pkgs.writeShellScriptBin "nvidia-smi" "echo GPU-test, 8192"
+      pkgs.writeShellScriptBin "nvidia-smi" ''
+        case "$*" in
+          pmon*)
+            echo "# gpu pid type sm mem enc dec jpg ofa fb ccpm command"
+            if test -e /run/video; then
+              echo "0 4242 C 1 - 85 - - - 400 0 camera"
+            fi
+            ;;
+          *uuid*) echo "GPU-test, 8192";;
+          *) echo "8192, 98, 90.25, 61.5, 85, 0";;
+        esac
+      ''
     );
     systemd.services.compute-gpu =
       if hardware then
@@ -92,7 +111,8 @@ pkgs.testers.runNixOSTest {
             raise
 
     with subtest("the device-restricted queue runs a counter"):
-        job_id = user("submit --gpu --criu --interval 3600 -- ${command}")
+        budget = "" if ${if hardware then "True" else "False"} else "--cpus 1 --memory 256M"
+        job_id = user(f"submit --gpu {budget} --criu --interval 3600 -- ${command}")
         job = f"{root}/{job_id}"
         task = f"{job}/compute/jobs/task"
         wait(f"grep -qx 10 {job}/log")
@@ -100,9 +120,28 @@ pkgs.testers.runNixOSTest {
         worker.succeed("test $(systemctl show -P DevicePolicy compute-gpu.service) = closed")
         worker.succeed(f"grep -Eq '^CapEff:[[:space:]]+0+$' /proc/{pid}/status")
 
+    ${lib.optionalString (!hardware) ''
+      with subtest("external video activity parks GPU jobs without blocking CPU workers"):
+          # High device-wide activity alone must not suspend our own work.
+          t.assertIn("gpu_pct=98.0", user("mode"))
+          worker.succeed("touch /run/video")
+          wait("grep -q 'reason=external-video' /run/compute-pressure/state")
+          wait(f"test -e {root}/parked-pid")
+          before = progress()
+          t.assertIn("external_video_pct=85.0", user("mode"))
+          t.assertIn("paused", user(f"inspect {job_id}"))
+          t.assertIn("vram=-", user("load"))
+          cpu = user("submit --cpus 1 --memory 32M --no-checkpoint -- true")
+          wait(f"grep -qx completed {root}/{cpu}/result")
+          t.assertEqual(progress(), before)
+          worker.succeed("rm /run/video")
+          wait(f"grep -qx {before[-1]+5} {job}/log")
+          worker.fail(f"test -e {task}/current")
+    ''}
+    prior = int(worker.succeed(f"grep -c 'suspended in memory' {job}/log || true"))
     with subtest("foreground activity parks the GPU without a disk image"):
         worker.succeed("systemd-run --unit=test-game --slice=user.slice --uid=tester ${lib.getExe pkgs.python3} ${foreground}")
-        wait(f"grep -q 'suspended in memory' {job}/log")
+        wait(f"test $(grep -c 'suspended in memory' {job}/log) -ge {prior+1}")
         worker.succeed(f"grep -q 'released GPU state' {job}/log")
         worker.fail(f"test -e {task}/current")
         ${
@@ -120,7 +159,7 @@ pkgs.testers.runNixOSTest {
         worker.succeed("systemctl stop test-game.service")
         wait(f"grep -qx {before[-1]+5} {job}/log")
         worker.succeed("systemd-run --unit=test-game --slice=user.slice --uid=tester ${lib.getExe pkgs.python3} ${foreground}")
-        wait(f"test $(grep -c 'suspended in memory' {job}/log) -ge 2")
+        wait(f"test $(grep -c 'suspended in memory' {job}/log) -ge {prior+2}")
         before = progress()
         user("pause --gpu")
         worker.succeed("systemctl stop test-game.service")
@@ -132,7 +171,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the queue captures GPU state during guest shutdown and restores after boot"):
         user("pause --gpu")
-        wait(f"test $(grep -c 'suspended in memory' {job}/log) -ge 3")
+        wait(f"test $(grep -c 'suspended in memory' {job}/log) -ge {prior+3}")
         boot = worker.succeed("cat /proc/sys/kernel/random/boot_id")
         worker.shutdown()
         worker.start()

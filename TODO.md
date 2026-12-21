@@ -178,11 +178,14 @@ Real hardware wake, SSH credentials and live deployment are outstanding.
 ## 6. Power-aware computing · high
 
 - [ ] Restrict laptop work to AC power or suspend below a battery threshold.
-- [ ] Monitor temperature, limit CPU power and suspend at critical temperatures.
+- [x] Monitor CPU and GPU temperature and pause at configured thresholds.
+- [ ] Add hardware CPU power limits. The current quiet profile limits CPU time.
 - [x] Send a Wake-on-LAN packet through a configured relay.
-- [ ] Verify a real wake cycle and integrate automatic wake with submission.
+- [x] Integrate automatic wake with submission.
+- [ ] Verify a real wake cycle.
 - [ ] Track who woke a machine. Only return it to sleep after remote work if compute woke it and nobody has started using it.
-- [ ] Offer idle-only execution and overnight scheduling windows.
+- [x] Offer idle-only execution based on the local seat's logind idle hint.
+- [ ] Add overnight scheduling windows.
 
 ## 7. Checkpointing and recovery · medium–high
 
@@ -203,7 +206,7 @@ Real hardware wake, SSH credentials and live deployment are outstanding.
 - [x] Sample Linux pressure metrics and respond to configured foreground process names.
 - [x] Release supported CUDA contexts into host memory on a GPU pause.
 - [x] Introduce graduated responses and performance profiles.
-- [ ] Monitor free VRAM, GPU load, power, temperatures, external GPU processes and encoder/decoder activity.
+- [x] Monitor free VRAM, GPU load, power, temperatures, external GPU processes and encoder/decoder activity.
 
 | Foreground activity | Intended response |
 |---|---|
@@ -215,7 +218,7 @@ Real hardware wake, SSH credentials and live deployment are outstanding.
 | Memory pressure | Checkpoint and evict |
 | Critical temperature | Suspend work |
 
-Proposed `compute mode` choices are `unlimited`, `background`, `quiet`, `idle-only` and `disabled`.
+Implemented `compute mode` choices are `unlimited`, `background`, `quiet`, `idle-only` and `disabled`.
 
 ## 9. Notifications and desktop integration · medium
 

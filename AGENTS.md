@@ -78,6 +78,15 @@ practical and ordinary commands such as `compute status` over SSH.
   and offline activation were verified in VMs only. No deployment or
   key provisioning on real hosts has been performed.
 
+- src/pressure.rs samples demand, handles persistent mode overrides and
+  writes an atomic state file in /run/compute-pressure. The worker reads
+  it to adjust workload cpu.max and distinguish full holds from GPU-only
+  auto pauses. Keep manual pauses independent. Missing or stale readings
+  from an enabled monitor cause a hold. src/pressure/gpu.rs reads device
+  zero and uses the workload cgroup to exclude our own tasks from pmon.
+  The collector was sampled on auseklis. The full control loop with
+  simulated encoder pressure is tested in nix/gpu-test.nix.
+
 ## Development and verification
 
 Use `nix develop` or the existing direnv setup. Keep nixos-unstable locked.

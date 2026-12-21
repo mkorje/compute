@@ -806,34 +806,17 @@ pub fn status(name: Option<&str>) -> Result<()> {
     };
     for id in jobs {
         let dir = root.join(&id);
-        let gpu_hold = crate::pressure::pause().as_deref() == Some(b"--gpu")
-            && fs::read(dir.join("command"))
-                .ok()
-                .and_then(|d| decode(&d).ok())
-                .is_some_and(|s| s.request.gpu);
-        let result = if dir.join("result").exists() {
-            fs::read_to_string(dir.join("result"))?
-        } else if dir.join("route").exists() {
-            crate::jobs::state(&dir)
-        } else if root.join("pending").join(&id).exists() {
-            if dir.join("cancel").exists() {
-                "cancelling"
-            } else if dir.join("paused").exists() {
-                "paused"
-            } else if !dir.join("started").exists() {
-                "queued"
-            } else if paused || gpu_hold {
-                "paused"
-            } else {
-                "running / recovering"
+        if !dir.join("result").exists()
+            && !dir.join("route").exists()
+            && !root.join("pending").join(&id).exists()
+        {
+            if name.is_some() {
+                return Err("unknown job".into());
             }
-            .into()
-        } else if name.is_some() {
-            return Err("unknown job".into());
-        } else {
             continue;
-        };
+        }
         let command = decode(&fs::read(dir.join("command"))?)?;
+        let result = crate::jobs::state(&dir, command.request.gpu);
         let label = if command.meta.name.is_empty() {
             format!("{:?}", command.args[0])
         } else {

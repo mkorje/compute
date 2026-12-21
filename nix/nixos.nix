@@ -11,6 +11,14 @@ let
   queueUser = cfg.queue.user;
   hasQueue = queueUser != null;
   policy = cfg.queue.automatic;
+  gpuMonitor = policy.gpu.enable;
+  gpuLimit =
+    description:
+    mkOption {
+      type = types.nullOr types.ints.positive;
+      default = null;
+      inherit description;
+    };
   pressureLimit =
     resource:
     mkOption {
@@ -171,6 +179,14 @@ in
       cpu = pressureLimit "user.slice CPU";
       io = pressureLimit "user.slice I/O";
       memory = pressureLimit "system memory";
+      gpu = {
+        enable = lib.mkEnableOption "NVIDIA device zero telemetry and foreground GPU detection";
+        externalPercent = gpuLimit "Park queued GPU work at this combined external SM utilisation percentage.";
+        videoPercent = gpuLimit "Park queued GPU work at this combined external encoder and decoder utilisation percentage.";
+        reserveMiB = gpuLimit "Leave this much free VRAM for other applications.";
+        maxWatts = gpuLimit "Park the GPU workload at this measured device power draw.";
+        maxTempC = gpuLimit "Checkpoint and pause the queue at this measured GPU temperature.";
+      };
       gpuProcesses = mkOption {
         type = types.listOf (types.strMatching "[a-zA-Z0-9._+-]{1,15}");
         default = [ ];
@@ -230,6 +246,22 @@ in
       };
     assertions = [
       {
+        assertion = !gpuMonitor || (policy.enable && cfg.queue.gpu);
+        message = "GPU telemetry requires queue.automatic.enable and queue.gpu.";
+      }
+      {
+        assertion =
+          gpuMonitor
+          || lib.all (v: v == null) [
+            policy.gpu.externalPercent
+            policy.gpu.videoPercent
+            policy.gpu.reserveMiB
+            policy.gpu.maxWatts
+            policy.gpu.maxTempC
+          ];
+        message = "Enable queue.automatic.gpu.enable before setting GPU thresholds.";
+      }
+      {
         assertion =
           cfg.scheduler.workers == [ ]
           || (hasQueue && lib.all (n: n != "auto" && n != "all") cfg.scheduler.workers);
@@ -263,6 +295,8 @@ in
         text = lib.concatStringsSep " " cfg.scheduler.workers;
       };
       "compute/capacity".text = ''
+        vramReserve=${toString policy.gpu.reserveMiB}
+        ramReserve=${lib.optionalString policy.enable (toString policy.reserveMemoryMiB)}
         automatic=${if policy.enable then "1" else "0"}
         mode=${policy.mode}
         gpu=${if cfg.queue.gpu then "1" else "0"}
@@ -348,10 +382,21 @@ in
           description = "Pause compute jobs for foreground workloads";
           wantedBy = [ "multi-user.target" ];
           before = map (name: "${name}.service") slots;
-          path = [ config.systemd.package ];
+          path = [
+            config.systemd.package
+            pkgs.coreutils
+          ];
           environment = {
             COMPUTE_COOLDOWN = toString policy.cooldown;
             COMPUTE_BUSY = toString policy.busy;
+          }
+          // lib.optionalAttrs gpuMonitor { COMPUTE_GPU_MONITOR = "1"; }
+          // lib.filterAttrs (_: value: value != "") {
+            COMPUTE_GPU_TEMP = toString policy.gpu.maxTempC;
+            COMPUTE_GPU_POWER = toString policy.gpu.maxWatts;
+            COMPUTE_VRAM_MIB = toString policy.gpu.reserveMiB;
+            COMPUTE_EXTERNAL_GPU = toString policy.gpu.externalPercent;
+            COMPUTE_EXTERNAL_VIDEO = toString policy.gpu.videoPercent;
           }
           // lib.optionalAttrs (policy.maxCpuTempC != null) {
             COMPUTE_CPU_TEMP = toString policy.maxCpuTempC;
@@ -369,7 +414,12 @@ in
             ExecStart = "${lib.getExe' cfg.package "compute"} monitor-pressure ${lib.escapeShellArgs policy.gpuProcesses}";
             Restart = "on-failure";
             NoNewPrivileges = true;
-            PrivateDevices = true;
+            PrivateDevices = !gpuMonitor;
+            DevicePolicy = "closed";
+            DeviceAllow = lib.optionals gpuMonitor [
+              "/dev/nvidia0 rw"
+              "/dev/nvidiactl rw"
+            ];
             ProtectSystem = "strict";
             ProtectHome = true;
           };
