@@ -1,4 +1,4 @@
-"""Can DMTCP checkpoint and restart a CUDA process?
+r"""Can DMTCP or CRIU checkpoint and restart a CUDA process?
 
 control   DMTCP checkpoints the running counter, then restarts it.
 in-place  The driver first moves GPU state into host memory and releases
@@ -6,13 +6,29 @@ in-place  The driver first moves GPU state into host memory and releases
 restart   As in-place, but everything is killed and DMTCP restarts the
           image. A toggle joined to the restarted computation then asks
           the driver to restore the GPU state under the original PID.
+criu      The driver suspends the counter. CRIU dumps and kills it, then
+          restores it under the same PID, and the driver resumes it.
 
 A run passes only if the counter verifies its device memory at every
 step, prints each step exactly once and exits successfully.
 
-Usage: python3 run.py BUILD_DIR [STEPS]
+Usage: python3 run.py BUILD_DIR [STEPS] [ARM...]
+
+The default arms need no privileges. The criu arm needs the ambient
+capabilities CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE, which it passes to
+CRIU alone. The counter and toggle get none, and the restore runs without
+CAP_SYS_PTRACE, so a tampered image cannot hand that to the job. Grant them
+to a transient unit that runs as you:
+
+  nix build .#cuda-experiment --out-link result-cuda
+  sudo systemd-run --uid="$USER" --pipe --wait --collect --same-dir \
+    -p NoNewPrivileges=yes \
+    -p AmbientCapabilities="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE" \
+    -p CapabilityBoundingSet="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE" \
+    "$PWD/result-cuda/bin/cuda-experiment" 100 criu
 """
 
+import ctypes
 import os
 import shutil
 import signal
@@ -25,6 +41,28 @@ from pathlib import Path
 # DMTCP's dlopen wrapper searches its own RUNPATH, not the program's.
 DRIVER = os.environ.get("CUDA_DRIVER_LIB", "/run/opengl-driver/lib")
 ENV = dict(os.environ, LD_LIBRARY_PATH=DRIVER)
+
+LIBC = ctypes.CDLL(None, use_errno=True)
+PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, PR_CAP_AMBIENT_CLEAR_ALL = 47, 3, 4
+CAP_SYS_PTRACE, CAP_CHECKPOINT_RESTORE = 19, 40
+CRIU_CAPS = (1 << CAP_SYS_PTRACE) | (1 << CAP_CHECKPOINT_RESTORE)
+
+
+def without(*caps):
+    """Drop CAPS, or every capability, from the ambient set before exec."""
+    def drop():
+        if not caps:
+            LIBC.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)
+        for cap in caps:
+            LIBC.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, cap, 0, 0)
+    return drop
+
+
+def capabilities(pid="self", kind="CapEff"):
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith(f"{kind}:"):
+            return int(line.split()[1], 16)
+    raise RuntimeError(f"no {kind} for {pid}")
 
 
 def find_counter(session):
@@ -60,7 +98,9 @@ def toggle(build, action, pid, join=None):
     command = [build / "toggle", action, str(pid)]
     if join:
         command = ["dmtcp_launch", "--join-coordinator", "--coord-port", join, *command]
-    result = subprocess.run(command, capture_output=True, text=True, env=ENV, timeout=60)
+    result = subprocess.run(
+        command, capture_output=True, text=True, env=ENV, timeout=60, preexec_fn=without()
+    )
     if result.returncode != 0:
         detail = result.stderr.strip().splitlines() or [f"exit {result.returncode}"]
         raise RuntimeError(detail[-1])
@@ -148,14 +188,100 @@ def run_arm(build, steps, name):
     return report
 
 
+def criu(work, action, *args, drop=()):
+    log = work / f"{action}.log"
+    command = ["criu", action, "--unprivileged", "--images-dir", work / "images",
+               "--work-dir", work, "--log-file", log.name, "-v4",
+               # toggle moves the GPU state, so CRIU needs no CUDA plugin.
+               "--libdir", "/var/empty", "--manage-cgroups=ignore", *args]
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=300, preexec_fn=without(*drop)
+    )
+    if result.returncode != 0:
+        lines = log.read_text().splitlines() if log.exists() else result.stderr.splitlines()
+        # Raising RLIMIT_NOFILE needs CAP_SYS_RESOURCE. CRIU carries on without it.
+        errors = [line for line in lines if "Error" in line and "RLIMIT_NOFILE" not in line]
+        raise RuntimeError(f"criu {action}: " + " | ".join(errors[:2] or lines[-1:]))
+
+
+def reaped(pid):
+    done, status = os.waitpid(pid, os.WNOHANG)
+    return (os.waitstatus_to_exitcode(status),) if done else None
+
+
+def run_criu(build, steps):
+    report = {"arm": "criu", "passed": False}
+    if CRIU_CAPS & ~capabilities(kind="CapAmb"):
+        report["error"] = "needs ambient CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE"
+        return report
+    work = Path(tempfile.mkdtemp(prefix="cuda-criu-"))
+    (work / "images").mkdir()
+    out, err = work / "out", work / "err"
+    restored = None
+    with open(out, "a") as stdout, open(err, "a") as stderr:
+        counter = subprocess.Popen(
+            [build / "counter", str(steps)], stdout=stdout, stderr=stderr,
+            start_new_session=True, env=ENV, preexec_fn=without(),
+        )
+        try:
+            wait("progress", lambda: len(lines(out)) >= 20)
+            report["counter caps"] = hex(capabilities(counter.pid))
+            toggle(build, "suspend", counter.pid)
+            report["suspended"] = toggle(build, "state", counter.pid)
+            criu(work, "dump", "--tree", str(counter.pid))
+            counter.wait()
+            report["image MiB"] = round(
+                sum(f.stat().st_size for f in (work / "images").iterdir()) / 2**20, 1
+            )
+            # --restore-sibling makes the restored counter our child again.
+            criu(work, "restore", "--restore-detached", "--restore-sibling",
+                 drop=(CAP_SYS_PTRACE,))
+            restored = counter.pid
+            report["restored caps"] = hex(capabilities(restored))
+            report["restored state"] = toggle(build, "state", restored)
+            toggle(build, "resume", restored)
+            report["exit"] = wait("the restored counter", lambda: reaped(restored), 120)[0]
+            restored = None
+        except (TimeoutError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+            report["error"] = f"{type(error).__name__}: {error}"
+        finally:
+            if counter.poll() is None:
+                os.killpg(counter.pid, signal.SIGKILL)
+                counter.wait()
+            if restored:
+                try:
+                    os.killpg(restored, signal.SIGKILL)
+                    os.waitpid(restored, 0)
+                except (ProcessLookupError, ChildProcessError):
+                    pass
+    printed = lines(out)
+    report["steps printed"] = f"{len(printed)} of {steps}"
+    report["passed"] = report.get("exit") == 0 and printed == [str(i) for i in range(1, steps + 1)]
+    problems = [line for line in err.read_text().splitlines() if line.strip()]
+    if problems:
+        report["counter said"] = problems[0][:160]
+    if report["passed"]:
+        shutil.rmtree(work)
+    else:
+        report["logs kept in"] = str(work)
+    return report
+
+
 def main():
     build = Path(sys.argv[1]).resolve()
     steps = int(sys.argv[2]) if len(sys.argv) > 2 else 100
-    results = [run_arm(build, steps, name) for name in ("control", "in-place", "restart")]
+    arms = sys.argv[3:] or ["control", "in-place", "restart"]
+    unknown = set(arms) - {"control", "in-place", "restart", "criu"}
+    if unknown:
+        sys.exit(f"unknown arms: {' '.join(sorted(unknown))}")
+    results = [run_criu(build, steps) if name == "criu" else run_arm(build, steps, name)
+               for name in arms]
     for report in results:
         print("; ".join(f"{key}: {value}" for key, value in report.items()))
-    # The harness is sound if suspending makes an in-place checkpoint harmless.
-    sys.exit(0 if results[1]["passed"] else 1)
+    # Suspending must make an in-place checkpoint harmless, or the harness is
+    # broken. The criu arm passes only if GPU state survives a restore.
+    expected = [r["passed"] for r in results if r["arm"] in ("in-place", "criu")]
+    sys.exit(0 if expected and all(expected) else 1)
 
 
 if __name__ == "__main__":

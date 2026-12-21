@@ -61,7 +61,7 @@
               }
           '';
         };
-        # Probe whether DMTCP can checkpoint CUDA processes. Needs an NVIDIA GPU.
+        # Probe whether DMTCP or CRIU can checkpoint CUDA processes. Needs an NVIDIA GPU.
         cuda-experiment =
           let
             binaries = pkgs.runCommandCC "cuda-experiment-binaries" { } ''
@@ -75,6 +75,7 @@
           pkgs.writeShellApplication {
             name = "cuda-experiment";
             runtimeInputs = [
+              pkgs.criu
               pkgs.dmtcp
               pkgs.python3
             ];
