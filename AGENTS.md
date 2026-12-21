@@ -88,11 +88,19 @@ sibling dotfiles input.
   the real hosts, their aliases and hardware-backed keys remain unverified.
 - While jobs are pending, compute-queue.path restarts a stopped worker.
   A paused drain therefore waits rather than exiting.
-- Next, consider optional CUDA/CRIU experiments.
-  GPU recovery is unimplemented. Coordinate any real suspend, reboot or
-  deployment with the user.
+- experiments/cuda records the CUDA and CRIU experiments. Run them with
+  `nix run .#cuda-experiment` on a GPU host. They are not part of flake
+  check. DMTCP checkpoints a CUDA process only after the driver moves its
+  state into host memory. A restarted image cannot restore GPU state, even
+  under its original PID. Unprivileged CRIU cannot dump the driver's shared
+  anonymous memory. Privileged CRIU with NVIDIA's plugin is the remaining
+  route. Agree it with the user before granting CRIU root or capabilities.
+- The driver's suspend alone frees the GPU without a checkpoint. A pause
+  that releases the GPU for Frigate or AI is a possible follow-up.
+  Coordinate any real suspend, reboot or deployment with the user.
 
-At handoff, the commit adding nix/vm-test.nix passed Clippy, Cargo tests,
-nix flake check including the VM test, and the packaged recovery test on
-Btrfs. The VM test found unsynced job metadata after a crash and refused
-stop checkpoints during a periodic checkpoint. Both are fixed.
+At handoff, every item from the earlier follow-up list is done: GC roots,
+cancel, pause, automatic machine selection and the CUDA/CRIU experiments.
+The VM test found unsynced job metadata after a crash and refused stop
+checkpoints during a periodic checkpoint. Both are fixed. The commit adding
+machine selection passed nix flake check, including both VM tests.

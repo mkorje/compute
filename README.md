@@ -23,8 +23,8 @@ you remove the job directory.
 Use disposable or replay-safe outputs. A restore can repeat writes, and
 files are not rolled back. The foreground wrapper holds an advisory lock.
 If the wrapper alone dies, check the process has stopped before resuming.
-This prototype supports one checkpoint image per job. Automatic machine selection,
-and GPU state are future work.
+This prototype supports one checkpoint image per job. It cannot checkpoint
+GPU state. experiments/cuda records why.
 
 ## NixOS worker
 
