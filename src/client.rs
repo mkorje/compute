@@ -36,12 +36,27 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         .ok_or(HELP)?
         .to_owned();
     let action = action.as_str();
-    if action == "fetch" && args.len() == 3 {
-        return transfer::fetch(
-            remote.as_deref(),
-            args[1].to_str().ok_or(HELP)?,
-            args[2].as_ref(),
-        );
+    let clean = action == "fetch" && args.get(1).is_some_and(|a| a == "--clean");
+    if action == "fetch" && args.len() == 3 + clean as usize {
+        let id = args[1 + clean as usize].to_str().ok_or(HELP)?;
+        transfer::fetch(remote.as_deref(), id, args[2 + clean as usize].as_ref())?;
+        if clean {
+            // The fetched files are already synced, so a failed cleanup only warns.
+            let removed = match &remote {
+                Some(host) => Command::new("ssh")
+                    .arg("--")
+                    .arg(host)
+                    .args(["compute", "scheduler", "clean", id])
+                    .stdout(Stdio::null())
+                    .status()?
+                    .success(),
+                None => remove(id).map_err(|e| eprintln!("compute: {e}")).is_ok(),
+            };
+            if !removed {
+                eprintln!("fetched {id}, but cleanup failed, run compute clean {id} later");
+            }
+        }
+        return Ok(());
     }
     if action == "submit" {
         let queue::Options {
@@ -115,6 +130,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         ("clean", Some("--older-than"), Some(age)) => {
             crate::jobs::seconds(age).is_ok() && age.bytes().all(|b| b.is_ascii_alphanumeric())
         }
+        ("clean", _, None) => queued,
         ("priority", _, Some("high" | "normal" | "low")) => queued,
         ("inspect", _, None | Some("--json")) => queued,
         ("ready" | "follow" | "wait" | "checkpoint" | "retry" | "logs" | "cancel", _, None) => {
@@ -160,7 +176,14 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         return crate::pressure::command(name);
     }
     if action == "clean" {
-        return crate::jobs::clean(extra.ok_or(HELP)?);
+        return match (name, extra) {
+            (Some(id), None) => {
+                remove(id)?;
+                println!("{id}");
+                Ok(())
+            }
+            _ => crate::jobs::clean(extra.ok_or(HELP)?),
+        };
     }
     if let ("wake", Some(target)) = (action, name) {
         return crate::wake::send(target);
@@ -186,5 +209,13 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
             Ok(())
         }
         _ => Err(HELP.into()),
+    }
+}
+
+fn remove(id: &str) -> Result<(), Box<dyn Error>> {
+    if queue::scheduling() {
+        crate::scheduler::clean(id)
+    } else {
+        crate::jobs::remove(id)
     }
 }

@@ -273,6 +273,17 @@ fn management() {
     assert!(info.contains(r#""description":"x \"y\"""#), "{info}");
     assert!(String::from_utf8_lossy(&q.run(&["logs", "-f", &a]).stdout).contains("hello"));
     let retry = String::from_utf8(q.run(&["retry", &a]).stdout).unwrap();
+    let unfinished = q.compute(&["clean", retry.trim()]).output().unwrap();
+    assert!(String::from_utf8_lossy(&unfinished.stderr).contains("not finished"));
+    // A delivered job stays until its scheduler acknowledges collection.
+    fs::write(db.join("delivery"), "").unwrap();
+    let refused = q.compute(&["clean", &b]).output().unwrap();
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not collected"));
+    fs::write(db.join("collected"), "").unwrap();
+    let fetched = q.0.with_extension("fetched");
+    q.run(&["fetch", "--clean", &b, fetched.to_str().unwrap()]);
+    assert!(fetched.join("ran").exists() && !db.exists());
+    fs::remove_dir_all(&fetched).unwrap();
     let (c, _) = q.submit(&["--time-limit", "1s", "--no-checkpoint", "--", "sleep", "5"]);
     exits(q.drain());
     assert_eq!(q.compute(&["wait", &c]).status().unwrap().code(), Some(124));
@@ -312,7 +323,9 @@ fn scheduler_owns_ids_and_holds_work() {
     assert!(hub(&["cancel", &id]).contains("cancelled"));
     let next = hub(&["retry", &id]);
     assert_ne!(next, id);
-    assert_eq!(read(&q.0.join(next).join("route")), "desktop 0");
+    assert_eq!(read(&q.0.join(&next).join("route")), "desktop 0");
+    assert_eq!(hub(&["clean", &id]), id);
+    assert!(!dir.exists() && q.0.join(next).exists());
 }
 
 #[test]

@@ -131,6 +131,10 @@ pkgs.testers.runNixOSTest {
         alice(f"compute wait {job}")
         alice(f"compute fetch {job} results")
         t.assertEqual(alice("cat results/output"), "DATA\n")
+        alice(f"compute fetch --clean {job} cleaned")
+        t.assertEqual(alice("cat cleaned/output"), "DATA\n")
+        worker1.succeed(f"test ! -e {central}/{job}", f"test ! -e {queue}/{job}")
+        client.fail(f"su -l alice -c 'compute status {job}'")
 
     with subtest("transfer a client-only Nix closure"):
         worker1.fail("nix-store --query --hash ${demo}")
@@ -274,6 +278,9 @@ pkgs.testers.runNixOSTest {
         overview = alice("compute status")
         t.assertIn(f"{busy}  assigned to worker1", overview)
         t.assertIn("worker2 unreachable", alice("compute nodes"))
+        t.assertIn("remains until its retention", alice(f"compute clean {named} 2>&1"))
+        worker1.succeed(f"test ! -e {central}/{named}")
+        worker2.succeed(f"test -e {queue}/{named}/collected")
         t.assertIn("cancelled", alice(f"compute cancel {busy}"))
         worker1.wait_until_succeeds(
             f"grep -qx completed {queue}/{chosen}/result", timeout=60

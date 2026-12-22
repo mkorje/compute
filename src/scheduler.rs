@@ -242,6 +242,29 @@ pub fn tick() -> Result<()> {
     Ok(())
 }
 
+/// Remove a collected job and ask its worker to drop its copy. Before the
+/// worker acknowledges collection, its copy would outlive retention.
+pub fn clean(id: &str) -> Result<()> {
+    let dir = queue::root().join(id);
+    let _lock = crate::jobs::finished(&dir)?;
+    if dir.join("route").exists() {
+        return Err("collection acknowledgement pending, try again later".into());
+    }
+    if let Some((host, key)) = read(&dir, "assigned").split_once(' ') {
+        token(key)?;
+        if !ssh(host)
+            .args(["worker-control", id, key, "clean", id])
+            .stdout(Stdio::null())
+            .status()?
+            .success()
+        {
+            eprintln!("{id}: the copy on {host} remains until its retention removes it");
+        }
+    }
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
 const SSH_CONFIG: &str = "/etc/compute/ssh_config";
 
 // Only fixed verbs and previously validated arguments cross the SSH shell.

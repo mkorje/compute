@@ -128,7 +128,8 @@ delay control commands. Status and inspection fall back to the last scheduler
 record. Wait finishes after result collection. Retry creates a new scheduled
 job with the original placement constraint. Fleet pause, resume and mode
 commands report unavailable workers. Reissue them if necessary once workers
-return. Cleanup on the scheduler and retention on workers are independent.
+return. `compute clean ID` also asks the worker to remove its copy. Age-based
+cleanup on the scheduler and retention on workers are independent.
 
 ## Persistent queue
 
@@ -250,6 +251,7 @@ compute resume "$id"
 compute priority "$id" high
 compute wait "$id"
 compute retry "$id"
+compute clean "$id"
 compute clean --older-than 30d
 ```
 
@@ -272,8 +274,11 @@ exist on the worker for manual retry.
 Inspect reports logical work-tree bytes (including staged inputs), image
 bytes and age, restore attempts, runtime and per-cgroup CPU and memory.
 Stats are sampled and may lag. Standalone drains without delegated cgroups
-report zero for cgroup metrics. Cleaning deletes terminal jobs including
-outputs. Set `services.compute.worker.retention = "30d";` for daily cleanup.
+report zero for cgroup metrics. Cleaning deletes terminal jobs with their
+records, logs and outputs. `compute clean ID` removes one job once its
+worker has acknowledged collection, and asks that worker to remove its
+copy. An unreachable worker keeps the copy until its retention removes it.
+Set `services.compute.worker.retention = "30d";` for daily cleanup.
 By default completed jobs remain available.
 
 ### Pause and cancel
@@ -431,7 +436,9 @@ permissions. Use a directory containing only what you intend to send. Rsync
 skips links that point outside the tree. A failed transfer can leave a partial
 `.upload-*` directory on the worker or an incomplete local destination.
 The worker queues a job only after rsync succeeds. Fetch copies the entire
-collected working tree, including inputs.
+collected working tree, including inputs. `compute fetch --clean ID DIR`
+then runs `compute clean ID`. The files are synced first, so a failed
+cleanup only prints a warning.
 
 ### GPU jobs and CRIU
 

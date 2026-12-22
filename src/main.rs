@@ -38,9 +38,9 @@ const HELP: &str = "Usage:
   compute inspect ID [--json]
   compute logs [-f] ID
   compute priority ID high|normal|low
-  compute clean --older-than 30d
+  compute clean ID | --older-than 30d
   compute wake WORKER
-  compute fetch ID NEW_DIR
+  compute fetch [--clean] ID NEW_DIR
   compute pause [--gpu] | resume
   compute mode [background|quiet|idle-only|disabled|unlimited|default]
 

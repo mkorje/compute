@@ -330,6 +330,36 @@ pub fn clean(age: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lock a finished job's directory. Collection and the drain release it
+/// shortly after publishing the result.
+pub fn finished(d: &Path) -> Result<File> {
+    if !d.symlink_metadata().is_ok_and(|m| m.is_dir()) || !d.join("command").is_file() {
+        return Err("unknown job".into());
+    }
+    if !d.join("result").is_file() {
+        return Err("job has not finished".into());
+    }
+    let lock = File::open(d)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Remove one finished job and its record. A worker keeps a delivered job
+/// until its scheduler acknowledges collection.
+pub fn remove(id: &str) -> Result<()> {
+    let root = queue::root();
+    let d = root.join(id);
+    let _lock = finished(&d)?;
+    if root.join("pending").join(id).exists() {
+        return Err("job is still queued".into());
+    }
+    if d.join("delivery").exists() && !d.join("collected").exists() {
+        return Err("the scheduler has not collected this job".into());
+    }
+    fs::remove_dir_all(&d)?;
+    Ok(())
+}
+
 pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
     let d = queue::root().join(id);
     if !d.join("command").is_file() {
