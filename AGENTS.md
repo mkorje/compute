@@ -81,7 +81,8 @@ practical and ordinary commands such as `compute status` over SSH.
   A lost receipt requires investigation. The SSH VM covers loss of
   connectivity before and after dispatch and central result collection.
   compute-dispatch-keygen.service creates a missing dispatch key as root
-  and keeps it owned by compute-scheduler with mode 0400.
+  and keeps it owned by compute-scheduler with mode 0400. Its chown follows
+  symlinks, so it refuses directories that anyone but root can change.
 - During development the live desktop had no /etc/compute configuration
   and meness rejected noninteractive hardware-key authentication. Signing
   and offline activation were verified in VMs only. No deployment or

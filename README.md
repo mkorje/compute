@@ -58,7 +58,8 @@ Each worker defaults to port 22 and user `compute-worker`. Like an OpenSSH
 host key, the scheduler's dispatch key is generated at boot if missing, with
 type `identityType` (ed25519 by default). Its owner becomes `compute-scheduler`
 and its mode 0400. Keep it outside the store on persistent storage, in a
-directory that account can traverse. Authorize the public half from
+directory that account can traverse. Root must own that directory and every
+one above it, and only root may write to them, or the key is refused. Authorize the public half from
 `identityFile.pub` on each worker. The module writes a dedicated SSH config for its probes,
 management, rsync and Nix transfers. It never needs a forwarded client agent.
 For an optional wake target, set `wake` to the worker's Ethernet MAC and the

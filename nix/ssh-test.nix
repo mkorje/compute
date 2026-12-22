@@ -291,5 +291,16 @@ pkgs.testers.runNixOSTest {
         before = worker1.succeed("sha256sum /run/dispatch-key")
         worker1.succeed("systemctl restart compute-dispatch-keygen.service")
         t.assertEqual(before, worker1.succeed("sha256sum /run/dispatch-key"))
+
+    with subtest("the dispatch key's directories must be closed to other users"):
+        # Otherwise a user could swap in a symlink for root to chown.
+        worker1.succeed("chmod o+w /run")
+        worker1.fail("systemctl restart compute-dispatch-keygen.service")
+        worker1.succeed("chmod o-w /run")
+        t.assertIn("must belong to root", worker1.succeed(
+            "journalctl -o cat -u compute-dispatch-keygen.service"
+        ))
+        worker1.succeed("systemctl restart compute-dispatch-keygen.service")
+        t.assertEqual("compute-scheduler 400", worker1.succeed(key_owner).strip())
   '';
 }

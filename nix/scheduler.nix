@@ -165,11 +165,30 @@ in
       };
       script = ''
         key=${lib.escapeShellArg cfg.identityFile}
+        dir=$(dirname "$key")
+        mkdir -m 0755 -p "$dir"
+        # chown and chmod follow symlinks, so nobody but root may be able to
+        # swap the key or any directory above it.
+        closed() {
+          d=$1
+          while :; do
+            if [ "$(stat -c %u "$d")" != 0 ] \
+              || { ! [ -h "$d" ] && [ -n "$(find "$d" -maxdepth 0 -perm /022)" ]; }; then
+              echo "$d must belong to root and be writable only by root" >&2
+              exit 1
+            fi
+            if [ "$d" = / ]; then
+              break
+            fi
+            d=$(dirname "$d")
+          done
+        }
+        closed "$dir"
+        closed "$(realpath "$dir")"
         if ! [ -s "$key" ]; then
           if ! [ -h "$key" ]; then
             rm -f "$key"
           fi
-          mkdir -m 0755 -p "$(dirname "$key")"
           ${lib.getExe' pkgs.openssh "ssh-keygen"} -q -t ${cfg.identityType} -N "" \
             -C ${lib.escapeShellArg "${user}@${config.networking.hostName}"} -f "$key"
         fi
