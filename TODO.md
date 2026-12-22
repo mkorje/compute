@@ -316,6 +316,25 @@ Implemented `compute mode` choices are `unlimited`, `background`, `quiet`, `idle
 
 ### 8.1. Disk space · critical
 
+Implement the portable safeguards first. Keep the existing reflink path
+for upgraded queues and make filesystem-specific changes opt-in.
+
+| Phase | Deliverable | Verification |
+|---|---|---|
+| 1 | Monitor usable bytes on the actual queue and scheduler filesystems | Report headroom after reserve in `compute nodes` |
+| 2 | Admit `--disk` requests, budget transfers and checkpoints, pause writers under pressure | Test low space at each boundary and resume after recovery |
+| 3 | Reclaim disposable data automatically | Protect uploads in progress, active jobs, last good pairs and uncollected results |
+| 4 | Native Btrfs work subvolumes, read-only paired snapshots and writable rollback | Test reboot, rotation and deletion in an isolated guest |
+| 5 | Optional kernel-enforced Btrfs quota | Bound storage without enabling quotas on an existing host filesystem automatically |
+| 6 | Investigate incremental process images and compression | Measure physical bytes, dump latency and full restore integrity across generations |
+| 7 | Explore incremental Btrfs send/receive for inputs, results and checkpoint replication | Validate the shared parent, isolate receive privileges, retain rsync fallback and test interrupted transfers |
+
+File snapshots share unchanged extents. Independently written process images
+still need a separate budget. Keep the last published pair until its
+replacement is durable. Treat scheduler and worker storage independently,
+including when both roles share a filesystem.
+
+
 - [ ] Detect the backing filesystems for the scheduler spool, worker queue,
   snapshots, results and Nix store. Set an overridable free-space reserve
   per filesystem. Count shared mounts once and check both ends of transfers.
