@@ -58,6 +58,8 @@ pkgs.testers.runNixOSTest {
         "C /run/dispatch-key 0644 root - - ${keys.snakeOilEd25519PrivateKey}"
       ];
       systemd.services.compute-dispatch.startLimitIntervalSec = 0;
+      # Test VMs panic on any out-of-memory kill, even one inside a job's limit.
+      boot.kernel.sysctl."vm.panic_on_oom" = 0;
       virtualisation.cores = 1;
     };
     worker2 = pkgs.lib.recursiveUpdate worker {
@@ -135,6 +137,18 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(alice("cat cleaned/output"), "DATA\n")
         worker1.succeed(f"test ! -e {central}/{job}", f"test ! -e {queue}/{job}")
         client.fail(f"su -l alice -c 'compute status {job}'")
+
+    with subtest("an out-of-memory kill is named and the next job still starts"):
+        # tail buffers the newline-free stream until the limit kills it.
+        hungry = alice(
+            "compute submit --host worker1 --memory 64M --no-checkpoint"
+            " -- sh -c 'head -c 512M /dev/zero | tail'"
+        ).strip()
+        after = alice("compute submit --host worker1 --no-checkpoint -- true").strip()
+        t.assertEqual("137", alice(f"compute wait {hungry}; echo $?").strip())
+        alice(f"compute wait {after}")
+        t.assertIn("failed (out of memory at the 64 MiB limit)", alice(f"compute status {hungry}"))
+        t.assertIn("compute: killed: out of memory at the 64 MiB limit", alice(f"compute logs {hungry}"))
 
     with subtest("transfer a client-only Nix closure"):
         worker1.fail("nix-store --query --hash ${demo}")

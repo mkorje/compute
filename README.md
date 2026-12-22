@@ -211,7 +211,9 @@ or nvidia-smi could not report it. Sizes use bytes or binary K, M, G, T.
 Automatic selection filters by requested resources and CRIU support before
 ranking. Named workers also check requests on receipt. The NixOS queue
 enforces `--memory` with cgroup v2 memory.max inside the shared compute.slice limit.
-Include space for checkpoint helpers and file cache. Running queue-drain
+Include space for checkpoint helpers and file cache. A job that exceeds the
+limit is killed at once, with no swapping first. `wait` returns 137 and its
+result reads `failed (out of memory at the 16 GiB limit)`. Running queue-drain
 manually outside the delegated service only checks RAM at admission.
 Set `services.compute.worker.parallelism = 2;` for two CPU workers (default
 one). Jobs with both `--cpus` and `--memory` can overlap when they fit.

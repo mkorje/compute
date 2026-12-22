@@ -36,7 +36,57 @@ pub fn size(value: &str) -> Result<u64> {
 pub struct Budget {
     pub path: std::path::PathBuf,
     cpus: u64,
+    limit: u64,
     applied: std::cell::Cell<u64>,
+}
+
+/// Kill what remains in a cgroup and remove it once empty. Killed processes
+/// can take a moment to exit, for example while freeing memory after an
+/// out-of-memory kill.
+fn remove_group(dir: &std::path::Path) -> io::Result<()> {
+    let _ = fs::write(dir.join("cgroup.kill"), "1");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match fs::remove_dir(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if e.kind() == io::ErrorKind::ResourceBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Describe an out-of-memory kill from a cgroup's memory.events.
+fn oom_cause(events: &str, limit: u64) -> Option<String> {
+    let count = |key: &str| {
+        events
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(key)?
+                    .strip_prefix(' ')?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+    };
+    if count("oom_kill") == 0 {
+        return None;
+    }
+    if count("oom") == 0 || limit == 0 {
+        return Some("out of memory on the host".into());
+    }
+    let amount = if limit.is_multiple_of(1 << 30) {
+        format!("{} GiB", limit >> 30)
+    } else if limit < 1 << 30 {
+        format!("{} MiB", limit >> 20)
+    } else {
+        format!("{:.1} GiB", limit as f64 / (1u64 << 30) as f64)
+    };
+    Some(format!("out of memory at the {amount} limit"))
 }
 
 impl Budget {
@@ -69,7 +119,7 @@ impl Budget {
         fs::write(base.join("cgroup.subtree_control"), "+memory +cpu")?;
         let dir = base.join("workload");
         if dir.exists() {
-            fs::remove_dir(&dir)?;
+            remove_group(&dir)?;
         }
         fs::create_dir(&dir)?;
         let count = if cpus == 0 {
@@ -80,6 +130,7 @@ impl Budget {
         let budget = Self {
             path: dir,
             cpus: count as u64,
+            limit,
             applied: std::cell::Cell::new(100),
         };
         budget.refresh()?;
@@ -97,10 +148,19 @@ impl Budget {
         Ok(Some(budget))
     }
 }
+impl Budget {
+    /// Why the kernel killed the job's processes, if it ran out of memory.
+    pub fn out_of_memory(&self) -> Option<String> {
+        oom_cause(
+            &fs::read_to_string(self.path.join("memory.events")).ok()?,
+            self.limit,
+        )
+    }
+}
+
 impl Drop for Budget {
     fn drop(&mut self) {
-        let _ = fs::write(self.path.join("cgroup.kill"), "1");
-        let _ = fs::remove_dir(&self.path);
+        let _ = remove_group(&self.path);
     }
 }
 
@@ -366,6 +426,30 @@ fn best_gpu(csv: &str) -> Option<(u64, String, Option<u64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn out_of_memory_kills_name_their_limit() {
+        let events = |oom, kill| {
+            format!("low 0\nhigh 0\nmax 9\noom {oom}\noom_kill {kill}\noom_group_kill {kill}\n")
+        };
+        assert_eq!(oom_cause(&events(0, 0), 16 << 30), None);
+        assert_eq!(
+            oom_cause(&events(1, 1), 16 << 30).as_deref(),
+            Some("out of memory at the 16 GiB limit")
+        );
+        assert_eq!(
+            oom_cause(&events(1, 2), 64 << 20).as_deref(),
+            Some("out of memory at the 64 MiB limit")
+        );
+        assert_eq!(
+            oom_cause(&events(1, 1), 3 << 29).as_deref(),
+            Some("out of memory at the 1.5 GiB limit")
+        );
+        assert_eq!(
+            oom_cause(&events(0, 1), 16 << 30).as_deref(),
+            Some("out of memory on the host")
+        );
+    }
+
     #[test]
     fn running_jobs_reserve_only_what_they_have_not_used() {
         const G: u64 = 1 << 30;

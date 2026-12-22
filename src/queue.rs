@@ -484,7 +484,16 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     // A killed job cannot remove its coordinator port itself.
     crate::shutdown::unregister();
     supervise::reap();
-    outcome
+    let Some(cause) = budget.as_ref().and_then(|b| b.out_of_memory()) else {
+        return outcome;
+    };
+    note(dir, &format!("killed: {cause}"));
+    match outcome? {
+        Outcome::Finished(result) if result.starts_with("failed") => {
+            Ok(Outcome::Finished(format!("failed ({cause})")))
+        }
+        other => Ok(other),
+    }
 }
 
 fn watch(
