@@ -193,6 +193,10 @@ in
       description = "Concurrent CPU jobs with explicit CPU and RAM requests.";
     };
     worker.gpu.enable = lib.mkEnableOption "NVIDIA GPU access for queued jobs";
+    worker.network.enable = lib.mkEnableOption ''
+      network access for queued jobs. Otherwise each worker service has a
+      private network namespace with only a loopback interface, so jobs can
+      reach neither other hosts nor services listening on this one'';
     worker.enable = lib.mkEnableOption "the persistent worker queue";
     worker.user = mkOption {
       type = types.str;
@@ -399,6 +403,7 @@ in
                 Delegate = "memory cpu";
                 DelegateSubgroup = "supervisor";
                 OOMPolicy = "continue";
+                PrivateNetwork = !cfg.worker.network.enable;
                 ReadWritePaths = [ queueDir ];
                 ProtectHome = "read-only";
                 ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";

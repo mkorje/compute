@@ -205,6 +205,13 @@ Arguments are transferred over SSH as data. Use worker files or stage inputs wit
 holds relative outputs. The service sees the home directory read-only.
 Standard input is closed. Logs combine stdout and stderr.
 
+Jobs have no network. Each worker service gets a private network namespace
+with only a loopback interface, so a job can reach neither the LAN, the
+internet nor services listening on the worker, and DMTCP still connects to
+its coordinator. Stage inputs with `--input` and Nix environments with the
+options below. Set `services.compute.worker.network.enable = true;` for jobs
+that need the host's network.
+
 A systemd path unit activates the worker when jobs arrive and after boot.
 The default configuration runs one queued CPU job at a time. Checkpointing defaults to once an hour.
 An interruption before the first checkpoint can leave the job failed.

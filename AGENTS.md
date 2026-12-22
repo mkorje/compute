@@ -50,9 +50,10 @@ practical and ordinary commands such as `compute status` over SSH.
   failure. Logs and external effects can repeat. Check glibc compatibility.
 - nix/nixos.nix defines worker limits, declared jobs, queued jobs and wake
   targets. Preserve idle CPU scheduling, nice 19, idle I/O, memory limits,
-  and GPU isolation by default. worker.criu.enable grants the capabilities and
-  worker.gpu.enable opens only NVIDIA devices. nix/home-manager.nix configures the
-  client.
+  GPU isolation and the private network by default. worker.criu.enable grants
+  the capabilities, worker.gpu.enable opens only NVIDIA devices and
+  worker.network.enable shares the host's network. nix/home-manager.nix
+  configures the client.
 - HTCondor was marked broken in the original nixpkgs pin and a scoped linker
   workaround failed. The current backend uses systemd and SSH. Central
   scheduling is required for all client jobs. See TODO.md for the wider roadmap.

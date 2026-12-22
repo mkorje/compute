@@ -23,6 +23,16 @@ let
     while not os.path.exists("release"):
         time.sleep(0.2)
   '';
+  # Reports what a queued job can reach outside its own directory.
+  probe = pkgs.writeText "probe.py" ''
+    import socket
+    print("interfaces", *sorted(name for _, name in socket.if_nameindex()))
+    try:
+        socket.create_connection(("127.0.0.1", 8123), timeout=5)
+        print("host service reachable")
+    except OSError:
+        print("host service unreachable")
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "compute";
@@ -30,7 +40,10 @@ pkgs.testers.runNixOSTest {
     imports = [ module ];
     virtualisation = {
       # Register the scripts so jobs can root them.
-      additionalPaths = [ queued ];
+      additionalPaths = [
+        queued
+        probe
+      ];
       memorySize = 2048;
       cores = 2;
       emptyDiskImages = [ 512 ];
@@ -218,6 +231,17 @@ pkgs.testers.runNixOSTest {
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{held}/result", timeout=60)
         t.assertEqual(worker.succeed(f"cat {queue}/{held}/log"), "hello\n")
         worker.succeed(f"nix-store --delete {payload}")
+
+    with subtest("jobs have a private network"):
+        worker.succeed(
+            "systemd-run --unit host-service -p StandardOutput=null -p StandardError=null"
+            " ${python} -m http.server --bind 127.0.0.1 8123"
+        )
+        worker.wait_for_open_port(8123)
+        probed = as_tester("compute worker submit --no-checkpoint -- ${python} ${probe}").strip()
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{probed}/result", timeout=60)
+        report = worker.succeed(f"cat {queue}/{probed}/log").splitlines()
+        t.assertEqual(report, ["interfaces lo", "host service unreachable"])
 
     with subtest("cancelling stops a checkpointed job and its coordinator"):
         port = "/run/compute/compute-queue/port"
