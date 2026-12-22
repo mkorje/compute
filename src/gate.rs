@@ -85,6 +85,7 @@ pub fn serve(role: &str) -> Result<()> {
         "worker" => (
             queue::DEFAULT_ROOT,
             &[
+                "queue-space",
                 "queue-deliver",
                 "queue-poll",
                 "queue-ack",
@@ -92,7 +93,10 @@ pub fn serve(role: &str) -> Result<()> {
                 "worker",
             ],
         ),
-        "scheduler" => (queue::SCHEDULER_ROOT, &["queue-hold", "scheduler"]),
+        "scheduler" => (
+            queue::SCHEDULER_ROOT,
+            &["scheduler-space", "queue-hold", "scheduler"],
+        ),
         _ => return Err("unknown SSH gate role".into()),
     };
     let requested = env::var("SSH_ORIGINAL_COMMAND").map_err(|_| "this key cannot open a shell")?;

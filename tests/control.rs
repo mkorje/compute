@@ -427,3 +427,60 @@ fn missing_scheduler_never_falls_back_to_a_worker() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("COMPUTE_SCHEDULER"));
     assert_eq!(fs::read_dir(q.0.join("pending")).unwrap().count(), 0);
 }
+
+#[test]
+fn disk_pressure_blocks_admission_and_suspends_without_dumping() {
+    use std::os::unix::fs::PermissionsExt;
+    let q = Queue::new("disk");
+    let result = q
+        .compute(&["submit", "--no-checkpoint", "--disk", "1G", "--", "true"])
+        .env("COMPUTE_CAPACITY", "diskReserve=999999999")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("disk space"));
+    let (_, dir) = q.submit(&[
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        "until test -e finish; do sleep 0.1; done",
+    ]);
+    let stat = q.0.join("stat");
+    let sh = Command::new("sh")
+        .args(["-c", "command -v sh"])
+        .output()
+        .unwrap();
+    fs::write(
+        &stat,
+        format!(
+            "#!{}\nif test -e \"$LOW\"; then echo 4096 100000 0; else echo 4096 100000 90000; fi\n",
+            String::from_utf8(sh.stdout).unwrap().trim()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stat, fs::Permissions::from_mode(0o755)).unwrap();
+    let low = q.0.join("low");
+    let drain = q
+        .compute(&["queue-drain"])
+        .env("LOW", &low)
+        .env(
+            "PATH",
+            format!("{}:{}", q.0.display(), std::env::var("PATH").unwrap()),
+        )
+        .spawn()
+        .unwrap();
+    wait_for("start", || dir.join("started").exists());
+    fs::write(&low, "").unwrap();
+    wait_for("disk hold", || {
+        fs::read_to_string(dir.join("log"))
+            .unwrap_or_default()
+            .contains("disk reserve")
+    });
+    fs::write(dir.join("work/finish"), "").unwrap();
+    sleep(Duration::from_millis(300));
+    assert!(!dir.join("result").exists());
+    fs::remove_file(low).unwrap();
+    exits(drain);
+    assert_eq!(read(&dir.join("result")), "completed");
+}

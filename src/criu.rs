@@ -429,6 +429,15 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
             .is_some_and(|job| fs::remove_file(job.join("checkpoint")).is_ok());
         if manual || (requested && !refused) || Instant::now() >= due {
             let stop = requested && !refused;
+            if let Err(err) = crate::storage::checkpoint(dir) {
+                if stop {
+                    refused = true;
+                    mark(runtime, "stop-failed", &err.to_string());
+                }
+                eprintln!("compute: skipping checkpoint: {err}");
+                due = Instant::now() + interval;
+                continue;
+            }
             match checkpoint(dir, pid, !stop, parked) {
                 Ok(Saved::Yes) if stop => {
                     mark(runtime, "stopped", "");

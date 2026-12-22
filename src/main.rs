@@ -30,7 +30,7 @@ use std::process::{Command, ExitCode};
 
 const HELP: &str = "Usage:
   compute submit [--host WORKER] [--wake] [--input DIR] [--criu] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
-    [--cpus N] [--memory SIZE] [--threads N] [--gpu] [--vram SIZE] (before --)
+    [--cpus N] [--memory SIZE] [--disk SIZE] [--threads N] [--gpu] [--vram SIZE] (before --)
     [--devshell FLAKE | --package INSTALLABLE | --flake INSTALLABLE]
     [--name TEXT] [--description TEXT] [--time-limit 2h] [--retries N] [--priority high|normal|low]
   compute nodes
@@ -106,9 +106,14 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     if matches!(
         first.to_str(),
-        Some("dispatch" | "queue-hold" | "scheduler")
+        Some("dispatch" | "scheduler-space" | "queue-hold" | "scheduler")
     ) {
         queue::enter_scheduler();
+    }
+    if first == "scheduler-space" || first == "queue-space" {
+        let target = args.next().ok_or(HELP)?;
+        println!("{}", storage::probe(target.to_str().ok_or(HELP)?)?);
+        return Ok(ExitCode::SUCCESS);
     }
     if first == "dispatch" {
         scheduler::tick()?;
@@ -232,7 +237,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 }
                 command
                     .arg("--interval")
-                    .arg(interval.to_string())
+                    .arg(if shutdown::runtime().is_some() {
+                        "0".into()
+                    } else {
+                        interval.to_string()
+                    })
                     .arg("--ckptdir")
                     .arg(&dir)
                     .args(job);
@@ -280,7 +289,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                     .args(["dmtcp_restart", "--new-coordinator", "--coord-port", "0"])
                     .args(shutdown::register(&dir)?)
                     .arg("--interval")
-                    .arg(fs::read_to_string(dir.join("interval"))?)
+                    .arg(if shutdown::runtime().is_some() {
+                        "0".into()
+                    } else {
+                        fs::read_to_string(dir.join("interval"))?
+                    })
                     .arg("--ckptdir")
                     .arg(&dir)
                     .arg(image);

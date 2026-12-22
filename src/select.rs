@@ -66,6 +66,11 @@ impl Load {
     }
 
     fn fits(&self, job: &Submission) -> Result<()> {
+        if self.disk.is_some_and(|n| n <= crate::storage::budget(job))
+            || (self.disk.is_none() && job.request.disk > 0)
+        {
+            return Err("insufficient available disk space".into());
+        }
         let r = &job.request;
         if r.cpus > self.cpus {
             return Err("insufficient CPUs".into());
@@ -124,9 +129,6 @@ fn local(probe_gpu: bool) -> Result<Load> {
 }
 
 pub fn admit(job: &Submission) -> Result<()> {
-    if job.request == Default::default() && !job.criu {
-        return Ok(());
-    }
     let mut worker = local(job.request.gpu)?;
     // Standalone CRIU experiments run without the NixOS module.
     if resources::policy("criu").is_none() {
@@ -240,10 +242,14 @@ pub fn nodes(hosts: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn schedule(job: &Submission, hosts: &[String]) -> Option<String> {
+pub fn schedule(job: &Submission, hosts: &[String], input: u64) -> Option<String> {
     let mut candidates = candidates(hosts);
     for (_, load) in &mut candidates {
-        *load = load.take().filter(|l| l.fits(job).is_ok());
+        *load = load.take().filter(|l| {
+            l.fits(job).is_ok()
+                && l.disk
+                    .is_none_or(|n| n > input.saturating_add(crate::storage::budget(job)))
+        });
     }
     choose(&candidates).map(str::to_owned)
 }

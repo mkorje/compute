@@ -60,6 +60,36 @@ pub fn checkpoint() -> Result<(), Box<dyn Error>> {
     request(&runtime)
 }
 
+// Drive managed DMTCP intervals from the drain so a full disk can veto
+// the request. Don't wait here: the drain must still handle cancellation.
+pub fn periodic(runtime: &Path) -> Result<(), Box<dyn Error>> {
+    let images = runtime.join("images");
+    if !runtime.join("port").exists() || images.join(crate::snapshot::MULTIPROCESS).exists() {
+        return Ok(());
+    }
+    crate::storage::checkpoint(&images)?;
+    let port = fs::read_to_string(runtime.join("port"))?
+        .trim()
+        .parse::<u16>()?;
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new("dmtcp_command");
+    // SAFETY: the worker may have CRIU capabilities. Drop them before exec.
+    unsafe {
+        cmd.pre_exec(crate::caps::drop_all);
+    }
+    if !cmd
+        .arg("--coord-port")
+        .arg(port.to_string())
+        .arg("--checkpoint")
+        .output()?
+        .status
+        .success()
+    {
+        return Err("DMTCP is busy".into());
+    }
+    Ok(())
+}
+
 /// Request a checkpoint from the job registered in RUNTIME and wait until it is published.
 pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
     if runtime.join("criu").exists() {
@@ -77,6 +107,7 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
     if several() {
         return Err(SEVERAL.into());
     }
+    crate::storage::checkpoint(&images)?;
     let port = fs::read_to_string(&port_file)?.trim().parse::<u16>()?;
     let mut dir = images.clone();
     if dir.join("paired").exists() {

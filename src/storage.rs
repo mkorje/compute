@@ -47,6 +47,84 @@ pub fn available(path: &Path) -> io::Result<u64> {
     )
 }
 
+// Disk is additional output/scratch space. For checkpointable jobs keep room
+// for a published generation and its replacement. Unspecified sizes are unknown.
+pub fn image(job: &crate::queue::Submission) -> u64 {
+    if job.interval == 0 {
+        0
+    } else {
+        job.request.memory.saturating_add(job.request.vram)
+    }
+}
+pub fn budget(job: &crate::queue::Submission) -> u64 {
+    job.request
+        .disk
+        .saturating_add(image(job).saturating_mul(2))
+}
+pub fn check(path: &Path, bytes: u64) -> io::Result<()> {
+    if available(path)? <= bytes {
+        return Err(io::Error::other(format!(
+            "insufficient disk space at {} (need {bytes} bytes plus reserve)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+// Called by the client and dispatcher. Only the peer knows its configured
+// reserve and which filesystem backs the destination.
+pub fn remote(host: &str, worker: bool, target: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut cmd = if worker {
+        crate::scheduler::ssh(host)
+    } else {
+        let mut cmd = Command::new("ssh");
+        cmd.args(["-T", "--", host, "compute"]);
+        cmd
+    };
+    let out = cmd
+        .args([
+            if worker {
+                "queue-space"
+            } else {
+                "scheduler-space"
+            },
+            target,
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err("remote disk probe failed".into());
+    }
+    Ok(std::str::from_utf8(&out.stdout)?.trim().parse()?)
+}
+
+pub fn probe(target: &str) -> io::Result<u64> {
+    let root = crate::queue::root();
+    match target {
+        "queue" => available(&root),
+        "store" => available(Path::new("/nix/store")),
+        id if crate::queue::is_id(id) => {
+            let dir = root.join(id);
+            if !dir.join("result").exists() {
+                return Err(io::Error::other("result unavailable"));
+            }
+            Ok(crate::jobs::size(&dir.join("work"))
+                .saturating_add(crate::jobs::size(&dir.join("log")).saturating_mul(2)))
+        }
+        _ => Err(io::Error::other("invalid disk probe")),
+    }
+}
+pub fn checkpoint(images: &Path) -> io::Result<()> {
+    let actual = images.canonicalize()?;
+    let job = actual
+        .ancestors()
+        .nth(3)
+        .ok_or_else(|| io::Error::other("invalid checkpoint directory"))?;
+    let command = crate::queue::read_job_file(&job.join("command"))?;
+    let job_data = crate::queue::decode(&command).map_err(|e| io::Error::other(e.to_string()))?;
+    let (previous, _) = crate::jobs::checkpoint(job);
+    check(images, image(&job_data).max(previous))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

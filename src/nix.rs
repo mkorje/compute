@@ -87,7 +87,7 @@ pub fn resolve(
         _ => {}
     }
     if let Some(host) = remote {
-        copy(host.to_str().ok_or("expected SSH alias")?, &path)?;
+        copy(host.to_str().ok_or("expected SSH alias")?, &path, false)?;
     }
     Ok((root, format!("{kind}={}", path.display())))
 }
@@ -146,7 +146,7 @@ pub fn wrap(dir: &Path, env: &str, args: &mut Vec<OsString>) {
     );
 }
 
-pub fn copy(host: &str, path: &Path) -> Result<()> {
+pub fn copy(host: &str, path: &Path, worker: bool) -> Result<()> {
     let alias = host;
     if alias.is_empty()
         || alias.starts_with('-')
@@ -155,6 +155,18 @@ pub fn copy(host: &str, path: &Path) -> Result<()> {
             .all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b))
     {
         return Err("use an SSH alias for Nix transfers".into());
+    }
+    let info = nix("path-info").arg("--closure-size").arg(path).output()?;
+    if !info.status.success() {
+        return Err("could not estimate Nix closure size".into());
+    }
+    let bytes = std::str::from_utf8(&info.stdout)?
+        .split_whitespace()
+        .last()
+        .ok_or("missing Nix closure size")?
+        .parse::<u64>()?;
+    if crate::storage::remote(host, worker, "store")? <= bytes {
+        return Err("insufficient disk space for Nix closure".into());
     }
     if !nix("copy")
         .arg("--to")

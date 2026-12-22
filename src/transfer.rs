@@ -43,6 +43,19 @@ pub fn stage(root: &str, host: Option<&OsStr>, input: &Path) -> Result<String> {
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let token = format!("{:032x}", u128::from_be_bytes(bytes));
     let dest = location(root, host, &format!(".upload-{token}"))?;
+    let bytes = crate::jobs::size(&input);
+    if let Some(host) = host {
+        if crate::storage::remote(
+            host.to_str().ok_or("invalid alias")?,
+            root == queue::DEFAULT_ROOT,
+            "queue",
+        )? <= bytes
+        {
+            return Err("insufficient disk space for input".into());
+        }
+    } else {
+        crate::storage::check(&queue::root(), bytes)?;
+    }
     let mut source = input.into_os_string();
     source.push("/");
     copy(&source, &dest)?;
@@ -73,6 +86,7 @@ pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path) -> Result<()> {
 }
 
 pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
+    crate::storage::check(dir, crate::storage::remote(host, true, id)?)?;
     let source = location(queue::DEFAULT_ROOT, Some(host.as_ref()), &format!("{id}/"))?;
     let status = Command::new("rsync")
         .args([

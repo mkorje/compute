@@ -195,7 +195,7 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
                     .parse::<std::num::NonZeroU32>()?
                     .get()
             }
-            "--cpus" | "--memory" | "--threads" | "--vram" => job
+            "--disk" | "--cpus" | "--memory" | "--threads" | "--vram" => job
                 .request
                 .set(&flag[2..], value()?.to_str().ok_or(crate::HELP)?)?,
             _ => return Err(crate::HELP.into()),
@@ -261,7 +261,7 @@ pub fn store(
     delivery: Option<&str>,
 ) -> Result<String> {
     let job = decode(data)?;
-    if route.is_none() {
+    if route.is_none() && delivery.is_none() {
         crate::select::admit(&job)?;
     }
     let args = job.args;
@@ -269,6 +269,9 @@ pub fn store(
     let pending = root.join("pending");
     if !pending.is_dir() {
         return Err(UNAVAILABLE.into());
+    }
+    if route.is_some() {
+        crate::storage::check(&root, 0)?;
     }
     let lock = File::open(&pending)?;
     lock.lock()?;
@@ -530,7 +533,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         .stderr(log)
         .spawn()?;
     let mut usage = crate::jobs::Usage::new(dir, budget.as_ref(), meta.limit, restoring);
-    let outcome = watch(root, dir, &mut child, interval != 0, criu, &mut usage);
+    let outcome = watch(root, dir, &mut child, interval, criu, &mut usage);
     if outcome.is_err() {
         let _ = supervise::kill_all(&mut child);
     }
@@ -553,10 +556,14 @@ fn watch(
     root: &Path,
     dir: &Path,
     child: &mut Child,
-    checkpointed: bool,
+    interval: u32,
     criu: bool,
     usage: &mut crate::jobs::Usage<'_>,
 ) -> Result<Outcome> {
+    let checkpointed = interval != 0;
+    let mut probe = Instant::now();
+    let delay = Duration::from_secs(interval as u64);
+    let mut due = Instant::now() + delay;
     loop {
         if let Some(status) = child.try_wait()? {
             let code = status
@@ -568,6 +575,31 @@ fn watch(
         if usage.tick(false) {
             supervise::kill_all(child)?;
             return Ok(Outcome::Finished("timed out".into()));
+        }
+        if Instant::now() >= probe {
+            probe = Instant::now() + Duration::from_secs(1);
+            if crate::storage::check(root, 0).is_err() {
+                supervise::signal_all(supervise::SIGSTOP)?;
+                note(dir, "disk reserve reached, suspended without checkpoint");
+                while crate::storage::check(root, 0).is_err() {
+                    if dir.join("cancel").exists() {
+                        return cancel_running(dir, child);
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                supervise::signal_all(supervise::SIGCONT)?;
+                note(dir, "disk space recovered");
+            }
+        }
+        if checkpointed
+            && !criu
+            && Instant::now() >= due
+            && let Some(runtime) = crate::shutdown::runtime()
+        {
+            due = Instant::now() + delay;
+            if let Err(e) = crate::shutdown::periodic(&runtime) {
+                note(dir, &format!("skipping periodic checkpoint: {e}"));
+            }
         }
         if checkpointed
             && !criu
@@ -703,6 +735,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     guard.lock()?;
     let mut cores = crate::resources::cores()?;
     let mut requested = 0;
+    let mut disk = crate::storage::available(root)?;
     let mut active = false;
     let mut gpu = false;
     let mut waiting = Vec::new();
@@ -711,6 +744,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         let dir = root.join(&id);
         let lock = File::open(&dir)?;
         let job = decode(&read_job_file(&dir.join("command"))?)?;
+        let needed = crate::storage::budget(&job);
         let r = job.request;
         match lock.try_lock() {
             Ok(()) => {
@@ -720,7 +754,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
                     && !dir.join("paused").exists()
                     && (!draining || begun(&dir))
                 {
-                    waiting.push((id, r));
+                    waiting.push((id, r, needed));
                 }
             }
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -733,6 +767,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
                 active = true;
                 gpu |= r.gpu;
                 requested += r.memory;
+                disk = disk.saturating_sub(needed);
                 for cpu in
                     String::from_utf8_lossy(&read_job_file(&dir.join("cores"))?).split_whitespace()
                 {
@@ -751,14 +786,17 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         requested,
         crate::resources::held(),
     );
-    waiting.sort_by_cached_key(|(id, _)| {
+    waiting.sort_by_cached_key(|(id, _, _)| {
         match crate::jobs::read(&root.join(id), "priority").as_str() {
             "high" => 0,
             "low" => 2,
             _ => 1,
         }
     });
-    for (id, r) in waiting {
+    for (id, r, needed) in waiting {
+        if disk <= needed {
+            continue;
+        }
         if active
             && (r.cpus == 0
                 || r.memory == 0
@@ -1011,6 +1049,27 @@ mod tests {
     fn submission(args: &[&str]) -> Result<Submission> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         decode(&submit(&args)?.job.encode())
+    }
+
+    #[test]
+    fn disk_request_round_trips_and_includes_two_checkpoint_generations() {
+        let job = submission(&[
+            "--disk", "1G", "--memory", "2G", "--vram", "3G", "--", "true",
+        ])
+        .unwrap();
+        assert_eq!(crate::storage::budget(&job), 11 << 30);
+        let plain = submission(&[
+            "--disk",
+            "1G",
+            "--memory",
+            "2G",
+            "--no-checkpoint",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        assert_eq!(crate::storage::budget(&plain), 1 << 30);
+        assert!(submission(&["--disk", "0", "--", "true"]).is_err());
     }
 
     #[test]

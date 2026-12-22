@@ -6,6 +6,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Request {
     pub cpus: usize,
     pub memory: u64,
+    pub disk: u64,
     pub gpu: bool,
     pub vram: u64,
     pub threads: usize,
@@ -169,6 +170,7 @@ impl Request {
         match key {
             "cpus" => self.cpus = value.parse::<std::num::NonZeroUsize>()?.get(),
             "threads" => self.threads = value.parse::<std::num::NonZeroUsize>()?.get(),
+            "disk" => self.disk = size(value)?,
             "memory" => self.memory = size(value)?,
             "vram" => {
                 self.vram = size(value)?;
@@ -187,6 +189,7 @@ impl Request {
         for (key, n) in [
             ("cpus", self.cpus as u64),
             ("memory", self.memory),
+            ("disk", self.disk),
             ("vram", self.vram),
             ("threads", self.threads as u64),
         ] {

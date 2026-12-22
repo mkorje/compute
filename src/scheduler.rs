@@ -215,7 +215,8 @@ fn dispatch(dir: &Path, id: &str) -> Result<()> {
     let mut job = queue::decode(&data)?;
     job.meta.priority = read(dir, "priority");
     let data = job.encode();
-    let Some(host) = select::schedule(&job, &hosts) else {
+    let Some(host) = select::schedule(&job, &hosts, read(dir, "input_bytes").parse().unwrap_or(0))
+    else {
         if wake == "1"
             && dir
                 .join("wake")
@@ -236,7 +237,7 @@ fn dispatch(dir: &Path, id: &str) -> Result<()> {
     };
     if let Some(env) = job.environment {
         let (_, path) = env.split_once('=').ok_or("missing environment")?;
-        crate::nix::copy(&host, Path::new(path))?;
+        crate::nix::copy(&host, Path::new(path), true)?;
     }
     let key = transfer::stage(queue::DEFAULT_ROOT, Some(host.as_ref()), &dir.join("work"))?;
     let mut child = ssh(&host)

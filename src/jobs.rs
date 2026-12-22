@@ -115,7 +115,7 @@ pub fn size(path: &Path) -> u64 {
         .flatten()
         .flatten()
         .map(|entry| size(&entry.path()))
-        .sum()
+        .fold(0, u64::saturating_add)
 }
 
 pub struct Usage<'a> {
@@ -229,7 +229,7 @@ pub fn state(dir: &Path, gpu: bool) -> String {
     }
     .into()
 }
-fn checkpoint(dir: &Path) -> (u64, Option<u64>) {
+pub fn checkpoint(dir: &Path) -> (u64, Option<u64>) {
     let task = dir.join("compute/jobs/task");
     let current = task.join("current");
     let images = if current.exists() { current } else { task };
@@ -238,7 +238,7 @@ fn checkpoint(dir: &Path) -> (u64, Option<u64>) {
     for file in fs::read_dir(images).into_iter().flatten().flatten() {
         let path = file.path();
         if path.extension().is_some_and(|e| e == "dmtcp" || e == "img") {
-            bytes += size(&path);
+            bytes = u64::saturating_add(bytes, size(&path));
             if let Ok(m) = file.metadata().and_then(|m| m.modified())
                 && let Ok(t) = m.elapsed()
             {
