@@ -193,7 +193,7 @@ pkgs.testers.runNixOSTest {
         t.assertIn("x86_64 disabled", nodes)
         selected = alice("compute submit --cpus 2 --memory 64M --no-checkpoint -- sleep 10").strip()
         t.assertTrue(selected.startswith("q-"), selected)
-        limit = "/sys/fs/cgroup/batch.slice/compute-*.service/workload/memory.max"
+        limit = "/sys/fs/cgroup/compute.slice/compute-*.service/workload/memory.max"
         worker2.wait_until_succeeds(f"grep -qx 67108864 {limit}", timeout=15)
         worker2.wait_until_succeeds(f"grep -qx completed {queue}/{selected}/result", timeout=30)
 
@@ -201,7 +201,7 @@ pkgs.testers.runNixOSTest {
         alice("compute mode quiet")
         worker2.wait_until_succeeds("grep -q 'cpu_pct=25 ' /run/compute-pressure/state")
         job = alice("compute submit --host worker2 --cpus 1 --no-checkpoint -- sleep 90").strip()
-        quota = "/sys/fs/cgroup/batch.slice/compute-*.service/workload/cpu.max"
+        quota = "/sys/fs/cgroup/compute.slice/compute-*.service/workload/cpu.max"
         worker2.wait_until_succeeds(f"grep -qx '25000 100000' {quota}", timeout=20)
         alice("compute mode unlimited")
         worker2.wait_until_succeeds(f"grep -qx 'max 100000' {quota}", timeout=20)

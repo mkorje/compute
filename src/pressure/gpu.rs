@@ -87,9 +87,10 @@ impl Monitor {
         );
         let values = smi(&["--id=0", QUERY, "--format=csv,noheader,nounits"]).unwrap_or_default();
         let tasks = smi(&["pmon", "-i", "0", "-c", "1", "-s", "um"]).unwrap_or_default();
-        let ours = fs::read_to_string(
-            "/sys/fs/cgroup/batch.slice/compute-gpu.service/workload/cgroup.procs",
-        )
+        let ours = fs::read_to_string(format!(
+            "{}/compute-gpu.service/workload/cgroup.procs",
+            crate::resources::SLICE
+        ))
         .unwrap_or_default();
         self.evaluate(
             &values,

@@ -43,15 +43,15 @@ assert !(services.compute-queue.serviceConfig ? AmbientCapabilities);
 assert builtins.elem "COMPUTE_SNAPSHOT_WORK=1" services.compute-queue.serviceConfig.Environment;
 assert services.compute-queue.serviceConfig.Nice == 19;
 assert services.compute-demo.serviceConfig.Nice == 19;
-assert services.compute-demo.serviceConfig.Slice == "batch.slice";
+assert services.compute-demo.serviceConfig.Slice == "compute.slice";
 assert services.compute-demo.wantedBy == [ "multi-user.target" ];
 assert services.compute-manual.wantedBy == [ ];
-assert slices.batch.sliceConfig.CPUWeight == "idle";
+assert slices.compute.sliceConfig.CPUWeight == "idle";
 pkgs.runCommand "compute-module-check" { } ''
   mkdir "$out"
   cp ${units."compute-pressure.service".unit}/compute-pressure.service "$out/"
   cp ${units."compute-queue.path".unit}/compute-queue.path "$out/"
   cp ${units."compute-queue.service".unit}/compute-queue.service "$out/"
   cp ${units."compute-demo.service".unit}/compute-demo.service "$out/"
-  cp ${units."batch.slice".unit}/batch.slice "$out/"
+  cp ${units."compute.slice".unit}/compute.slice "$out/"
 ''

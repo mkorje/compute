@@ -205,6 +205,9 @@ pub fn cores() -> Result<Vec<usize>> {
         .collect())
 }
 
+/// Every compute service runs in this slice. Everything outside it has priority.
+pub const SLICE: &str = "/sys/fs/cgroup/compute.slice";
+
 pub fn policy(key: &str) -> Option<String> {
     fs::read_to_string("/etc/compute/capacity")
         .ok()?
@@ -237,7 +240,8 @@ pub fn memory() -> u64 {
             * 1024
     };
     let available = bytes("MemAvailable:").saturating_sub(reserve("ramReserve"));
-    let limit = fs::read_to_string("/sys/fs/cgroup/batch.slice/memory.max")
+    let slice = std::path::Path::new(SLICE);
+    let limit = fs::read_to_string(slice.join("memory.max"))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| {
@@ -250,7 +254,7 @@ pub fn memory() -> u64 {
                 Some(size(&max).unwrap_or(0))
             }
         });
-    let used = fs::read_to_string("/sys/fs/cgroup/batch.slice/memory.current")
+    let used = fs::read_to_string(slice.join("memory.current"))
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);

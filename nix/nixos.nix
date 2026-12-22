@@ -36,7 +36,7 @@ let
   # Worker services' root directories, where systemd creates mount points.
   rootDir = "/run/compute-root";
   workerConfig = {
-    Slice = "batch.slice";
+    Slice = "compute.slice";
     RuntimeDirectory = "compute/%N";
     RuntimeDirectoryMode = "0700";
     Environment = [ "COMPUTE_RUNTIME=/run/compute/%N" ];
@@ -230,12 +230,12 @@ in
     memoryHigh = mkOption {
       type = types.str;
       default = "40%";
-      description = "Memory pressure threshold shared by all batch jobs.";
+      description = "Memory pressure threshold shared by all compute jobs in compute.slice.";
     };
     memoryMax = mkOption {
       type = types.str;
       default = "50%";
-      description = "Hard memory limit shared by all batch jobs.";
+      description = "Hard memory limit shared by all compute jobs in compute.slice.";
     };
   };
 
@@ -333,7 +333,7 @@ in
       cfg.package
     ]
     ++ lib.optional (hasQueue || cfg.scheduler.enable) pkgs.rsync;
-    systemd.slices.batch.sliceConfig = {
+    systemd.slices.compute.sliceConfig = {
       CPUWeight = "idle";
       IOWeight = 1;
       MemoryHigh = cfg.memoryHigh;

@@ -254,7 +254,7 @@ compute submit --gpu --vram 6G --input . -- python train.py
 ```
 
 `compute nodes` probes the scheduler inventory. RAM is the smaller of available
-system memory and remaining batch.slice capacity. ARCH and KERNEL identify
+system memory and remaining compute.slice capacity. ARCH and KERNEL identify
 the host platform. ACCELERATOR shows worker policy, while VRAM depends on
 a successful probe. VRAM is free memory on
 the first NVIDIA GPU. Configured RAM and VRAM reserves reduce advertised
@@ -263,7 +263,7 @@ or nvidia-smi could not report it. Sizes use bytes or binary K, M, G, T.
 
 Automatic selection filters by requested resources and CRIU support before
 ranking. Named workers also check requests on receipt. The NixOS queue
-enforces `--memory` with cgroup v2 memory.max inside the shared batch limit.
+enforces `--memory` with cgroup v2 memory.max inside the shared compute.slice limit.
 Include space for checkpoint helpers and file cache. Running queue-drain
 manually outside the delegated service only checks RAM at admission.
 Set `services.compute.worker.parallelism = 2;` for two CPU workers (default
