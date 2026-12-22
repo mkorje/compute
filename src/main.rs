@@ -76,6 +76,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     let mut args = env::args_os().skip(1);
     let first = args.next().unwrap_or_default();
+    // Only the drain and a CRIU job's supervisor below it use the
+    // capabilities of a CRIU worker. Nothing else passes them on.
+    if first != "queue-drain" && first != "queue-task" {
+        caps::drop_all()?;
+    }
     if first.is_empty() || first == "--help" || first == "-h" {
         println!("{HELP}");
         return Ok(ExitCode::SUCCESS);
@@ -184,6 +189,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                     return Err("CRIU jobs run only in a worker's queue".into());
                 }
                 separator = args.next().ok_or(HELP)?;
+            } else {
+                caps::clear()?;
             }
             if separator != "--" || args.len() == 0 {
                 return Err(HELP.into());
@@ -238,6 +245,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             if dir.join("criu").exists() {
                 criu_job = Some(None);
             } else {
+                // The drain decides from a file the job can edit.
+                caps::clear()?;
                 let image = if dir.join("paired").exists() {
                     let manager = open_snapshots()?;
                     let image = manager.restore()?;

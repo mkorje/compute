@@ -30,6 +30,22 @@ pub fn adopt_orphans() -> io::Result<()> {
     }
 }
 
+// The state and parent of PID, unless it has vanished.
+fn stat(pid: c_int) -> Option<(u8, c_int)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name is parenthesized and may contain spaces or parentheses.
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.as_bytes()[0];
+    Some((state, fields.next()?.parse().ok()?))
+}
+
+/// Whether PID is a child of this process. Its PID cannot be reused until
+/// this process collects it.
+pub fn is_child(pid: u32) -> bool {
+    stat(pid as c_int).is_some_and(|(_, parent)| parent as u32 == std::process::id())
+}
+
 // Process IDs and states below ROOT. Entries can vanish while we scan.
 fn descendants_of(root: c_int) -> io::Result<Vec<(c_int, u8)>> {
     let mut children: HashMap<c_int, Vec<(c_int, u8)>> = HashMap::new();
@@ -37,16 +53,7 @@ fn descendants_of(root: c_int) -> io::Result<Vec<(c_int, u8)>> {
         let Ok(pid) = entry?.file_name().to_string_lossy().parse::<c_int>() else {
             continue;
         };
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // The command name is parenthesized and may contain spaces or parentheses.
-        let Some((_, rest)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let mut fields = rest.split_whitespace();
-        let state = fields.next().map_or(b'?', |s| s.as_bytes()[0]);
-        if let Some(Ok(parent)) = fields.next().map(str::parse) {
+        if let Some((state, parent)) = stat(pid) {
             children.entry(parent).or_default().push((pid, state));
         }
     }

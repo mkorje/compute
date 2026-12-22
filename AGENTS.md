@@ -37,7 +37,9 @@ practical and ordinary commands such as `compute status` over SSH.
   CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE. src/caps.rs clears ambient and
   inheritable sets for every job and helper. Only dumps keep CAP_SYS_PTRACE,
   which Yama requires because the job is CRIU's sibling. Restores recreate
-  the job as CRIU's child for the supervisor to adopt. CRIU restores image
+  the job as CRIU's child for the supervisor to adopt. The job can rewrite
+  its recorded PID, so the supervisor dumps only a verified child, and
+  every other compute process clears its capabilities. CRIU restores image
   capabilities unchecked, so compute, run as the pre-resume script, kills
   restored processes that hold any. Jobs lead their own session and start
   at a random PID in the upper half of pid_max. A restore needs the same

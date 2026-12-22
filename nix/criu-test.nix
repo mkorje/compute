@@ -15,13 +15,24 @@ let
         i += 1
         time.sleep(0.1)
   '';
+  # Marks a stored submission as a CRIU job, as the job itself could.
+  flip = pkgs.writeText "flip.py" ''
+    import sys
+    header, rest = open(sys.argv[1], "rb").read().split(b"\0", 1)
+    fields = header.split(b" ")
+    fields.insert(1, b"criu")
+    open(sys.argv[1], "wb").write(b" ".join(fields) + b"\0" + rest)
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "compute-criu";
   nodes.worker = {
     imports = [ module ];
     virtualisation = {
-      additionalPaths = [ counting ];
+      additionalPaths = [
+        counting
+        flip
+      ];
       memorySize = 2048;
       cores = 2;
     };
@@ -210,5 +221,57 @@ pkgs.testers.runNixOSTest {
         t.assertIn("failed", worker.succeed(f"cat {queue}/{victim}/result"))
         worker.succeed(f"grep -q 'holds capabilities' {queue}/{victim}/log")
         worker.fail("pgrep -u tester -f time.sleep")
+
+    with subtest("a tampered PID cannot aim a dump at another process"):
+        worker.succeed(
+            "systemd-run --unit secret -p StandardOutput=null -p StandardError=null"
+            " ${python} -c 'import time; time.sleep(600)'"
+        )
+        secret = worker.wait_until_succeeds(
+            "systemctl show -P MainPID secret | grep -vx 0"
+        ).strip()
+        aimed = as_tester(
+            f"compute worker submit --criu --interval 2 -- ${python} ${counting} {queue}/never"
+        ).strip()
+        atask = f"{queue}/{aimed}/compute/jobs/task"
+        worker.wait_until_succeeds(f"test -L {atask}/current", timeout=60)
+        as_tester("compute worker pause")
+        worker.wait_until_succeeds(
+            f"grep -q 'paused after a checkpoint' {queue}/{aimed}/log", timeout=90
+        )
+        as_tester(f"sh -c 'echo {secret} > {atask}/pid'")
+        as_tester("compute worker resume")
+        try:
+            worker.wait_until_succeeds(f"test -e {queue}/{aimed}/result", timeout=60)
+        finally:
+            print(worker.execute(f"cat {queue}/{aimed}/log; find {queue}/{aimed} -name '*.img'")[1])
+        t.assertIn("failed", worker.succeed(f"cat {queue}/{aimed}/result"))
+        worker.succeed(f"grep -q 'not the restored job' {queue}/{aimed}/log")
+        worker.fail(f"find {queue}/{aimed} -name '*-{secret}.img' | grep .")
+        worker.succeed(f"kill -0 {secret}")
+        worker.fail("pgrep -u tester -f ${counting}")
+
+    with subtest("editing its command cannot give a DMTCP job capabilities"):
+        flipped = as_tester(
+            f"compute worker submit --interval 2 -- ${python} ${counting} {queue}/never"
+        ).strip()
+        worker.wait_until_succeeds(
+            f"ls {queue}/{flipped}/compute/jobs/task/*.dmtcp", timeout=60
+        )
+        as_tester("compute worker pause")
+        worker.wait_until_succeeds(
+            f"grep -q 'paused after a checkpoint' {queue}/{flipped}/log", timeout=90
+        )
+        as_tester(f"${python} ${flip} {queue}/{flipped}/command")
+        counted = f"{queue}/{flipped}/work/numbers"
+        before = int(worker.succeed(f"wc -l < {counted}"))
+        as_tester("compute worker resume")
+        # A DMTCP restart keeps mtcp_restart's command line, so watch the output.
+        worker.wait_until_succeeds(f"test $(wc -l < {counted}) -gt {before}", timeout=60)
+        drain = worker.succeed("systemctl show -P MainPID compute-queue.service").strip()
+        for pid in worker.succeed("pgrep -u tester").split():
+            if pid != drain:
+                t.assertEqual(caps(pid), none, worker.succeed(f"ps -o args= -p {pid} || true"))
+        t.assertIn("cancelled", as_tester(f"compute worker cancel {flipped}"))
   '';
 }

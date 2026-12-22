@@ -473,7 +473,9 @@ take up to ten minutes.
 
 The queue service holds the capabilities, and compute passes them to CRIU
 alone. Jobs and helpers start without any, and restores run without
-CAP_SYS_PTRACE. CRIU restores the capabilities recorded in an image, so a
+CAP_SYS_PTRACE. A job can edit its own records, so the supervisor checks
+that the process it dumps is its own child, and compute drops the
+capabilities in every process that does not run CRIU. CRIU restores the capabilities recorded in an image, so a
 hook kills any restored process that holds one. A bug in CRIU's dump could
 still expose CAP_SYS_PTRACE to a hostile job. As with the rest of the
 queue, run only trusted commands. experiments/cuda records the reasoning.

@@ -42,9 +42,7 @@ fn check(result: c_int) -> io::Result<()> {
     }
 }
 
-/// Run between fork and exec, so the new program starts without capabilities.
-/// It neither allocates nor takes locks.
-pub fn drop_all() -> io::Result<()> {
+fn clear_ambient() -> io::Result<()> {
     // SAFETY: PR_CAP_AMBIENT takes three further integer arguments.
     check(unsafe {
         prctl(
@@ -54,7 +52,13 @@ pub fn drop_all() -> io::Result<()> {
             0 as c_ulong,
             0 as c_ulong,
         )
-    })?;
+    })
+}
+
+/// Run between fork and exec, so the new program starts without capabilities.
+/// It neither allocates nor takes locks.
+pub fn drop_all() -> io::Result<()> {
+    clear_ambient()?;
     let mut header = Header {
         version: VERSION_3,
         pid: 0,
@@ -66,6 +70,18 @@ pub fn drop_all() -> io::Result<()> {
         half.inheritable = 0;
     }
     // SAFETY: as above. Lowering the inheritable set needs no privilege.
+    check(unsafe { capset(&mut header, data.as_ptr()) })
+}
+
+/// Give up every capability for good, in a process that will not use CRIU.
+pub fn clear() -> io::Result<()> {
+    clear_ambient()?;
+    let mut header = Header {
+        version: VERSION_3,
+        pid: 0,
+    };
+    let data = [Data::default(); 2];
+    // SAFETY: version 3 reads two Data entries. Lowering needs no privilege.
     check(unsafe { capset(&mut header, data.as_ptr()) })
 }
 
@@ -113,6 +129,19 @@ mod tests {
         unsafe { child.pre_exec(drop_all) };
         let mut child = child.spawn().unwrap();
         // Tests run unprivileged, so this mainly checks the calls succeed.
+        let privileged = held(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!privileged.unwrap());
+    }
+
+    #[test]
+    fn clearing_leaves_no_capabilities() {
+        let mut child = Command::new("sleep");
+        child.arg("5");
+        // SAFETY: clear only makes system calls.
+        unsafe { child.pre_exec(clear) };
+        let mut child = child.spawn().unwrap();
         let privileged = held(child.id());
         child.kill().unwrap();
         child.wait().unwrap();

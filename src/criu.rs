@@ -5,9 +5,9 @@
 //! receive neither. Dumps need both, because Yama lets a process without
 //! CAP_SYS_PTRACE trace only its descendants and the job is CRIU's sibling.
 //! Restores keep only CAP_CHECKPOINT_RESTORE. The job returns as CRIU's
-//! child and this process adopts it as a subreaper. CRIU restores
-//! capabilities from the image unchecked, so the pre-resume hook kills any
-//! restored task that holds one before it runs.
+//! child and this process adopts it as a subreaper, and only ever dumps that
+//! child. CRIU restores capabilities from the image unchecked, so the
+//! pre-resume hook kills any restored task that holds one before it runs.
 use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -85,8 +85,18 @@ pub fn resume(dir: &Path) -> Result<ExitStatus> {
     // SAFETY: lower only makes a system call.
     unsafe { restore.pre_exec(|| caps::lower(caps::CAP_SYS_PTRACE)) };
     run(restore, &image, "restore")?;
-    // CRIU has exited, so the restored job is our child now.
-    let suspended = read_pids(&image.join("cuda"))?;
+    // CRIU has exited, so the restored job is our child now. The job can
+    // rewrite its recorded PID, and this process may dump any process, so
+    // supervise nothing but a child.
+    if !supervise::is_child(pid) {
+        supervise::signal_all(supervise::SIGKILL)?;
+        return Err("the recorded PID is not the restored job".into());
+    }
+    let tree = supervise::tree(pid)?;
+    let suspended: Vec<_> = read_pids(&image.join("cuda"))?
+        .into_iter()
+        .filter(|pid| tree.contains(pid))
+        .collect();
     if let Err(err) = cuda("resume", &suspended) {
         supervise::signal(&supervise::tree(pid)?, supervise::SIGKILL);
         return Err(format!("cannot restore GPU state: {err}").into());
