@@ -347,6 +347,22 @@ fn note(dir: &Path, message: &str) {
     }
 }
 
+/// Confine a job's writes to its own directory, its unit's runtime directory,
+/// temporary files, devices and /proc. The queue, its markers, other jobs
+/// and the job's own cgroup limits stay out of reach.
+fn confine(dir: &Path) -> io::Result<crate::landlock::Sandbox> {
+    let runtime = crate::shutdown::runtime();
+    let mut writable = vec![
+        dir,
+        Path::new("/tmp"),
+        Path::new("/var/tmp"),
+        Path::new("/dev"),
+        Path::new("/proc"),
+    ];
+    writable.extend(runtime.as_deref());
+    crate::landlock::Sandbox::new(&writable)
+}
+
 fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     let Submission {
         interval,
@@ -394,6 +410,10 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         // SAFETY: drop_all only makes system calls.
         unsafe { command.pre_exec(crate::caps::drop_all) };
     }
+    // Registered last, so that Budget has already moved the job into its cgroup.
+    let sandbox = confine(dir)?;
+    // SAFETY: enter only makes system calls.
+    unsafe { command.pre_exec(move || sandbox.enter()) };
     let log = OpenOptions::new()
         .create(true)
         .append(true)

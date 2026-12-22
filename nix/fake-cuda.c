@@ -1,9 +1,18 @@
 // A test double for the driver's process checkpoint API. This exercises
 // compute-cuda's calls and records the PID, without simulating GPU memory.
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 
-#define STATE "/var/lib/compute-queue/parked-pid"
+// compute-cuda runs confined to the job, whose directory compute passes as
+// XDG_STATE_HOME. Unlike the runtime directory, it survives a reboot.
+static const char *state_path(void) {
+    static char path[4096];
+    const char *dir = getenv("XDG_STATE_HOME");
+    snprintf(path, sizeof path, "%s/parked-pid", dir ? dir : ".");
+    return path;
+}
+#define STATE state_path()
 
 int cuInit(unsigned flags) { return 0; }
 

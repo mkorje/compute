@@ -128,7 +128,7 @@ pkgs.testers.runNixOSTest {
           t.assertIn("gpu_pct=98.0", user("mode"))
           worker.succeed("touch /run/video")
           wait("grep -q 'reason=external-video' /run/compute-pressure/state")
-          wait(f"test -e {root}/parked-pid")
+          wait(f"test -e {job}/parked-pid")
           before = progress()
           t.assertIn("external_video_pct=85.0", user("mode"))
           t.assertIn("paused", user(f"inspect {job_id}"))
@@ -153,7 +153,7 @@ pkgs.testers.runNixOSTest {
             ''
           else
             ''
-              worker.succeed(f"test $(cat {root}/parked-pid) = {pid}")
+              worker.succeed(f"test $(cat {job}/parked-pid) = {pid}")
             ''
         }
         # Clear the foreground condition and verify automatic resume first.
@@ -185,6 +185,6 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"grep -qx {pid} {task}/current/cuda")
         wait(f"grep -qx completed {job}/result")
         t.assertEqual(progress(), list(range(1, 301)))
-        worker.fail(f"test -e {root}/parked-pid")
+        worker.fail(f"test -e {job}/parked-pid")
   '';
 }

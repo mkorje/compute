@@ -27,6 +27,10 @@ practical and ordinary commands such as `compute status` over SSH.
   need no systemd privileges. src/supervise.rs makes the drain a child
   subreaper so that they reach daemonized processes such as DMTCP's
   coordinator.
+- src/landlock.rs confines each queued job's writes to its job directory,
+  the runtime directory, temporary directories, /dev and /proc, and scopes
+  its signals and abstract sockets. The drain enters the ruleset last
+  before exec, after the cgroup move. Jobs fail without Landlock.
 - src/main.rs launches or resumes single-process DMTCP jobs. DMTCP syncs
   compressed images, but compute must sync its own job metadata before
   launch. src/shutdown.rs requests a fresh image before planned stops.

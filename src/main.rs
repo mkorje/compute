@@ -2,6 +2,7 @@ mod caps;
 mod client;
 mod criu;
 mod jobs;
+mod landlock;
 mod nix;
 mod pressure;
 mod queue;

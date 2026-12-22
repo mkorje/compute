@@ -212,6 +212,15 @@ its coordinator. Stage inputs with `--input` and Nix environments with the
 options below. Set `services.compute.worker.network.enable = true;` for jobs
 that need the host's network.
 
+Jobs run as the queue's account, which also owns the queue, every other job
+and the job's own cgroup. compute therefore starts each job under a Landlock
+ruleset that allows writes only beneath the job's directory, the worker's
+runtime directory, the service's private `/tmp` and `/var/tmp`, `/dev` and
+`/proc`. A job cannot change the queue's markers, other jobs or its own
+limits. Since Linux 6.12 it also cannot signal processes outside the job,
+such as the drain. Reads are unaffected. Workers need a kernel with Landlock
+enabled, as NixOS kernels are by default. Elsewhere jobs fail to start.
+
 A systemd path unit activates the worker when jobs arrive and after boot.
 The default configuration runs one queued CPU job at a time. Checkpointing defaults to once an hour.
 An interruption before the first checkpoint can leave the job failed.

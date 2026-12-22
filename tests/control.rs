@@ -8,7 +8,11 @@ struct Queue(PathBuf);
 
 impl Queue {
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("compute-{name}-{}", std::process::id()));
+        Self::under(&std::env::temp_dir(), name)
+    }
+
+    fn under(base: &Path, name: &str) -> Self {
+        let root = base.join(format!("compute-{name}-{}", std::process::id()));
         fs::create_dir_all(root.join("pending")).unwrap();
         Self(root)
     }
@@ -100,6 +104,27 @@ fn cancel_stops_the_whole_job_and_skips_queued_work() {
             .unwrap()
             .success()
     );
+}
+
+#[test]
+fn jobs_write_only_inside_their_own_directory() {
+    // Jobs may write to /tmp, so keep this queue elsewhere.
+    let queue = Queue::under(Path::new(env!("CARGO_TARGET_TMPDIR")), "confined");
+    let script = "echo ok > inside && echo ok > ../beside \
+        && ! echo forged > ../../mode && ! echo forged > ../../pending/forged \
+        && ! kill -0 $PPID && touch confined";
+    let (_, dir) = queue.submit(&["--no-checkpoint", "--", "sh", "-c", script]);
+    exits(queue.drain());
+    assert_eq!(
+        read(&dir.join("result")),
+        "completed",
+        "{}",
+        read(&dir.join("log"))
+    );
+    assert!(dir.join("work/confined").exists());
+    assert!(dir.join("beside").exists());
+    assert!(!queue.0.join("mode").exists());
+    assert!(!queue.0.join("pending/forged").exists());
 }
 
 #[test]
