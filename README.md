@@ -397,11 +397,14 @@ manual pauses and configured temperature and memory safeguards.
 CPU quotas apply to each queued job's assigned logical CPUs via cgroup v2.
 A four-CPU job at 25% gets one CPU's worth of time across its four CPUs.
 Declared services are unaffected. The monitor sleeps one second between samples. NVIDIA polling adds latency.
-`busy` measures user.slice CPU consumption as a percentage of machine
-capacity. `cpu`, `io` and `memory` are optional Linux pressure stall
-percentages (some avg10). CPU and I/O pressure in user.slice throttle at
-half the threshold and pause at the threshold. Memory pressure is system
-wide. Missing PSI metrics are skipped.
+Every workload outside `compute.slice` has priority: desktop sessions,
+system services such as Frigate, Nix builds, virtual machines and any
+slice added later. `busy` measures their combined CPU consumption as a
+percentage of machine capacity. `cpu`, `io` and `memory` are optional
+Linux pressure stall percentages (some avg10), taken from whichever
+top-level cgroup outside `compute.slice` stalls most, so compute's own
+stalls never pause it. CPU and I/O pressure throttle at half the threshold
+and pause at the threshold. Missing PSI metrics are skipped.
 
 Low available RAM, high memory pressure or a configured `maxCpuTempC`
 limit requests a checkpoint and pause. Jobs without checkpoints suspend
@@ -410,7 +413,7 @@ hwmon inputs. If the temperature limit is set and no sensor is readable,
 work stays paused. An enabled monitor that stops reporting also pauses
 the queue. These controls supplement the host's thermal protection.
 
-`gpuProcesses` matches exact Linux task names in user.slice (up to 15
+`gpuProcesses` matches exact Linux task names outside `compute.slice` (up to 15
 characters). Even an idle match parks GPU jobs, while CPU jobs may still
 run at reduced quota. Manual `pause --gpu` still applies queue-wide.
 Each level clears after continuous relief for `cooldown` seconds.

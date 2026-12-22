@@ -24,7 +24,7 @@ let
     mkOption {
       type = types.nullOr (types.ints.between 1 100);
       default = null;
-      description = "Pause at this percentage of ${resource} stalls averaged over 10 seconds.";
+      description = "Pause when ${resource} stalls any top-level cgroup outside compute.slice for this percentage of the last 10 seconds.";
     };
   slots = [
     "compute-queue"
@@ -150,7 +150,7 @@ in
       busy = mkOption {
         type = types.ints.between 1 100;
         default = 50;
-        description = "Throttle when user.slice consumes this percentage of CPU capacity.";
+        description = "Throttle when everything outside compute.slice consumes this percentage of CPU capacity.";
       };
       maxCpuTempC = mkOption {
         type = types.nullOr types.ints.positive;
@@ -162,9 +162,9 @@ in
         default = null;
         description = "Pause when available system memory falls below this many MiB.";
       };
-      cpu = pressureLimit "user.slice CPU";
-      io = pressureLimit "user.slice I/O";
-      memory = pressureLimit "system memory";
+      cpu = pressureLimit "CPU";
+      io = pressureLimit "I/O";
+      memory = pressureLimit "memory";
       gpu = {
         enable = lib.mkEnableOption "NVIDIA device zero telemetry and foreground GPU detection";
         externalPercent = gpuLimit "Park queued GPU work at this combined external SM utilisation percentage.";
@@ -176,7 +176,7 @@ in
       gpuProcesses = mkOption {
         type = types.listOf (types.strMatching "[a-zA-Z0-9._+-]{1,15}");
         default = [ ];
-        description = "Exact Linux task names in user.slice that request an in-memory GPU pause.";
+        description = "Exact Linux task names outside compute.slice that request an in-memory GPU pause.";
       };
       cooldown = mkOption {
         type = types.ints.unsigned;

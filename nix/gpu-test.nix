@@ -142,7 +142,7 @@ pkgs.testers.runNixOSTest {
     ''}
     prior = int(worker.succeed(f"grep -c 'suspended in memory' {job}/log || true"))
     with subtest("foreground activity parks the GPU without a disk image"):
-        worker.succeed("systemd-run --unit=test-game --slice=user.slice --uid=tester ${lib.getExe pkgs.python3} ${foreground}")
+        worker.succeed("systemd-run --unit=test-game --uid=tester ${lib.getExe pkgs.python3} ${foreground}")
         wait(f"test $(grep -c 'suspended in memory' {job}/log) -ge {prior+1}")
         worker.succeed(f"grep -q 'released GPU state' {job}/log")
         worker.fail(f"test -e {task}/current")
@@ -160,7 +160,7 @@ pkgs.testers.runNixOSTest {
         before = progress()
         worker.succeed("systemctl stop test-game.service")
         wait(f"grep -qx {before[-1]+5} {job}/log")
-        worker.succeed("systemd-run --unit=test-game --slice=user.slice --uid=tester ${lib.getExe pkgs.python3} ${foreground}")
+        worker.succeed("systemd-run --unit=test-game --uid=tester ${lib.getExe pkgs.python3} ${foreground}")
         wait(f"test $(grep -c 'suspended in memory' {job}/log) -ge {prior+2}")
         before = progress()
         user("pause --gpu")
@@ -170,6 +170,15 @@ pkgs.testers.runNixOSTest {
         user("resume")
         wait(f"grep -qx {before[-1]+5} {job}/log")
         worker.fail(f"test -e {task}/current")
+
+    with subtest("CPU load from system services throttles compute"):
+        worker.succeed(
+            "systemd-run --unit=test-load ${pkgs.bash}/bin/sh -c"
+            " '${pkgs.coreutils}/bin/yes > /dev/null & ${pkgs.coreutils}/bin/yes > /dev/null'"
+        )
+        wait("grep -q 'action=throttle mode=background reason=foreground-load cpu_pct=50 ' /run/compute-pressure/state")
+        worker.succeed("systemctl stop test-load.service")
+        wait("grep -q 'action=run' /run/compute-pressure/state")
 
     with subtest("the queue captures GPU state during guest shutdown and restores after boot"):
         user("pause --gpu")

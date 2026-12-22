@@ -1,14 +1,18 @@
 //! A separate, unprivileged monitor owns a volatile pause request. Manual
 //! pauses live in the queue and survive both monitor restarts and reboots.
+//! Everything outside compute's slice has priority: desktops, services,
+//! builds and machines alike. Compute's own stalls never count.
 mod gpu;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::queue;
+use crate::resources::SLICE;
 
 pub const DIRECTORY: &str = "/run/compute-pressure";
+const CGROUPS: &str = "/sys/fs/cgroup";
 
 fn avg10(input: &str) -> Option<f64> {
     input
@@ -16,6 +20,29 @@ fn avg10(input: &str) -> Option<f64> {
         .find(|line| line.starts_with("some "))?
         .split_whitespace()
         .find_map(|field| field.strip_prefix("avg10=")?.parse().ok())
+}
+
+// Top-level cgroups other than compute's, including any created later.
+fn others(root: &Path) -> Vec<PathBuf> {
+    let ours = Path::new(SLICE).file_name();
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| Some(entry.file_name().as_os_str()) != ours)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+// The most stalled of those groups, or none without PSI.
+fn pressure(groups: &[PathBuf], resource: &str) -> Option<f64> {
+    groups
+        .iter()
+        .filter_map(|group| fs::read_to_string(group.join(format!("{resource}.pressure"))).ok())
+        .filter_map(|text| avg10(&text))
+        .reduce(f64::max)
 }
 
 fn foreground(names: &[String]) -> bool {
@@ -31,7 +58,7 @@ fn foreground(names: &[String]) -> bool {
             && fs::read_to_string(path.join("comm"))
                 .is_ok_and(|name| names.iter().any(|wanted| wanted == name.trim_end()))
             && fs::read_to_string(path.join("cgroup"))
-                .is_ok_and(|cgroup| cgroup.contains(":/user.slice/"))
+                .is_ok_and(|cgroup| !cgroup.contains(":/compute.slice/"))
     })
 }
 
@@ -189,28 +216,42 @@ fn cpu_temperature() -> Option<f64> {
         .map(|t| t as f64 / 1000.)
 }
 
+fn usage(group: &Path) -> Option<u64> {
+    fs::read_to_string(group.join("cpu.stat"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("usage_usec ")?.parse().ok())
+}
+
+// CPU time used outside compute's slice, from the whole machine's total.
 #[derive(Default)]
-struct Activity(Option<(Instant, u64)>);
+struct Activity(Option<(Instant, u64, Option<u64>)>);
 impl Activity {
     fn sample(&mut self) -> f64 {
-        let Ok(stat) = fs::read_to_string("/sys/fs/cgroup/user.slice/cpu.stat") else {
+        let Some(total) = usage(Path::new(CGROUPS)) else {
             self.0 = None;
             return 0.;
         };
-        let Some(us) = stat
-            .lines()
-            .find_map(|line| line.strip_prefix("usage_usec ")?.parse::<u64>().ok())
-        else {
-            return 0.;
-        };
+        let ours = usage(Path::new(SLICE));
         let now = Instant::now();
-        let Some((before, previous)) = self.0.replace((now, us)) else {
+        let Some((before, previous, was)) = self.0.replace((now, total, ours)) else {
             return 0.;
         };
         let elapsed = now.duration_since(before).as_secs_f64();
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        (us.saturating_sub(previous) as f64 / (elapsed * 10000. * cores as f64)).min(100.)
+        let others = other_usage(total.saturating_sub(previous), was, ours);
+        (others as f64 / (elapsed * 10000. * cores as f64)).min(100.)
     }
+}
+
+// systemd removes an idle slice and recreates it from zero later.
+fn other_usage(total: u64, was: Option<u64>, ours: Option<u64>) -> u64 {
+    let ours = match (was, ours) {
+        (Some(was), Some(now)) if now >= was => now - was,
+        (_, Some(now)) => now,
+        (_, None) => 0,
+    };
+    total.saturating_sub(ours)
 }
 
 #[derive(Default)]
@@ -224,14 +265,10 @@ struct Sample {
 }
 
 fn sample(activity: &mut Activity, mode: &str, names: &[String]) -> Sample {
+    let others = others(Path::new(CGROUPS));
     Sample {
         load: activity.sample(),
-        psi: [
-            "/sys/fs/cgroup/user.slice/cpu.pressure",
-            "/sys/fs/cgroup/user.slice/io.pressure",
-            "/proc/pressure/memory",
-        ]
-        .map(|p| fs::read_to_string(p).ok().and_then(|s| avg10(&s))),
+        psi: ["cpu", "io", "memory"].map(|resource| pressure(&others, resource)),
         temp: cpu_temperature(),
         available: fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
             s.lines().find_map(|line| {
@@ -353,7 +390,7 @@ pub fn monitor() -> io::Result<()> {
         let quota = pct(&mode, level);
         let reason = if reason.is_empty() { "clear" } else { reason };
         let summary = format!(
-            "action={action} mode={mode} reason={reason} cpu_pct={quota} user_cpu_pct={:.1} cpu_psi={} io_psi={} memory_psi={} cpu_c={} available_mib={}",
+            "action={action} mode={mode} reason={reason} cpu_pct={quota} other_cpu_pct={:.1} cpu_psi={} io_psi={} memory_psi={} cpu_c={} available_mib={}",
             s.load,
             metric(s.psi[0]),
             metric(s.psi[1]),
@@ -417,6 +454,37 @@ mod tests {
         assert_eq!(decide(&s, &l, "unlimited").0, Hold);
         assert_eq!(pct("quiet", Run), 25);
         assert_eq!(pct("quiet", Throttle), 10);
+    }
+    #[test]
+    fn only_groups_outside_compute_count() {
+        let root = std::env::temp_dir().join(format!("compute-cgroups-{}", std::process::id()));
+        for (group, cpu) in [
+            ("compute.slice", 90.),
+            ("system.slice", 12.),
+            ("user.slice", 3.),
+        ] {
+            fs::create_dir_all(root.join(group)).unwrap();
+            fs::write(
+                root.join(group).join("cpu.pressure"),
+                format!("some avg10={cpu} avg60=0.00 avg300=0.00 total=1\n"),
+            )
+            .unwrap();
+        }
+        fs::create_dir(root.join("init.scope")).unwrap();
+        fs::write(root.join("cpu.pressure"), "some avg10=95.00\n").unwrap();
+        let groups = others(&root);
+        let found = (
+            pressure(&groups, "cpu"),
+            pressure(&groups, "io"),
+            groups.len(),
+        );
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, (Some(12.), None, 3));
+        // A busy compute slice leaves the rest of the machine idle.
+        assert_eq!(other_usage(4_000, Some(1_000), Some(4_500)), 500);
+        // A recreated slice starts from zero.
+        assert_eq!(other_usage(4_000, Some(9_000), Some(1_000)), 3_000);
+        assert_eq!(other_usage(4_000, Some(9_000), None), 4_000);
     }
     #[test]
     fn lower_level_can_resume_without_full_idle() {
