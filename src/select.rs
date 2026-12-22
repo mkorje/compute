@@ -118,7 +118,7 @@ fn local(probe_gpu: bool) -> Result<Load> {
         }
         .into(),
         memory: resources::memory(),
-        disk: Some(crate::storage::available(&crate::queue::root())?),
+        disk: Some(crate::storage::uncommitted(&crate::queue::root())?),
         vram: if probe_gpu {
             resources::gpu().map(|g| g.0)
         } else {
@@ -128,11 +128,16 @@ fn local(probe_gpu: bool) -> Result<Load> {
     })
 }
 
-pub fn admit(job: &Submission) -> Result<()> {
+pub fn admit(job: &Submission, delivered: bool) -> Result<()> {
     let mut worker = local(job.request.gpu)?;
     // Standalone CRIU experiments run without the NixOS module.
     if resources::policy("criu").is_none() {
         worker.criu = true;
+    }
+    // A scheduler has durably assigned this job. A transient dip after
+    // staging should wait in the queue rather than lose its receipt.
+    if delivered {
+        worker.disk = Some(u64::MAX);
     }
     worker.fits(job)
 }

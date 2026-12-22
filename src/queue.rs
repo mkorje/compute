@@ -261,8 +261,8 @@ pub fn store(
     delivery: Option<&str>,
 ) -> Result<String> {
     let job = decode(data)?;
-    if route.is_none() && delivery.is_none() {
-        crate::select::admit(&job)?;
+    if route.is_none() {
+        crate::select::admit(&job, delivery.is_some())?;
     }
     let args = job.args;
     let root = root();
@@ -754,7 +754,18 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         let dir = root.join(&id);
         let lock = File::open(&dir)?;
         let job = decode(&read_job_file(&dir.join("command"))?)?;
-        let needed = crate::storage::budget(&job);
+        let mut needed = crate::storage::budget(&job);
+        if begun(&dir) && job.interval != 0 {
+            // The last good image already occupies blocks. Reserve its
+            // replacement without demanding two more images after reboot.
+            let previous = crate::jobs::checkpoint(&dir).0;
+            if previous > 0 {
+                needed = job
+                    .request
+                    .disk
+                    .saturating_add(previous.max(crate::storage::image(&job)));
+            }
+        }
         let r = job.request;
         match lock.try_lock() {
             Ok(()) => {

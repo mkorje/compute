@@ -48,6 +48,8 @@ let
       IOSchedulingClass = "idle";
     };
   };
+  quota = cfg.worker.storage.quota;
+  limited = hasQueue && quota != null;
   queueDir = "/var/lib/compute-queue";
   pressureDir = "/run/compute-pressure";
   # Worker services' root directories, where systemd creates mount points.
@@ -145,6 +147,24 @@ in
         description = "Seconds of continuous quiet before automatic resume.";
       };
     };
+    worker.storage.quota = mkOption {
+      default = null;
+      type = types.nullOr (
+        types.submodule {
+          options = {
+            group = mkOption {
+              type = types.strMatching "1/[1-9][0-9]*";
+              description = "Existing dedicated parent qgroup containing the queue subvolume.";
+            };
+            limitMiB = mkOption {
+              type = types.ints.positive;
+              description = "Referenced byte limit in MiB for the queue and native snapshots.";
+            };
+          };
+        }
+      );
+      description = "Set a persistent limit on an administrator-provisioned Btrfs quota group. Never enables quotas.";
+    };
     worker.storage.backend = mkOption {
       type = types.enum [
         "reflink"
@@ -238,6 +258,7 @@ in
     ];
     environment.etc = {
       "compute/capacity".text = ''
+        qgroup=${if limited then quota.group else ""}
         diskBackend=${if cfg.worker.snapshotWork then cfg.worker.storage.backend else "reflink"}
         diskReserve=${if cfg.storage.reserveMiB == null then "auto" else toString cfg.storage.reserveMiB}
         vramReserve=${
@@ -316,7 +337,45 @@ in
       })
     );
     systemd.services =
-      lib.optionalAttrs hasQueue { compute-reclaim = reclaim queueUser queueDir "queue"; }
+      lib.optionalAttrs limited {
+        compute-quota = {
+          description = "Limit the dedicated compute queue Btrfs qgroup";
+          after = [ "systemd-tmpfiles-setup.service" ];
+          wantedBy = [ "multi-user.target" ];
+          unitConfig.RequiresMountsFor = queueDir;
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            WorkingDirectory = queueDir;
+            ProtectHome = true;
+            PrivateNetwork = true;
+            RuntimeDirectory = "compute-quota";
+          };
+          path = [
+            pkgs.btrfs-progs
+            pkgs.gawk
+            pkgs.coreutils
+          ];
+          script = ''
+            set -euo pipefail
+            test "$(stat -c %i .)" = 256
+            id=$(btrfs inspect-internal rootid .)
+            btrfs qgroup show -p --raw . | awk -v id="0/$id" -v group="${quota.group}" '
+              $1 == id {
+                split($4, parents, ",")
+                for (n in parents) if (parents[n] == group) found = 1
+              }
+              END { exit !found }'
+            btrfs qgroup limit ${toString quota.limitMiB}M ${quota.group} .
+            uuid=$(btrfs filesystem show "$PWD" | awk '/uuid:/ {print $NF; exit}')
+            group="/sys/fs/btrfs/$uuid/qgroups/${lib.replaceStrings [ "/" ] [ "_" ] quota.group}"
+            test -r "$group/referenced"
+            test -r "$group/max_referenced"
+            ln -sfn "$group" /run/compute-quota/group
+          '';
+        };
+      }
+      // lib.optionalAttrs hasQueue { compute-reclaim = reclaim queueUser queueDir "queue"; }
       // lib.optionalAttrs cfg.scheduler.enable {
         compute-scheduler-reclaim = reclaim "compute-scheduler" "/var/lib/compute-scheduler" "scheduler";
       }
@@ -387,6 +446,8 @@ in
           in
           {
             description = "Drain the persistent compute queue";
+            requires = lib.optional limited "compute-quota.service";
+            after = lib.optional limited "compute-quota.service";
             restartIfChanged = false;
             serviceConfig =
               workerConfig
@@ -404,22 +465,24 @@ in
                 ReadOnlyPaths = [ "+/" ];
                 MountAPIVFS = true;
                 BindPaths = [ queueDir ];
-                BindReadOnlyPaths = [
-                  "/nix/store"
-                  "/etc"
-                  "/run/current-system"
-                  # This bind follows switches, which /run/current-system's
-                  # does not. The current generation is also a GC root.
-                  "-/nix/var/nix/profiles"
-                  # CRIU looks for plugins here.
-                  "/var/empty"
-                  "-/bin"
-                  "-/usr/bin"
-                  "-${pressureDir}"
-                ]
-                ++ lib.optional gpu "-/run/opengl-driver"
-                ++ lib.optional cfg.worker.network.enable "-/run/systemd/resolve"
-                ++ map (path: "-${path}") cfg.worker.readablePaths;
+                BindReadOnlyPaths =
+                  lib.optional limited "/run/compute-quota"
+                  ++ [
+                    "/nix/store"
+                    "/etc"
+                    "/run/current-system"
+                    # This bind follows switches, which /run/current-system's
+                    # does not. The current generation is also a GC root.
+                    "-/nix/var/nix/profiles"
+                    # CRIU looks for plugins here.
+                    "/var/empty"
+                    "-/bin"
+                    "-/usr/bin"
+                    "-${pressureDir}"
+                  ]
+                  ++ lib.optional gpu "-/run/opengl-driver"
+                  ++ lib.optional cfg.worker.network.enable "-/run/systemd/resolve"
+                  ++ map (path: "-${path}") cfg.worker.readablePaths;
                 ProtectProc = "invisible";
                 ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
                 Environment =

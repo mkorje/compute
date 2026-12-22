@@ -201,6 +201,11 @@ pub fn state(dir: &Path, gpu: bool) -> String {
     if dir.join("cancel").exists() {
         return "cancelling".into();
     }
+    if !queue::scheduling()
+        && crate::storage::available(&queue::root()).is_ok_and(|space| space == 0)
+    {
+        return "waiting for disk space".into();
+    }
     if dir.join("paused").exists()
         || queue::paused(&queue::root())
         || (gpu

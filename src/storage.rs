@@ -24,6 +24,22 @@ fn headroom(stats: &str, policy: &str) -> io::Result<u64> {
 }
 
 pub fn available(path: &Path) -> io::Result<u64> {
+    let on_queue = path.starts_with(crate::queue::DEFAULT_ROOT);
+    let quota = if on_queue && crate::resources::policy("qgroup").is_some_and(|s| !s.is_empty()) {
+        let counter = |name: &str| -> io::Result<u64> {
+            std::fs::read_to_string(Path::new("/run/compute-quota/group").join(name))?
+                .trim()
+                .parse()
+                .map_err(io::Error::other)
+        };
+        // Leave room inside the quota for metadata and durable receipts.
+        let limit = counter("max_referenced")?;
+        limit
+            .saturating_sub(counter("referenced")?)
+            .saturating_sub((limit / 20).min(64 << 20))
+    } else {
+        u64::MAX
+    };
     let mut cmd = Command::new("stat");
     // SAFETY: only syscalls before exec, including on CRIU workers.
     unsafe {
@@ -39,12 +55,12 @@ pub fn available(path: &Path) -> io::Result<u64> {
             path.display()
         )));
     }
-    headroom(
+    Ok(quota.min(headroom(
         &String::from_utf8_lossy(&result.stdout),
         crate::resources::policy("diskReserve")
             .as_deref()
             .unwrap_or("0"),
-    )
+    )?))
 }
 
 // Disk is additional output/scratch space. For checkpointable jobs keep room
@@ -61,6 +77,28 @@ pub fn budget(job: &crate::queue::Submission) -> u64 {
         .disk
         .saturating_add(image(job).saturating_mul(2))
 }
+// Advertise the same conservative commitments as the launch lock. A
+// running job may still write its entire scratch and checkpoint budget.
+pub fn uncommitted(root: &Path) -> io::Result<u64> {
+    let mut left = available(root)?;
+    let pending = root.join("pending");
+    let guard = std::fs::File::open(&pending)?;
+    guard.lock_shared()?;
+    for id in crate::queue::ids(&pending)? {
+        let dir = root.join(id);
+        let lock = std::fs::File::open(&dir)?;
+        if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock()
+            && dir.join("cores").exists()
+        {
+            let command = crate::queue::read_job_file(&dir.join("command"))?;
+            let job =
+                crate::queue::decode(&command).map_err(|e| io::Error::other(e.to_string()))?;
+            left = left.saturating_sub(budget(&job));
+        }
+    }
+    Ok(left)
+}
+
 pub fn check(path: &Path, bytes: u64) -> io::Result<()> {
     if available(path)? <= bytes {
         return Err(io::Error::other(format!(
@@ -100,6 +138,7 @@ pub fn remote(host: &str, worker: bool, target: &str) -> Result<u64, Box<dyn std
 pub fn probe(target: &str) -> io::Result<u64> {
     let root = crate::queue::root();
     match target {
+        "queue" if !crate::queue::scheduling() => uncommitted(&root),
         "queue" => available(&root),
         "store" => available(Path::new("/nix/store")),
         id if crate::queue::is_id(id) => {
@@ -122,7 +161,7 @@ pub fn checkpoint(images: &Path) -> io::Result<()> {
     let command = crate::queue::read_job_file(&job.join("command"))?;
     let job_data = crate::queue::decode(&command).map_err(|e| io::Error::other(e.to_string()))?;
     let (previous, _) = crate::jobs::checkpoint(job);
-    check(images, image(&job_data).max(previous))
+    check(&actual, image(&job_data).max(previous))
 }
 
 #[cfg(test)]

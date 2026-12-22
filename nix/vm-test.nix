@@ -76,6 +76,18 @@ pkgs.testers.runNixOSTest {
         autoFormat = true;
       };
     };
+    # Only the disposable guest provisions filesystem-wide accounting.
+    systemd.services.compute-quota.preStart = ''
+      cd /var/lib/compute-queue
+      if ! btrfs qgroup show . >/dev/null 2>&1; then
+        btrfs quota enable .
+        btrfs quota rescan -w .
+        btrfs qgroup create 1/42 .
+        btrfs qgroup assign 0/5 1/42 .
+        btrfs filesystem sync .
+        btrfs quota rescan -w .
+      fi
+    '';
     services.journald.settings.Journal.Storage = "persistent";
     users.users.tester.isNormalUser = true;
     # World-readable files that jobs see only when listed.
@@ -89,6 +101,10 @@ pkgs.testers.runNixOSTest {
       worker.user = "tester";
       worker.snapshotWork = true;
       worker.storage.backend = "btrfs";
+      worker.storage.quota = {
+        group = "1/42";
+        limitMiB = 192;
+      };
       worker.readablePaths = [
         "/srv/shared"
         "/missing"
@@ -140,6 +156,14 @@ pkgs.testers.runNixOSTest {
         worker.require_unit_state("compute-queue.path", "active")
         worker.require_unit_state("compute-queue.service", "inactive")
 
+    with subtest("the kernel bounds queue writes"):
+        worker.wait_for_unit("compute-quota.service")
+        as_tester("compute worker load")
+        worker.fail("runuser -u tester -- compute worker submit --disk 200M --no-checkpoint -- true")
+        error = worker.fail(f"runuser -u tester -- dd if=/dev/zero of={queue}/large bs=1M count=220 conv=fsync 2>&1")
+        t.assertIn("Disk quota exceeded", error)
+        worker.succeed(f"rm -f {queue}/large", f"btrfs filesystem sync {queue}")
+
     with subtest("a submission activates the queue"):
         job_id = worker.succeed(
             f"runuser -u tester -- compute worker submit --interval 2 -- ${python} ${queued} {release}"
@@ -151,6 +175,9 @@ pkgs.testers.runNixOSTest {
         worker.wait_until_succeeds(f"test -L {task}/current", timeout=60)
         worker.succeed(f"test $(stat -c %i {job}/work) = 256", f"test $(stat -c %i {task}/current/work) = 256")
         worker.fail(f"touch {task}/current/work/forged")
+        for path in [f"{job}/work", f"{task}/current/work"]:
+            root_id = worker.succeed(f"btrfs inspect-internal rootid {path}").strip()
+            worker.succeed(f"btrfs qgroup show -p {queue} | grep -E '^0/{root_id} +.*1/42'")
         count = wait_for_lines(20)
         as_tester(f"compute worker checkpoint {job_id}")
         worker.wait_until_succeeds(f"grep -q 'manual checkpoint complete' {job}/log", timeout=60)
