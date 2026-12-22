@@ -375,11 +375,12 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             }
         }
         "retry" => {
-            let lock = File::open(&d)?;
-            lock.try_lock()?;
             if !d.join("result").exists() {
                 return Err("job has not finished".into());
             }
+            // Collection may still hold the lock briefly after publishing the result.
+            let lock = File::open(&d)?;
+            lock.lock()?;
             let token = crate::transfer::stage(queue::DEFAULT_ROOT, None, &d.join("work"))?;
             let command = fs::read(d.join("command"))?;
             let id = if queue::scheduling() {
