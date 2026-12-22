@@ -54,6 +54,7 @@ let
         print("proc writable")
     except PermissionError:
         print("proc protected")
+    print("oom score", open("/proc/self/oom_score_adj").read().strip())
     readable = {
         "home": "/home/tester/notes",
         "unlisted": "/srv/private/notes",
@@ -290,6 +291,7 @@ pkgs.testers.runNixOSTest {
             "own job writable",
             "drain protected",
             "proc protected",
+            "oom score 1000",
             "home hidden",
             "unlisted hidden",
             "listed visible",

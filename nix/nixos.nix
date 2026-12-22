@@ -43,6 +43,8 @@ let
     ExecStop = "${lib.getExe' cfg.package "compute"} checkpoint-active";
     TimeoutStopSec = 75;
     Nice = 19;
+    # If memory runs out anyway, the kernel kills compute's jobs first.
+    OOMScoreAdjust = 1000;
     IOSchedulingClass = "idle";
     PrivateDevices = true;
     PrivateTmp = true;
