@@ -359,7 +359,11 @@ pub fn monitor() -> io::Result<()> {
         psi: ["CPU_PRESSURE", "IO_PRESSURE", "MEMORY_PRESSURE"].map(limit),
         busy: limit("BUSY").unwrap_or(50.),
         temperature: limit("CPU_TEMP"),
-        reserve: limit("RESERVE_MIB"),
+        // Admission keeps the same amount free.
+        reserve: match crate::resources::ram_reserve() {
+            0 => None,
+            bytes => Some(bytes as f64 / (1 << 20) as f64),
+        },
     };
     let dir = Path::new(DIRECTORY);
     let mut policy = Policy::default();

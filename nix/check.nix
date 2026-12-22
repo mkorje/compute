@@ -18,7 +18,7 @@ let
           worker.user = "tester";
           worker.automatic = {
             enable = true;
-            cpu = 40;
+            cpu = 30;
             gpuProcesses = [ "example" ];
           };
           worker.snapshotWork = true;
@@ -47,6 +47,14 @@ assert services.compute-demo.serviceConfig.Slice == "compute.slice";
 assert services.compute-demo.wantedBy == [ "multi-user.target" ];
 assert services.compute-manual.wantedBy == [ ];
 assert slices.compute.sliceConfig.CPUWeight == "idle";
+# The monitor brings defaults for everything it watches.
+assert slices.compute.sliceConfig.MemoryMax == "90%";
+assert services.compute-pressure.environment.COMPUTE_CPU_PRESSURE == "30";
+assert services.compute-pressure.environment.COMPUTE_IO_PRESSURE == "15";
+assert services.compute-pressure.environment.COMPUTE_MEMORY_PRESSURE == "5";
+assert !(services.compute-pressure.environment ? COMPUTE_GPU_MONITOR);
+assert
+  builtins.match ".*ramReserve=auto.*" host.config.environment.etc."compute/capacity".text != null;
 pkgs.runCommand "compute-module-check" { } ''
   mkdir "$out"
   cp ${units."compute-pressure.service".unit}/compute-pressure.service "$out/"

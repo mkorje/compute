@@ -109,6 +109,11 @@ practical and ordinary commands such as `compute status` over SSH.
   zero and uses the workload cgroup to exclude our own tasks from pmon.
   The collector was sampled on auseklis. The full control loop with
   simulated encoder pressure is tested in nix/gpu-test.nix.
+- Everything outside compute.slice has priority, and compute's own stalls
+  never pause it. worker.automatic.enable alone should give a sensible
+  worker: the module defaults every threshold, and src/resources.rs
+  derives the RAM and VRAM reserves from the host's totals at runtime.
+  Admission and the monitor share those reserves.
 
 ## Development and verification
 

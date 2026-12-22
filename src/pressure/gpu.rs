@@ -89,9 +89,15 @@ impl Monitor {
         }
         const QUERY: &str = concat!(
             "--query-gpu=memory.free,utilization.gpu,power.draw,",
-            "temperature.gpu,utilization.encoder,utilization.decoder"
+            "temperature.gpu,utilization.encoder,utilization.decoder,memory.total"
         );
         let values = smi(&["--id=0", QUERY, "--format=csv,noheader,nounits"]).unwrap_or_default();
+        let total = values
+            .trim()
+            .split(',')
+            .nth(6)
+            .and_then(|mib| mib.trim().parse::<u64>().ok())
+            .map(|mib| mib << 20);
         let tasks = smi(&["pmon", "-i", "0", "-c", "1", "-s", "um"]).unwrap_or_default();
         let ours = fs::read_to_string(format!(
             "{}/compute-gpu.service/workload/cgroup.procs",
@@ -103,7 +109,7 @@ impl Monitor {
             processes(&tasks, &ours),
             !ours.is_empty(),
             mode,
-            Limits::config(),
+            Limits::config(crate::resources::vram_reserve(total)),
         )
     }
 
@@ -201,11 +207,11 @@ struct Limits {
     video: Option<f64>,
 }
 impl Limits {
-    fn config() -> Self {
+    fn config(reserve: u64) -> Self {
         Self {
             temp: limit("GPU_TEMP"),
             power: limit("GPU_POWER"),
-            reserve: limit("VRAM_MIB"),
+            reserve: (reserve > 0).then(|| reserve as f64 / (1 << 20) as f64),
             sm: limit("EXTERNAL_GPU"),
             video: limit("EXTERNAL_VIDEO"),
         }

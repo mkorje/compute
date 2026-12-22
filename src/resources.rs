@@ -218,28 +218,61 @@ pub fn policy(key: &str) -> Option<String> {
         })
 }
 
-fn reserve(key: &str) -> u64 {
-    policy(key)
-        .and_then(|value| value.parse::<u64>().ok())
+const MIB: u64 = 1 << 20;
+
+// A configured number of MiB, or by default a tenth of the total within
+// the given bounds.
+fn reserve(value: Option<&str>, total: Option<u64>, (min, max): (u64, u64)) -> u64 {
+    match value {
+        Some("auto") => total.map_or(min, |total| (total / 10).clamp(min, max)),
+        value => value
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(MIB),
+    }
+}
+
+/// RAM in bytes that compute leaves to everything else, by default a tenth
+/// of the total between 512 MiB and 8 GiB.
+pub fn ram_reserve() -> u64 {
+    let total = meminfo(
+        &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+        "MemTotal:",
+    );
+    reserve(
+        policy("ramReserve").as_deref(),
+        Some(total),
+        (512 * MIB, 8 << 30),
+    )
+}
+
+/// VRAM in bytes that GPU jobs leave free, by default a tenth of the
+/// device's total between 512 MiB and 2 GiB.
+pub fn vram_reserve(total: Option<u64>) -> u64 {
+    reserve(
+        policy("vramReserve").as_deref(),
+        total,
+        (512 * MIB, 2 << 30),
+    )
+}
+
+fn meminfo(info: &str, name: &str) -> u64 {
+    info.lines()
+        .find_map(|line| {
+            line.strip_prefix(name)?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
         .unwrap_or(0)
-        .saturating_mul(1 << 20)
+        * 1024
 }
 
 pub fn memory() -> u64 {
     let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let bytes = |name: &str| {
-        info.lines()
-            .find_map(|line| {
-                line.strip_prefix(name)?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            })
-            .unwrap_or(0)
-            * 1024
-    };
-    let available = bytes("MemAvailable:").saturating_sub(reserve("ramReserve"));
+    let bytes = |name: &str| meminfo(&info, name);
+    let available = bytes("MemAvailable:").saturating_sub(ram_reserve());
     let slice = std::path::Path::new(SLICE);
     let limit = fs::read_to_string(slice.join("memory.max"))
         .ok()
@@ -301,7 +334,7 @@ pub fn gpu() -> Option<(u64, String)> {
     let output = cmd
         .args([
             "--id=0",
-            "--query-gpu=uuid,memory.free",
+            "--query-gpu=uuid,memory.free,memory.total",
             "--format=csv,noheader,nounits",
         ])
         .output()
@@ -309,18 +342,20 @@ pub fn gpu() -> Option<(u64, String)> {
     if !output.status.success() {
         return None;
     }
-    let (free, id) = best_gpu(std::str::from_utf8(&output.stdout).ok()?)?;
-    Some((free.checked_sub(reserve("vramReserve"))?, id))
+    let (free, id, total) = best_gpu(std::str::from_utf8(&output.stdout).ok()?)?;
+    Some((free.checked_sub(vram_reserve(total))?, id))
 }
 
-fn best_gpu(csv: &str) -> Option<(u64, String)> {
+fn best_gpu(csv: &str) -> Option<(u64, String, Option<u64>)> {
     csv.lines()
         .filter_map(|line| {
-            let (id, free) = line.split_once(',')?;
-            Some((
-                free.trim().parse::<u64>().ok()?.checked_mul(1 << 20)?,
-                id.trim().to_owned(),
-            ))
+            let mut fields = line.split(',').map(str::trim);
+            let id = fields.next()?;
+            let free = fields.next()?.parse::<u64>().ok()?.checked_mul(MIB)?;
+            let total = fields
+                .next()
+                .and_then(|v| v.parse::<u64>().ok()?.checked_mul(MIB));
+            Some((free, id.to_owned(), total))
         })
         .max()
 }
@@ -344,8 +379,26 @@ mod tests {
             assert!(size(bad).is_err());
         }
         assert_eq!(
-            best_gpu("GPU-a, 4096\nGPU-b, 8192\nGPU-c, N/A"),
-            Some((8 << 30, "GPU-b".into()))
+            best_gpu("GPU-a, 4096, 8192\nGPU-b, 8192, 12288\nGPU-c, N/A, 8192"),
+            Some((8 << 30, "GPU-b".into(), Some(12 << 30)))
         );
+        assert_eq!(
+            best_gpu("GPU-a, 4096"),
+            Some((4 << 30, "GPU-a".into(), None))
+        );
+    }
+    #[test]
+    fn reserves_default_to_a_tenth_within_bounds() {
+        const G: u64 = 1 << 30;
+        let ram = (512 * MIB, 8 * G);
+        assert_eq!(reserve(Some("auto"), Some(62 * G), ram), 62 * G / 10);
+        assert_eq!(reserve(Some("auto"), Some(2 * G), ram), 512 * MIB);
+        assert_eq!(reserve(Some("auto"), Some(256 * G), ram), 8 * G);
+        assert_eq!(reserve(Some("auto"), None, ram), 512 * MIB);
+        assert_eq!(reserve(Some("2048"), Some(62 * G), ram), 2 * G);
+        // Explicit zero, older empty values and missing keys reserve nothing.
+        for value in [Some("0"), Some(""), None] {
+            assert_eq!(reserve(value, Some(62 * G), ram), 0);
+        }
     }
 }

@@ -13,19 +13,21 @@ let
   policy = cfg.worker.automatic;
   gpuMonitor = policy.gpu.enable;
   gpuLimit =
-    description:
+    default: description:
     mkOption {
       type = types.nullOr types.ints.positive;
-      default = null;
-      inherit description;
+      inherit default description;
     };
   pressureLimit =
-    resource:
+    resource: default:
     mkOption {
       type = types.nullOr (types.ints.between 1 100);
-      default = null;
-      description = "Pause when ${resource} stalls any top-level cgroup outside compute.slice for this percentage of the last 10 seconds.";
+      inherit default;
+      description = "Pause when ${resource} stalls any top-level cgroup outside compute.slice for this percentage of the last 10 seconds. Null disables the check.";
     };
+  # With the monitor, compute may fill most of RAM: it keeps a reserve free,
+  # pauses under pressure, and the OOM killer takes its jobs first.
+  automaticMemory = hasQueue && policy.enable;
   slots = [
     "compute-queue"
   ]
@@ -160,20 +162,30 @@ in
         description = "Checkpoint and pause at this CPU sensor temperature or if no supported sensor is readable.";
       };
       reserveMemoryMiB = mkOption {
-        type = types.nullOr types.ints.positive;
+        type = types.nullOr types.ints.unsigned;
         default = null;
-        description = "Pause when available system memory falls below this many MiB.";
+        description = ''
+          RAM to leave for everything outside compute. Admission keeps it
+          free and the monitor pauses when available memory falls below it.
+          Null uses a tenth of RAM, at least 512 MiB and at most 8 GiB.
+          Zero disables the reserve.
+        '';
       };
-      cpu = pressureLimit "CPU";
-      io = pressureLimit "I/O";
-      memory = pressureLimit "memory";
+      cpu = pressureLimit "CPU" 40;
+      io = pressureLimit "I/O" 15;
+      memory = pressureLimit "memory" 5;
       gpu = {
-        enable = lib.mkEnableOption "NVIDIA device zero telemetry and foreground GPU detection";
-        externalPercent = gpuLimit "Park queued GPU work at this combined external SM utilisation percentage.";
-        videoPercent = gpuLimit "Park queued GPU work at this combined external encoder and decoder utilisation percentage.";
-        reserveMiB = gpuLimit "Leave this much free VRAM for other applications.";
-        maxWatts = gpuLimit "Park the GPU workload at this measured device power draw.";
-        maxTempC = gpuLimit "Checkpoint and pause the queue at this measured GPU temperature.";
+        enable = mkOption {
+          type = types.bool;
+          default = policy.enable && cfg.worker.gpu.enable;
+          defaultText = lib.literalExpression "worker.automatic.enable && worker.gpu.enable";
+          description = "NVIDIA device zero telemetry and foreground GPU detection.";
+        };
+        externalPercent = gpuLimit 30 "Park queued GPU work when other processes use this SM percentage, averaged over five seconds.";
+        videoPercent = gpuLimit 30 "Park queued GPU work when other processes use this encoder and decoder percentage, averaged over five seconds.";
+        reserveMiB = gpuLimit null "Leave this much free VRAM for other applications. Null uses a tenth of VRAM, at least 512 MiB and at most 2 GiB.";
+        maxWatts = gpuLimit null "Park the GPU workload at this measured device power draw.";
+        maxTempC = gpuLimit null "Checkpoint and pause the queue at this measured GPU temperature.";
       };
       gpuProcesses = mkOption {
         type = types.listOf (types.strMatching "[a-zA-Z0-9._+-]{1,15}");
@@ -231,12 +243,14 @@ in
     };
     memoryHigh = mkOption {
       type = types.str;
-      default = "40%";
+      default = if automaticMemory then "80%" else "40%";
+      defaultText = lib.literalExpression ''if worker.automatic.enable then "80%" else "40%"'';
       description = "Memory pressure threshold shared by all compute jobs in compute.slice.";
     };
     memoryMax = mkOption {
       type = types.str;
-      default = "50%";
+      default = if automaticMemory then "90%" else "50%";
+      defaultText = lib.literalExpression ''if worker.automatic.enable then "90%" else "50%"'';
       description = "Hard memory limit shared by all compute jobs in compute.slice.";
     };
   };
@@ -253,18 +267,6 @@ in
       {
         assertion = !gpuMonitor || (policy.enable && cfg.worker.gpu.enable);
         message = "GPU telemetry requires worker.automatic.enable and worker.gpu.";
-      }
-      {
-        assertion =
-          gpuMonitor
-          || lib.all (v: v == null) [
-            policy.gpu.externalPercent
-            policy.gpu.videoPercent
-            policy.gpu.reserveMiB
-            policy.gpu.maxWatts
-            policy.gpu.maxTempC
-          ];
-        message = "Enable worker.automatic.gpu.enable before setting GPU thresholds.";
       }
       {
         assertion = !policy.enable || hasQueue;
@@ -295,8 +297,22 @@ in
     };
     environment.etc = {
       "compute/capacity".text = ''
-        vramReserve=${toString policy.gpu.reserveMiB}
-        ramReserve=${lib.optionalString policy.enable (toString policy.reserveMemoryMiB)}
+        vramReserve=${
+          if policy.gpu.reserveMiB != null then
+            toString policy.gpu.reserveMiB
+          else if gpuMonitor then
+            "auto"
+          else
+            "0"
+        }
+        ramReserve=${
+          if !policy.enable then
+            "0"
+          else if policy.reserveMemoryMiB == null then
+            "auto"
+          else
+            toString policy.reserveMemoryMiB
+        }
         automatic=${if policy.enable then "1" else "0"}
         mode=${policy.mode}
         gpu=${if cfg.worker.gpu.enable then "1" else "0"}
@@ -389,15 +405,11 @@ in
           // lib.filterAttrs (_: value: value != "") {
             COMPUTE_GPU_TEMP = toString policy.gpu.maxTempC;
             COMPUTE_GPU_POWER = toString policy.gpu.maxWatts;
-            COMPUTE_VRAM_MIB = toString policy.gpu.reserveMiB;
             COMPUTE_EXTERNAL_GPU = toString policy.gpu.externalPercent;
             COMPUTE_EXTERNAL_VIDEO = toString policy.gpu.videoPercent;
           }
           // lib.optionalAttrs (policy.maxCpuTempC != null) {
             COMPUTE_CPU_TEMP = toString policy.maxCpuTempC;
-          }
-          // lib.optionalAttrs (policy.reserveMemoryMiB != null) {
-            COMPUTE_RESERVE_MIB = toString policy.reserveMemoryMiB;
           }
           // lib.optionalAttrs (policy.cpu != null) { COMPUTE_CPU_PRESSURE = toString policy.cpu; }
           // lib.optionalAttrs (policy.io != null) { COMPUTE_IO_PRESSURE = toString policy.io; }

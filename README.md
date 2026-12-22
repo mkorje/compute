@@ -359,20 +359,32 @@ the parked state directly. An uncheckpointed job cannot survive shutdown.
 ### Automatic resource management
 
 Enable the monitor on each worker that should adapt to local demand.
-For example, these desktop settings keep RAM available and react to
-pressure, CPU-heavy foreground work and named games or applications.
+Its defaults let compute use nearly everything an idle machine has while
+yielding to any other workload, so most workers need only this:
+
+```nix
+services.compute.worker.automatic.enable = true;
+```
+
+| Setting | Default with the monitor | Effect |
+|---|---|---|
+| `memoryHigh`, `memoryMax` | 80%, 90% of RAM (40%, 50% without) | Emergency limits for compute.slice |
+| `reserveMemoryMiB` | A tenth of RAM, 512 MiB to 8 GiB | Kept free at admission, pause below it |
+| `cpu`, `io`, `memory` | 40, 15, 5 | Pressure percentages that pause compute |
+| `busy` | 50 | Other workloads' CPU share that throttles compute |
+| `gpu.enable` | `worker.gpu.enable` | GPU telemetry and parking |
+| `gpu.externalPercent`, `gpu.videoPercent` | 30, 30 | Other processes' five-second GPU use that parks GPU jobs |
+| `gpu.reserveMiB` | A tenth of VRAM, 512 MiB to 2 GiB | VRAM kept free |
+| `cooldown` | 30 | Seconds of relief before resuming |
+
+Override any of them, or set a threshold to null to disable it. Name
+games or other applications that should always park GPU work:
 
 ```nix
 services.compute.worker.automatic = {
   enable = true;
-  mode = "background";
-  busy = 50;
-  cpu = 40;
-  io = 15;
-  memory = 5;
-  reserveMemoryMiB = 2048;
+  reserveMemoryMiB = 4096;
   gpuProcesses = [ "blender" ];
-  cooldown = 30;
 };
 ```
 
@@ -401,7 +413,7 @@ Declared services are unaffected. The monitor sleeps one second between samples.
 Every workload outside `compute.slice` has priority: desktop sessions,
 system services such as Frigate, Nix builds, virtual machines and any
 slice added later. `busy` measures their combined CPU consumption as a
-percentage of machine capacity. `cpu`, `io` and `memory` are optional
+percentage of machine capacity. `cpu`, `io` and `memory` are
 Linux pressure stall percentages (some avg10), taken from whichever
 top-level cgroup outside `compute.slice` stalls most, so compute's own
 stalls never pause it. CPU and I/O pressure throttle at half the threshold
@@ -423,12 +435,9 @@ manual hold. The monitor is disabled by default.
 
 #### Yielding to other GPU users
 
-On a desktop already configured for GPU jobs, enable the optional reader
-for device zero. The values below illustrate thresholds for reserving
-VRAM and reacting to other applications. Tune them from `compute mode`.
-Leave GPU access and telemetry off on meness if Frigate and AI own the
-device. The reader opens NVIDIA device nodes and polling can keep a GPU
-awake.
+With GPU jobs and the monitor enabled, the monitor also reads device zero.
+Tune its thresholds from `compute mode`. The reader opens NVIDIA device
+nodes and polling can keep a GPU awake.
 
 ```nix
 services.compute.worker = {
@@ -436,12 +445,7 @@ services.compute.worker = {
   gpu.enable = true;
   automatic = {
     enable = true;
-    gpu = {
-      enable = true;
-      reserveMiB = 1024;
-      externalPercent = 75;
-      videoPercent = 15;
-    };
+    gpu.reserveMiB = 1024;
   };
 };
 ```
@@ -454,9 +458,9 @@ job contributes to that number. External activity can include the desktop
 compositor, cameras and system services. Per-process readings depend on
 driver support. A dash in pmon counts as zero for that engine.
 
-All thresholds are optional. External SM and video percentages are
-averaged over five samples, so a brief spike from the desktop does not
-park a job, while a game does within seconds. `reserveMiB` reduces advertised VRAM and
+External SM and video percentages are averaged over five samples, so a
+brief spike from the desktop does not park a job, while a game does within
+seconds. Set a threshold to null to disable it. `reserveMiB` reduces advertised VRAM and
 parks GPU work if free memory falls below the reserve. The monitor tracks
 the job's last measured footprint when parking to avoid immediately
 reclaiming released memory. This estimate cannot enforce a hardware quota.
