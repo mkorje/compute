@@ -22,7 +22,9 @@ impl Queue {
         if args[0] != "queue-drain" {
             cmd.arg("worker");
         }
+        // The host may be a deployed worker with its own policy and monitor.
         cmd.env("COMPUTE_QUEUE_DIR", &self.0)
+            .env("COMPUTE_CAPACITY", "")
             .env_remove("COMPUTE_RUNTIME")
             .args(args);
         cmd

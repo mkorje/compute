@@ -44,7 +44,8 @@ def interrupt(executable, job, runtime):
 
 
 def test_recovery(executable, root, previous=None):
-    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1")
+    # The host may be a deployed worker with its own policy and monitor.
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
     (root / "pending").mkdir()
     binary = previous or executable
     # Older packages predate the internal worker entry point.

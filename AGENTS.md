@@ -131,6 +131,8 @@ python3 tests/nix.py ./result/bin/compute
 python3 tests/recovery.py ./result/bin/compute
 ```
 
+auseklis is now a deployed worker. Tests that drain a queue set
+COMPUTE_CAPACITY to an empty policy, or the host's monitor holds them.
 The last test needs a short reflink-capable temporary path, a compatible
 Python runtime and local DMTCP sockets. It simulates two interruptions in
 an isolated queue. The flake check builds generated units and the package,

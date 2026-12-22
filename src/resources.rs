@@ -208,8 +208,11 @@ pub fn cores() -> Result<Vec<usize>> {
 /// Every compute service runs in this slice. Everything outside it has priority.
 pub const SLICE: &str = "/sys/fs/cgroup/compute.slice";
 
+/// A setting from the NixOS worker policy. Like COMPUTE_WORKERS, COMPUTE_CAPACITY
+/// replaces the file's contents, so tests on a deployed worker ignore its monitor.
 pub fn policy(key: &str) -> Option<String> {
-    fs::read_to_string("/etc/compute/capacity")
+    std::env::var("COMPUTE_CAPACITY")
+        .or_else(|_| fs::read_to_string("/etc/compute/capacity"))
         .ok()?
         .lines()
         .find_map(|line| {

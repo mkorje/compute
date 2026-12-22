@@ -17,7 +17,8 @@ pkgs = run("nix", "eval", "--impure", "--raw", "--expr",
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     (root / "pending").mkdir()
-    os.environ.update(COMPUTE_QUEUE_DIR=tmp)
+    # The host may be a deployed worker with its own policy and monitor.
+    os.environ.update(COMPUTE_QUEUE_DIR=tmp, COMPUTE_CAPACITY="")
     project = root / "project"
     project.mkdir()
     (project / "flake.nix").write_text("""

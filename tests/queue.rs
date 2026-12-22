@@ -9,7 +9,9 @@ fn queue_preserves_arguments_and_never_replays_finished_or_interrupted_commands(
     fs::create_dir(root.join("pending")).unwrap();
     let compute = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_compute"));
-        cmd.env("COMPUTE_QUEUE_DIR", &root);
+        // The host may be a deployed worker with its own policy and monitor.
+        cmd.env("COMPUTE_QUEUE_DIR", &root)
+            .env("COMPUTE_CAPACITY", "");
         cmd
     };
     let mut receiver = compute()
