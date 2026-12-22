@@ -120,6 +120,19 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         print!("{}", String::from_utf8_lossy(&output.stdout));
         return Ok(());
     }
+    // Worker-wide controls can name one worker instead of the whole fleet.
+    let mut worker = None;
+    if matches!(action, "pause" | "resume" | "mode")
+        && let Some(i) = args.iter().position(|arg| arg == "--host")
+    {
+        let host = args.get(i + 1).and_then(|s| s.to_str()).ok_or(HELP)?;
+        validate_name(host)?;
+        if host.starts_with('-') || !(client || queue::scheduling()) {
+            return Err(HELP.into());
+        }
+        worker = Some(host.to_owned());
+        args.drain(i..i + 2);
+    }
     let name = args
         .get(1)
         .map(|arg| arg.to_str().ok_or(HELP))
@@ -145,7 +158,8 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         ("nodes" | "status" | "pause" | "resume" | "load", None, None)
         | ("pause", Some("--gpu"), None)
         | ("wake", Some(_), None) => true,
-        ("status" | "pause" | "resume", Some(_), None) => queued,
+        ("status" | "pause" | "resume", Some(_), None) => queued && worker.is_none(),
+        ("drain", _, None) => !queued,
         _ => false,
     };
     if args.len() > 3 || !valid {
@@ -153,20 +167,24 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     }
     if let Some(name) = name {
         validate_name(name)?;
+        if action == "drain" && name.starts_with('-') {
+            return Err(HELP.into());
+        }
     }
 
-    // SSH invokes a shell. Forward only the fixed verbs and validated job names.
+    // SSH invokes a shell. Forward only the fixed verbs and validated names.
     if let Some(host) = remote {
         return Err(Command::new("ssh")
             .arg("--")
             .arg(host)
             .args(["compute", "scheduler"])
             .args(args)
+            .args(worker.iter().flat_map(|w| ["--host", w]))
             .exec()
             .into());
     }
 
-    if queue::scheduling() && crate::scheduler::route(action, name, &args)? {
+    if queue::scheduling() && crate::scheduler::route(action, name, &args, worker.as_deref())? {
         return Ok(());
     }
     if queue::scheduling() && action == "status" {
@@ -202,6 +220,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     match (action, name) {
         ("pause", mode) => queue::pause(Some(mode.unwrap_or(""))),
         ("resume", None) => queue::pause(None),
+        ("drain", None) => queue::drain_worker(),
         ("load", None) => select::report(),
         ("status", None) if queue::available() => queue::status(None),
         ("status", None) => {

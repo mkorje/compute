@@ -242,6 +242,33 @@ pkgs.testers.runNixOSTest {
         worker2.fail(f"test -e {queue}/{b}/result")
         alice(f"compute cancel {b}")
 
+    with subtest("a drained worker finishes started jobs and hands back queued ones"):
+        alice("compute pause --host worker1")
+        worker1.succeed(f"test -e {queue}/paused", f"test ! -e {central}/paused")
+        t.assertIn("worker1 paused", alice("compute nodes"))
+        hold = "sh -c 'while ! test -e finish; do sleep 1; done'"
+        first = alice(f"compute submit --cpus 2 --memory 32M --no-checkpoint -- {hold}").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=45)
+        moved = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- echo moved").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/pending/{moved}", timeout=45)
+        alice("compute resume --host worker1")
+        alice("compute drain worker2")
+        worker1.wait_until_succeeds(f"grep -q ^worker1 {central}/{moved}/assigned", timeout=45)
+        worker1.succeed("journalctl -u compute-dispatch.service | grep -F 'returned by draining worker worker2'")
+        worker2.succeed(f"test ! -e {queue}/{moved}")
+        alice(f"compute wait {moved}")
+        t.assertEqual("moved", alice(f"compute logs {moved}").strip())
+        t.assertIn("worker2 draining", alice("compute nodes"))
+        alice("compute mode --host worker2 quiet")
+        worker2.succeed(f"grep -qx quiet {queue}/mode")
+        worker1.succeed(f"test ! -e {queue}/mode")
+        alice("compute mode --host worker2 default")
+        worker2.succeed(f"touch {queue}/{first}/work/finish")
+        alice(f"compute wait {first}")
+        t.assertIn("worker2 drained", alice("compute nodes"))
+        alice("compute resume --host worker2")
+        t.assertIn("worker2 online", alice("compute nodes"))
+
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute submit --host worker1 --no-checkpoint -- sleep 600").strip()
         worker1.wait_until_succeeds(f"test -e {queue}/{busy}/started", timeout=60)

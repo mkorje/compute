@@ -41,8 +41,9 @@ const HELP: &str = "Usage:
   compute clean ID | --older-than 30d
   compute wake WORKER
   compute fetch [--clean] ID NEW_DIR
-  compute pause [--gpu] | resume
-  compute mode [background|quiet|idle-only|disabled|unlimited|default]
+  compute pause [--gpu] [--host WORKER] | resume [--host WORKER]
+  compute drain WORKER
+  compute mode [--host WORKER] [background|quiet|idle-only|disabled|unlimited|default]
 
 Set COMPUTE_SCHEDULER to the scheduler SSH alias. Submissions are durable.
 Omit --host for automatic placement. Use the returned ID for all controls.

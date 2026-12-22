@@ -278,6 +278,18 @@ pub fn store(
     );
     let id = delivery.map_or(id, str::to_owned);
     let dir = root.join(&id);
+    // The scheduler normally removes a copy this worker handed back, but a
+    // lost connection can leave it behind for a later delivery.
+    if delivery.is_some()
+        && crate::jobs::read(&dir, "result") == WITHDRAWN
+        && !pending.join(&id).exists()
+        && let Ok(old) = File::open(&dir)
+    {
+        old.lock()?;
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+    }
     fs::create_dir(&dir)?;
     if let Some(token) = upload {
         if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -368,6 +380,47 @@ pub fn gpu_pause(root: &Path) -> bool {
 
 pub fn paused(root: &Path) -> bool {
     root.join("paused").exists() || automatic_pause().is_some()
+}
+
+/// The result of a job a draining worker handed back to its scheduler.
+pub const WITHDRAWN: &str = "withdrawn";
+
+/// A draining worker finishes the jobs it has started and starts no others.
+pub fn draining(root: &Path) -> bool {
+    root.join("draining").exists()
+}
+
+// A retry reruns in the job's own working tree, so it stays with its worker.
+fn begun(dir: &Path) -> bool {
+    dir.join("started").exists() || dir.join("retries").exists()
+}
+
+/// Remove an unstarted delivery from a draining worker's queue, so that its
+/// scheduler can place it elsewhere. The pending lock orders this against
+/// claims and cancellation. A paused job stays until it is resumed.
+pub fn withdraw(id: &str) -> Result<bool> {
+    let root = root();
+    if !draining(&root) {
+        return Ok(false);
+    }
+    let dir = root.join(id);
+    let pending = File::open(root.join("pending"))?;
+    pending.lock()?;
+    if !root.join("pending").join(id).exists()
+        || begun(&dir)
+        || ["result", "cancel", "paused"]
+            .iter()
+            .any(|name| dir.join(name).exists())
+    {
+        return Ok(false);
+    }
+    // A drain holds this lock from claiming a job until it finishes.
+    let job = File::open(&dir)?;
+    if job.try_lock().is_err() {
+        return Ok(false);
+    }
+    finish(&root, id, WITHDRAWN)?;
+    Ok(true)
 }
 
 // Record queue actions alongside the job's own output.
@@ -653,6 +706,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     let mut active = false;
     let mut gpu = false;
     let mut waiting = Vec::new();
+    let draining = draining(root);
     for id in ids(&pending)? {
         let dir = root.join(&id);
         let lock = File::open(&dir)?;
@@ -662,7 +716,9 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
             Ok(()) => {
                 if dir.join("result").exists() || dir.join("cancel").exists() {
                     finish(root, &id, "cancelled")?;
-                } else if slot.is_none_or(|s| (s == "gpu") == r.gpu) && !dir.join("paused").exists()
+                } else if slot.is_none_or(|s| (s == "gpu") == r.gpu)
+                    && !dir.join("paused").exists()
+                    && (!draining || begun(&dir))
                 {
                     waiting.push((id, r));
                 }
@@ -851,9 +907,11 @@ pub fn pause(mode: Option<&str>) -> Result<()> {
             println!("Queue paused. A running checkpointed job stops after a new checkpoint.");
         }
     } else {
-        match fs::remove_file(root.join("paused")) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            other => other?,
+        for marker in ["paused", "draining"] {
+            match fs::remove_file(root.join(marker)) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                other => other?,
+            }
         }
         File::open(&root)?.sync_all()?;
         if automatic_pause().is_some() {
@@ -862,6 +920,16 @@ pub fn pause(mode: Option<&str>) -> Result<()> {
             println!("Queue resumed");
         }
     }
+    Ok(())
+}
+
+pub fn drain_worker() -> Result<()> {
+    let root = root();
+    if !available() {
+        return Err(UNAVAILABLE.into());
+    }
+    publish(&root, "draining", b"")?;
+    println!("Draining. Started jobs finish here, and the scheduler moves queued jobs.");
     Ok(())
 }
 
@@ -880,6 +948,9 @@ pub fn status(name: Option<&str>) -> Result<()> {
                 }
             );
         }
+    }
+    if draining(&root) && name.is_none() {
+        println!("Queue draining");
     }
     if !scheduling() && name.is_none() && crate::pressure::enabled() {
         println!("Resources: {}", crate::pressure::summary());
@@ -919,10 +990,14 @@ pub fn logs(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Pending jobs and whether the worker is paused, for host selection.
-pub fn backlog() -> Result<(usize, bool)> {
+/// Pending jobs and whether the worker is paused or draining, for host selection.
+pub fn backlog() -> Result<(usize, bool, bool)> {
     let root = root();
-    Ok((ids(&root.join("pending"))?.len(), paused(&root)))
+    Ok((
+        ids(&root.join("pending"))?.len(),
+        paused(&root),
+        draining(&root),
+    ))
 }
 
 pub fn available() -> bool {

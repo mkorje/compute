@@ -412,6 +412,10 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             if !d.join("result").exists() {
                 return Err("job has not finished".into());
             }
+            // Its scheduler places it again. A redelivery replaces this copy.
+            if read(&d, "result") == queue::WITHDRAWN {
+                return Err("this job was handed back to its scheduler".into());
+            }
             // Collection may still hold the lock briefly after publishing the result.
             let lock = File::open(&d)?;
             lock.lock()?;

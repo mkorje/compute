@@ -93,7 +93,10 @@ practical and ordinary commands such as `compute status` over SSH.
 - src/scheduler.rs handles durable dispatch. The scheduler owns /var/lib/compute-scheduler.
   compute-dispatch.service is sandboxed and can write only that directory.
   Loopback workers also use receipt-checked SSH under a separate account.
-  Never reassign a job with an assignment record. `clean ID` waits for the
+  Never reassign a job with an assignment record, unless a draining worker
+  reports it withdrawn. The worker removes an unstarted job from its queue
+  under the pending lock before answering a poll, and the scheduler clears
+  the assignment only after that answer. `clean ID` waits for the
   worker to acknowledge collection, then asks it to remove its copy.
   A lost receipt requires investigation. The SSH VM covers loss of
   connectivity before and after dispatch and central result collection.

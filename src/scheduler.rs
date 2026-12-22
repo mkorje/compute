@@ -1,5 +1,7 @@
 //! Durable store-and-forward scheduling. Never reassign a delivery
 //! once a worker may have accepted it, even if SSH loses the acknowledgement.
+//! The one exception is a job its draining worker reports withdrawn, which
+//! it removed from its queue before answering.
 use crate::{
     jobs::read,
     queue::{self, publish},
@@ -87,11 +89,18 @@ pub fn worker(action: &str, id: &str, key: &str) -> Result<()> {
     if read(&dir, "delivery") != key {
         return Err("missing or mismatched delivery receipt".into());
     }
+    if action == "queue-poll" {
+        queue::withdraw(id)?;
+    }
     if dir.join("result").exists() {
         if action == "queue-ack" {
             publish(&dir, "collected", b"")?;
         }
-        println!("done");
+        if read(&dir, "result") == queue::WITHDRAWN && !dir.join("started").exists() {
+            println!("withdrawn {}", read(&dir, "priority"));
+        } else {
+            println!("done");
+        }
     } else if queue::root().join("pending").join(id).exists() {
         let job = queue::decode(&fs::read(dir.join("command"))?)?;
         println!("pending {}", crate::jobs::state(&dir, job.request.gpu));
@@ -109,6 +118,9 @@ fn collect(dir: &Path, id: &str, host: &str, key: &str) -> Result<()> {
     if let Some(state) = response.stdout.strip_prefix(b"pending ") {
         publish(dir, "progress", state.trim_ascii())?;
         return Ok(());
+    }
+    if let Some(priority) = response.stdout.strip_prefix(b"withdrawn ") {
+        return hand_back(dir, id, host, key, priority.trim_ascii());
     }
     if response.stdout != b"done\n" {
         return Err("unexpected worker response".into());
@@ -128,6 +140,37 @@ fn collect(dir: &Path, id: &str, host: &str, key: &str) -> Result<()> {
     let result = fs::read(dir.join("received-result"))?;
     publish(dir, "result", &result)?;
     crate::roots::release(dir)?;
+    Ok(())
+}
+
+// The worker can no longer start the job, so the next tick places it again.
+// Its copy is removed afterwards, or replaced by a later delivery.
+fn hand_back(dir: &Path, id: &str, host: &str, key: &str, priority: &[u8]) -> Result<()> {
+    if !ssh(host)
+        .args(["queue-ack", id, key])
+        .stdout(Stdio::null())
+        .status()?
+        .success()
+    {
+        return Err("acknowledgement of the returned job pending".into());
+    }
+    if matches!(priority, b"high" | b"normal" | b"low") {
+        publish(dir, "priority", priority)?;
+    }
+    // A follower waits for progress before it follows a new assignment.
+    for name in ["progress", "assigned"] {
+        match fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+    }
+    File::open(dir)?.sync_all()?;
+    eprintln!("{id}: returned by draining worker {host}");
+    let _ = ssh(host)
+        .args(["worker-control", id, key, "clean", id])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     Ok(())
 }
 
@@ -269,9 +312,20 @@ const SSH_CONFIG: &str = "/etc/compute/ssh_config";
 
 // Only fixed verbs and previously validated arguments cross the SSH shell.
 // Wait and retry use the collected copy, so wait also guarantees fetch is ready.
-pub fn route(action: &str, name: Option<&str>, args: &[std::ffi::OsString]) -> Result<bool> {
+pub fn route(
+    action: &str,
+    name: Option<&str>,
+    args: &[std::ffi::OsString],
+    worker: Option<&str>,
+) -> Result<bool> {
     use std::os::unix::process::CommandExt;
     let inventory = workers()?;
+    let configured = |host: &str| {
+        if !inventory.iter().any(|h| h == host) {
+            return Err(format!("unknown worker: {host}"));
+        }
+        Ok(vec![host.to_owned()])
+    };
     match action {
         "nodes" => {
             select::nodes(&inventory)?;
@@ -283,16 +337,24 @@ pub fn route(action: &str, name: Option<&str>, args: &[std::ffi::OsString]) -> R
         }
         "clean" => return Ok(false),
         "status" if name.is_none() => return Ok(false),
-        "mode" | "load" | "pause" | "resume" if !name.is_some_and(queue::is_id) => {
+        "mode" | "load" | "pause" | "resume" | "drain" if !name.is_some_and(queue::is_id) => {
+            let (hosts, args) = if action == "drain" {
+                (configured(name.ok_or("expected a worker")?)?, &args[..1])
+            } else if let Some(host) = worker {
+                (configured(host)?, args)
+            } else {
+                // Fleet-wide pauses also hold dispatch.
+                if action == "pause" && name.is_none() {
+                    queue::pause(Some(""))?;
+                }
+                if action == "resume" {
+                    queue::pause(None)?;
+                }
+                (inventory.clone(), args)
+            };
             // A disconnected worker must not prevent the others receiving controls.
-            if action == "pause" && name.is_none() {
-                queue::pause(Some(""))?;
-            }
-            if action == "resume" {
-                queue::pause(None)?;
-            }
             let mut failed = Vec::new();
-            for host in inventory {
+            for host in hosts {
                 println!("{host}:");
                 if !ssh(&host).arg("worker").args(args).status()?.success() {
                     failed.push(host);

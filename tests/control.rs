@@ -19,7 +19,7 @@ impl Queue {
 
     fn compute(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_compute"));
-        if args[0] != "queue-drain" {
+        if !args[0].starts_with("queue-") {
             cmd.arg("worker");
         }
         // The host may be a deployed worker with its own policy and monitor.
@@ -293,6 +293,71 @@ fn management() {
 }
 
 #[test]
+fn a_draining_worker_finishes_started_jobs_and_returns_the_rest() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let q = Queue::new("draining");
+    let key = "a".repeat(32);
+    let poll = |id: &str| String::from_utf8(q.run(&["queue-poll", id, &key]).stdout).unwrap();
+    let wait = "touch started; while ! test -f finish; do sleep 0.05; done";
+    let (_, running) = q.submit(&["--no-checkpoint", "--", "sh", "-c", wait]);
+    let (moved, md) = q.submit(&["--no-checkpoint", "--", "touch", "ran"]);
+    let (held, hd) = q.submit(&["--no-checkpoint", "--", "touch", "ran"]);
+    q.run(&["pause", &held]);
+    let drain = q.drain();
+    wait_for("the first job", || running.join("work/started").exists());
+    q.run(&["priority", &moved, "high"]);
+    q.run(&["drain"]);
+    for dir in [&md, &hd] {
+        fs::write(dir.join("delivery"), &key).unwrap();
+    }
+
+    // A paused job stays until it is resumed, and the priority travels back.
+    assert_eq!(poll(&held), "pending paused\n");
+    assert_eq!(poll(&moved), "withdrawn high\n");
+    assert_eq!(poll(&moved), "withdrawn high\n");
+    assert!(!q.compute(&["retry", &moved]).status().unwrap().success());
+    let status = String::from_utf8(q.run(&["status"]).stdout).unwrap();
+    assert!(status.contains("Queue draining"), "{status}");
+    assert!(status.contains(&format!("{moved}  withdrawn")), "{status}");
+    let load = String::from_utf8(q.run(&["load"]).stdout).unwrap();
+    assert!(load.contains("paused=1 draining=1"), "{load}");
+
+    fs::write(running.join("work/finish"), "").unwrap();
+    wait_for("the started job", || running.join("result").exists());
+    assert_eq!(read(&running.join("result")), "completed");
+    q.run(&["resume", &held]);
+    sleep(Duration::from_millis(500));
+    assert!(!hd.join("started").exists());
+    assert_eq!(poll(&held), "withdrawn normal\n");
+    exits(drain);
+    assert!(!md.join("work/ran").exists() && !hd.join("work/ran").exists());
+
+    q.run(&["queue-ack", &moved, &key]);
+    q.run(&["clean", &moved]);
+    assert!(!md.exists());
+    // A later delivery of the same job replaces the copy left behind.
+    let token = "b".repeat(32);
+    fs::create_dir(q.0.join(format!(".upload-{token}"))).unwrap();
+    let mut deliver = q
+        .compute(&["queue-deliver", &held, &token])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let data = b"0\0touch\0ran\0";
+    let mut stdin = deliver.stdin.take().unwrap();
+    stdin.write_all(&(data.len() as u64).to_be_bytes()).unwrap();
+    stdin.write_all(data).unwrap();
+    drop(stdin);
+    assert!(deliver.wait().unwrap().success());
+    q.run(&["resume"]);
+    assert!(!q.0.join("draining").exists());
+    exits(q.drain());
+    assert_eq!(read(&hd.join("result")), "completed");
+    assert!(hd.join("work/ran").exists());
+}
+
+#[test]
 fn scheduler_owns_ids_and_holds_work() {
     let q = Queue::new("scheduler");
     let hub = |args: &[&str]| {
@@ -325,7 +390,28 @@ fn scheduler_owns_ids_and_holds_work() {
     assert_ne!(next, id);
     assert_eq!(read(&q.0.join(&next).join("route")), "desktop 0");
     assert_eq!(hub(&["clean", &id]), id);
-    assert!(!dir.exists() && q.0.join(next).exists());
+    assert!(!dir.exists() && q.0.join(&next).exists());
+    // Worker controls name a configured worker, never "auto" or a job.
+    for args in [
+        &["drain", "auto"][..],
+        &["drain", "laptop"],
+        &["drain"],
+        &["drain", &next],
+        &["pause", "--host", "laptop"],
+        &["resume", "--host", "laptop"],
+        &["mode", "--host", "auto", "quiet"],
+        &["pause", &next, "--host", "desktop"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_compute"))
+            .env("COMPUTE_QUEUE_DIR", &q.0)
+            .env("COMPUTE_WORKERS", "desktop server")
+            .arg("scheduler")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+    }
+    assert!(!q.0.join("paused").exists());
 }
 
 #[test]

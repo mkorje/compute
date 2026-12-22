@@ -13,6 +13,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub struct Load {
     queued: usize,
     paused: bool,
+    draining: bool,
     cpus: usize,
     load: f64,
     memory: u64,
@@ -26,7 +27,7 @@ pub struct Load {
 impl Load {
     fn parse(line: &str) -> Option<Self> {
         let (mut queued, mut paused, mut cpus, mut load) = (None, None, None, None);
-        let (mut memory, mut vram, mut criu) = (0, None, false);
+        let (mut memory, mut vram, mut criu, mut draining) = (0, None, false, false);
         let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
         for field in line.split_whitespace() {
             match field.split_once('=')? {
@@ -37,6 +38,7 @@ impl Load {
                 ("memory", value) => memory = value.parse().ok()?,
                 ("vram", value) => vram = value.parse().ok(),
                 ("criu", value) => criu = value == "1",
+                ("draining", value) => draining = value == "1",
                 ("arch", v) => arch = v.into(),
                 ("accelerator", v) => accel = v.into(),
                 ("kernel", v) => kernel = v.into(),
@@ -47,6 +49,7 @@ impl Load {
         Some(Self {
             queued: queued?,
             paused: paused?,
+            draining,
             cpus: cpus?,
             load: load?,
             memory,
@@ -81,7 +84,7 @@ impl Load {
 }
 
 fn local(probe_gpu: bool) -> Result<Load> {
-    let (queued, paused) = crate::queue::backlog()?;
+    let (queued, paused, draining) = crate::queue::backlog()?;
     let cpus = thread::available_parallelism().map_or(1, |n| n.get());
     let load = fs::read_to_string("/proc/loadavg")?
         .split_whitespace()
@@ -91,6 +94,7 @@ fn local(probe_gpu: bool) -> Result<Load> {
     Ok(Load {
         queued,
         paused,
+        draining,
         cpus,
         load,
         arch: env::consts::ARCH.into(),
@@ -130,6 +134,7 @@ pub fn report() -> Result<()> {
     let Load {
         queued,
         paused,
+        draining,
         cpus,
         load,
         memory,
@@ -145,8 +150,10 @@ pub fn report() -> Result<()> {
         vram
     };
     println!(
-        "queued={queued} paused={} cpus={cpus} load={load} memory={memory} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1",
-        u8::from(paused),
+        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1",
+        // Older schedulers skip a draining worker as paused.
+        u8::from(paused || draining),
+        u8::from(draining),
         vram.map_or_else(|| "-".to_owned(), |n| n.to_string()),
         u8::from(criu)
     );
@@ -170,7 +177,9 @@ fn probe(host: &str) -> Option<Load> {
 fn choose(candidates: &[(String, Option<Load>)]) -> Option<&str> {
     candidates
         .iter()
-        .filter_map(|(host, load)| Some((host, load.as_ref().filter(|l| !l.paused)?)))
+        .filter_map(|(host, load)| {
+            Some((host, load.as_ref().filter(|l| !l.paused && !l.draining)?))
+        })
         .min_by(|(_, a), (_, b)| {
             a.queued
                 .cmp(&b.queued)
@@ -203,7 +212,12 @@ pub fn nodes(hosts: &[String]) -> Result<()> {
         let gib = |n: u64| format!("{:.2}", n as f64 / 1073741824.);
         println!(
             "{host} {} {} {} {} {} {} {} {} {} {}",
-            if l.paused { "paused" } else { "online" },
+            match (l.draining, l.queued, l.paused) {
+                (true, 0, _) => "drained",
+                (true, _, _) => "draining",
+                (false, _, true) => "paused",
+                _ => "online",
+            },
             l.cpus,
             l.load,
             gib(l.memory),
@@ -234,6 +248,7 @@ mod tests {
         Some(Load {
             queued,
             paused,
+            draining: false,
             cpus,
             load,
             arch: "-".into(),
@@ -250,6 +265,9 @@ mod tests {
         assert_eq!(
             Load::parse("queued=2 paused=0 cpus=16 load=3.5 future=x"),
             load(2, false, 16, 3.5)
+        );
+        assert!(
+            Load::parse("queued=0 paused=1 draining=1 cpus=1 load=0").is_some_and(|l| l.draining)
         );
         assert_eq!(Load::parse("queued=2 paused=0 cpus=16"), None);
         assert_eq!(Load::parse("queued=2 paused=0 cpus=0 load=1"), None);
@@ -285,6 +303,10 @@ mod tests {
             ("c", load(9, false, 1, 5.0)),
         ]);
         assert_eq!(skip.as_deref(), Some("c"));
+        let mut draining = load(0, false, 4, 0.0);
+        draining.as_mut().unwrap().draining = true;
+        let drained = pick(vec![("a", draining), ("b", load(2, false, 4, 1.0))]);
+        assert_eq!(drained.as_deref(), Some("b"));
         assert_eq!(pick(vec![("a", None)]), None);
     }
 }

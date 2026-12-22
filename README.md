@@ -292,6 +292,25 @@ fails, stay suspended in memory. The pause persists across reboots, and
 no queued job starts until you resume. Stopping compute-queue.service is
 not a pause: while jobs are pending, its path unit starts it again.
 
+Add `--host WORKER` to `pause`, `resume` or `mode` to control one worker.
+Dispatch continues, and automatic placement skips a paused worker.
+
+```sh
+compute pause --host desktop
+compute mode --host desktop quiet
+compute drain desktop
+compute resume --host desktop
+```
+
+`compute drain WORKER` lets that worker finish every job it has started,
+including ones resuming from a checkpoint or retrying, and start no others.
+The scheduler takes back its unstarted jobs within a few seconds and places
+them elsewhere. A job constrained to that worker waits on the scheduler,
+and a paused job stays on the worker until you resume it. `compute nodes`
+shows the worker as draining, then drained once nothing remains.
+`compute resume --host WORKER` ends a pause or a drain, and a fleet
+`compute resume` ends both everywhere.
+
 `compute cancel ID` stops a queued or running job and records it as
 cancelled. Processes the job started, including daemons, are killed. The
 working tree remains for `compute fetch`.
