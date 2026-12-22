@@ -24,7 +24,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         args.remove(1);
         args[0] = "follow".into();
     }
-    if args.first().is_some_and(|a| a == "inspect")
+    if args.first().is_some_and(|a| a == "inspect" || a == "wait")
         && args.get(1).is_some_and(|a| a == "--json")
         && args.len() == 3
     {
@@ -145,10 +145,8 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         }
         ("clean", _, None) => queued,
         ("priority", _, Some("high" | "normal" | "low")) => queued,
-        ("inspect", _, None | Some("--json")) => queued,
-        ("ready" | "follow" | "wait" | "checkpoint" | "retry" | "logs" | "cancel", _, None) => {
-            queued
-        }
+        ("inspect" | "wait", _, None | Some("--json")) => queued,
+        ("ready" | "follow" | "checkpoint" | "retry" | "logs" | "cancel", _, None) => queued,
         (
             "mode",
             None

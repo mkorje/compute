@@ -348,7 +348,17 @@ exist on the worker for manual retry.
 
 Inspect reports logical work-tree bytes (including staged inputs), image
 bytes and age, restore attempts, runtime and per-cgroup CPU and memory.
-Stats are sampled and may lag. Standalone drains without delegated cgroups
+Stats are sampled and may lag. `compute wait --json ID` prints the same
+record once the job ends, so scripts keep it after cleaning. For scripts,
+the JSON form also has these fields:
+
+| Field | Meaning |
+|---|---|
+| `state` | `waiting` or `assigned` on the scheduler, then `queued`, `running`, `paused`, `waiting_for_disk` or `cancelling`. Finally `completed`, `failed`, `timed_out`, `interrupted` or `cancelled` |
+| `exit_code`, `signal` | The command's exit status and any signal that ended it, or null |
+| `oom` | `{"scope":"limit","limit_bytes":N}` or `{"scope":"host"}` after an out-of-memory kill, or null |
+| `started`, `host` | Whether the job ever started, and the worker it was assigned to |
+| `submitted_at`, `started_at`, `finished_at` | Unix times in seconds, or null | Standalone drains without delegated cgroups
 report zero for cgroup metrics. Cleaning deletes terminal jobs with their
 records, logs and outputs. `compute clean ID` removes one job once its
 worker has acknowledged collection, and asks that worker to remove its

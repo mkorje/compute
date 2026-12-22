@@ -101,7 +101,7 @@ fn token(s: &str) -> Result<()> {
 }
 
 // The worker keeps an uncollected result safe from retention until acknowledged.
-pub fn worker(action: &str, id: &str, key: &str) -> Result<()> {
+pub fn worker(action: &str, id: &str, key: &str, host: Option<&str>) -> Result<()> {
     if !queue::is_id(id) {
         return Err("invalid job id".into());
     }
@@ -110,6 +110,12 @@ pub fn worker(action: &str, id: &str, key: &str) -> Result<()> {
     if action == "queue-deliver" {
         let data = queue::payload()?;
         queue::store(&data, Some(key), None, Some(id))?;
+        // The scheduler's name for this worker, for the job's record.
+        if let Some(host) = host
+            && crate::validate_name(host).is_ok()
+        {
+            publish(&dir, "host", host.as_bytes())?;
+        }
         return Ok(());
     }
     if read(&dir, "delivery") != key {
@@ -267,7 +273,7 @@ fn dispatch(dir: &Path, id: &str) -> Result<()> {
     }
     let key = transfer::stage(queue::DEFAULT_ROOT, Some(host.as_ref()), &dir.join("work"))?;
     let mut child = ssh(&host)
-        .args(["queue-deliver", id, &key])
+        .args(["queue-deliver", id, &key, &host])
         .stdin(Stdio::piped())
         .spawn()?;
     // Pin before any bytes of the command can reach the worker.

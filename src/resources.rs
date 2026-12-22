@@ -61,8 +61,43 @@ fn remove_group(dir: &std::path::Path) -> io::Result<()> {
     }
 }
 
+/// Which memory ran out when the kernel killed a job.
+#[derive(Debug, PartialEq)]
+pub enum Oom {
+    /// The job's own `--memory` limit, in bytes.
+    Limit(u64),
+    /// Memory outside the job's limit, such as the whole host's.
+    Host,
+}
+
+impl Oom {
+    /// The form kept in a job's `oom` file.
+    pub fn record(&self) -> String {
+        match self {
+            Oom::Limit(bytes) => format!("limit {bytes}"),
+            Oom::Host => "host".into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Oom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let &Oom::Limit(limit) = self else {
+            return write!(f, "out of memory on the host");
+        };
+        if limit.is_multiple_of(1 << 30) {
+            write!(f, "out of memory at the {} GiB limit", limit >> 30)
+        } else if limit < 1 << 30 {
+            write!(f, "out of memory at the {} MiB limit", limit >> 20)
+        } else {
+            let gib = limit as f64 / (1u64 << 30) as f64;
+            write!(f, "out of memory at the {gib:.1} GiB limit")
+        }
+    }
+}
+
 /// Describe an out-of-memory kill from a cgroup's memory.events.
-fn oom_cause(events: &str, limit: u64) -> Option<String> {
+fn oom_cause(events: &str, limit: u64) -> Option<Oom> {
     let count = |key: &str| {
         events
             .lines()
@@ -78,16 +113,9 @@ fn oom_cause(events: &str, limit: u64) -> Option<String> {
         return None;
     }
     if count("oom") == 0 || limit == 0 {
-        return Some("out of memory on the host".into());
+        return Some(Oom::Host);
     }
-    let amount = if limit.is_multiple_of(1 << 30) {
-        format!("{} GiB", limit >> 30)
-    } else if limit < 1 << 30 {
-        format!("{} MiB", limit >> 20)
-    } else {
-        format!("{:.1} GiB", limit as f64 / (1u64 << 30) as f64)
-    };
-    Some(format!("out of memory at the {amount} limit"))
+    Some(Oom::Limit(limit))
 }
 
 impl Budget {
@@ -151,7 +179,7 @@ impl Budget {
 }
 impl Budget {
     /// Why the kernel killed the job's processes, if it ran out of memory.
-    pub fn out_of_memory(&self) -> Option<String> {
+    pub fn out_of_memory(&self) -> Option<Oom> {
         oom_cause(
             &fs::read_to_string(self.path.join("memory.events")).ok()?,
             self.limit,
@@ -434,22 +462,26 @@ mod tests {
         let events = |oom, kill| {
             format!("low 0\nhigh 0\nmax 9\noom {oom}\noom_kill {kill}\noom_group_kill {kill}\n")
         };
-        assert_eq!(oom_cause(&events(0, 0), 16 << 30), None);
+        let text = |oom: Option<Oom>| oom.map(|o| (o.to_string(), o.record()));
+        assert_eq!(text(oom_cause(&events(0, 0), 16 << 30)), None);
         assert_eq!(
-            oom_cause(&events(1, 1), 16 << 30).as_deref(),
-            Some("out of memory at the 16 GiB limit")
+            text(oom_cause(&events(1, 1), 16 << 30)).unwrap(),
+            (
+                "out of memory at the 16 GiB limit".into(),
+                "limit 17179869184".into()
+            )
         );
         assert_eq!(
-            oom_cause(&events(1, 2), 64 << 20).as_deref(),
-            Some("out of memory at the 64 MiB limit")
+            text(oom_cause(&events(1, 2), 64 << 20)).unwrap().0,
+            "out of memory at the 64 MiB limit"
         );
         assert_eq!(
-            oom_cause(&events(1, 1), 3 << 29).as_deref(),
-            Some("out of memory at the 1.5 GiB limit")
+            text(oom_cause(&events(1, 1), 3 << 29)).unwrap().0,
+            "out of memory at the 1.5 GiB limit"
         );
         assert_eq!(
-            oom_cause(&events(0, 1), 16 << 30).as_deref(),
-            Some("out of memory on the host")
+            text(oom_cause(&events(0, 1), 16 << 30)).unwrap(),
+            ("out of memory on the host".into(), "host".into())
         );
     }
 

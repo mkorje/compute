@@ -37,8 +37,8 @@ const HELP: &str = "Usage:
     [--name TEXT] [--description TEXT] [--time-limit 2h] [--retries N] [--priority high|normal|low]
   compute nodes
   compute status [ID]
-  compute wait|checkpoint|retry|pause|resume|cancel ID
-  compute inspect ID [--json]
+  compute checkpoint|retry|pause|resume|cancel ID
+  compute inspect|wait ID [--json]
   compute logs [-f] ID
   compute priority ID high|normal|low
   compute clean ID | --older-than 30d
@@ -149,10 +149,14 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     ) {
         let id = args.next().ok_or(HELP)?;
         let key = args.next().ok_or(HELP)?;
+        let host = args.next();
         scheduler::worker(
             first.to_str().unwrap(),
             id.to_str().ok_or(HELP)?,
             key.to_str().ok_or(HELP)?,
+            host.as_deref()
+                .map(|h| h.to_str().ok_or(HELP))
+                .transpose()?,
         )?;
         return Ok(ExitCode::SUCCESS);
     }

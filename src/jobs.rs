@@ -194,17 +194,27 @@ fn quote(s: &str) -> String {
     out
 }
 
-pub fn state(dir: &Path, gpu: bool) -> String {
+/// A stable name for a job's state, for scripts. A scheduler's record is
+/// "waiting" for a worker or "assigned" while that worker cannot be asked.
+pub fn phase(dir: &Path, gpu: bool) -> &'static str {
     if dir.join("result").exists() {
-        return read(dir, "result");
+        return match read(dir, "result").as_str() {
+            "completed" => "completed",
+            "cancelled" => "cancelled",
+            "timed out" => "timed_out",
+            queue::WITHDRAWN => "withdrawn",
+            result if result.starts_with("interrupted") => "interrupted",
+            result if result.starts_with("failed to start") => "failed_to_start",
+            _ => "failed",
+        };
     }
     if dir.join("cancel").exists() {
-        return "cancelling".into();
+        return "cancelling";
     }
     if !queue::scheduling()
         && crate::storage::available(&queue::root()).is_ok_and(|space| space == 0)
     {
-        return "waiting for disk space".into();
+        return "waiting_for_disk";
     }
     if dir.join("paused").exists()
         || queue::paused(&queue::root())
@@ -212,27 +222,73 @@ pub fn state(dir: &Path, gpu: bool) -> String {
             && !dir.join("route").exists()
             && crate::pressure::pause().as_deref() == Some(b"--gpu"))
     {
-        return "paused".into();
+        return "paused";
     }
     if dir.join("route").exists() {
-        let assigned = read(dir, "assigned");
-        return match assigned.split_once(' ') {
-            Some((h, _)) => format!("assigned to {h} ({})", read(dir, "progress")),
-            None => format!(
-                "waiting for {}",
-                read(dir, "route")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("worker")
-            ),
+        return if read(dir, "assigned").contains(' ') {
+            "assigned"
+        } else {
+            "waiting"
         };
     }
     if dir.join("started").exists() {
-        "running / recovering"
+        "running"
     } else {
         "queued"
     }
-    .into()
+}
+
+pub fn state(dir: &Path, gpu: bool) -> String {
+    match phase(dir, gpu) {
+        "assigned" => format!("assigned to {} ({})", host(dir), read(dir, "progress")),
+        "waiting" => format!(
+            "waiting for {}",
+            read(dir, "route")
+                .split_whitespace()
+                .next()
+                .unwrap_or("worker")
+        ),
+        "running" => "running / recovering".into(),
+        "waiting_for_disk" => "waiting for disk space".into(),
+        phase if !dir.join("result").exists() => phase.into(),
+        _ => read(dir, "result"),
+    }
+}
+
+/// The worker a scheduler assigned the job to, or a worker's own name for
+/// itself as its scheduler delivered it.
+fn host(dir: &Path) -> String {
+    match read(dir, "assigned").split_once(' ') {
+        Some((host, _)) => host.to_owned(),
+        None => read(dir, "host"),
+    }
+}
+
+fn json_number(dir: &Path, name: &str) -> String {
+    read(dir, name)
+        .trim()
+        .parse::<i64>()
+        .map_or("null".into(), |n| n.to_string())
+}
+
+fn json_text(value: String) -> String {
+    if value.is_empty() {
+        "null".into()
+    } else {
+        quote(&value)
+    }
+}
+
+// The memory that ran out, as recorded in the job's oom file.
+fn json_oom(dir: &Path) -> String {
+    let oom = read(dir, "oom");
+    match oom.split_once(' ') {
+        Some(("limit", bytes)) if bytes.parse::<u64>().is_ok() => {
+            format!(r#"{{"scope":"limit","limit_bytes":{bytes}}}"#)
+        }
+        _ if oom == "host" => r#"{"scope":"host"}"#.into(),
+        _ => "null".into(),
+    }
 }
 pub fn checkpoint(dir: &Path) -> (u64, Option<u64>) {
     let task = dir.join("compute/jobs/task");
@@ -259,11 +315,27 @@ pub fn inspect(id: &str, json: bool) -> Result<()> {
     let job = queue::decode(&queue::read_job_file(&d.join("command"))?)?;
     let meta = job.meta;
     let (bytes, age) = checkpoint(&d);
+    // Job IDs record their submission time in nanoseconds.
+    let submitted = id[2..].parse::<u128>().map_or(0, |n| n / 1_000_000_000);
     let mut fields = vec![
         ("id", quote(id)),
         ("name", quote(&meta.name)),
         ("description", quote(&meta.description)),
+        ("state", quote(phase(&d, job.request.gpu))),
         ("status", quote(&state(&d, job.request.gpu))),
+        ("result", json_text(read(&d, "result"))),
+        ("exit_code", json_number(&d, "exit")),
+        ("signal", json_number(&d, "signal")),
+        ("oom", json_oom(&d)),
+        (
+            "started",
+            (d.join("started_at").exists() || d.join("started").exists()).to_string(),
+        ),
+        ("start_error", json_text(read(&d, "start_error"))),
+        ("host", json_text(host(&d))),
+        ("submitted_at", submitted.to_string()),
+        ("started_at", json_number(&d, "started_at")),
+        ("finished_at", json_number(&d, "finished_at")),
         ("priority", quote(&read(&d, "priority"))),
         (
             "checkpoint",
@@ -390,6 +462,9 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
                     .filter(|n| *n != 0)
                     .unwrap_or(1),
             };
+            if extra == Some("--json") {
+                inspect(id, true)?;
+            }
             std::process::exit(code);
         }
         "follow" => {

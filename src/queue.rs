@@ -74,6 +74,22 @@ pub fn read_job_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Seconds since the Unix epoch, as recorded in job files.
+pub fn timestamp() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |t| t.as_secs())
+        .to_string()
+}
+
+/// Publish a terminal result, after the time it was reached.
+pub fn conclude(dir: &Path, result: &str) -> io::Result<()> {
+    if !dir.join("finished_at").exists() {
+        publish(dir, "finished_at", timestamp().as_bytes())?;
+    }
+    publish(dir, "result", result.as_bytes())
+}
+
 pub fn publish(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
     // Never write through a file left behind, which may be a planted symlink.
@@ -566,6 +582,9 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         if dir.join("cancel").exists() {
             return Ok(Outcome::Finished("cancelled".into()));
         }
+        if !dir.join("started_at").exists() {
+            publish(dir, "started_at", timestamp().as_bytes())?;
+        }
         publish(dir, "started", b"")?;
     }
     let cwd = if state.exists() {
@@ -596,6 +615,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         return outcome;
     };
     note(dir, &format!("killed: {cause}"));
+    publish(dir, "oom", cause.record().as_bytes())?;
     match outcome? {
         Outcome::Finished(result) if result.starts_with("failed") => {
             Ok(Outcome::Finished(format!("failed ({cause})")))
@@ -622,6 +642,9 @@ fn watch(
                 .code()
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
             publish(dir, "exit", code.to_string().as_bytes())?;
+            if let Some(signal) = status.signal() {
+                publish(dir, "signal", signal.to_string().as_bytes())?;
+            }
             return Ok(finished(status));
         }
         if usage.tick(false) {
@@ -760,7 +783,7 @@ pub fn ids(dir: &Path) -> io::Result<Vec<String>> {
 fn finish(root: &Path, id: &str, result: &str) -> Result<()> {
     let dir = root.join(id);
     if !dir.join("result").exists() {
-        publish(&dir, "result", result.as_bytes())?;
+        conclude(&dir, result)?;
     }
     crate::roots::release(&dir)?;
     crate::roots::release(&dir.join("compute/jobs/task"))?;
@@ -931,7 +954,7 @@ pub fn drain() -> Result<()> {
                     crate::roots::release(&state.join("jobs/task"))?;
                     fs::rename(&state, dir.join(format!("failed-{retries}")))?;
                 }
-                for name in ["started", "exit", "checkpoint"] {
+                for name in ["started", "exit", "signal", "oom", "checkpoint"] {
                     let _ = fs::remove_file(dir.join(name));
                 }
                 note(
@@ -963,7 +986,7 @@ pub fn cancel(id: &str) -> Result<()> {
             return Err("assignment changed, retry cancellation".into());
         }
         if dir.join("route").exists() {
-            publish(&dir, "result", b"cancelled")?;
+            conclude(&dir, "cancelled")?;
             fs::remove_file(dir.join("route"))?;
             crate::roots::release(&dir)?;
             println!("{id}  cancelled");

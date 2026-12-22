@@ -147,6 +147,11 @@ pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
             "--include=peak_bytes",
             "--include=restores",
             "--include=retries",
+            "--include=signal",
+            "--include=oom",
+            "--include=started_at",
+            "--include=finished_at",
+            "--include=start_error",
             "--exclude=*",
             "--",
         ])

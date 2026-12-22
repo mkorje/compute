@@ -152,11 +152,11 @@ compute clean --older-than 30d
 - [x] Run all submitted jobs through the sandboxed worker queue.
 - [x] Report job-limit and host OOM kills separately and wait for killed
   processes to exit before reusing the slot.
-- [ ] Report structured fields in `inspect --json`: state, exit code or
+- [x] Report structured fields in `inspect --json`: state, exit code or
   signal, the memory limit or host for an out-of-memory kill, whether and
   where the job started, and its submission, start and finish times.
   Distinguish a failed job from one compute could not start.
-- [ ] Print the final record with `wait --json`, so drivers keep peak
+- [x] Print the final record with `wait --json`, so drivers keep peak
   memory, runtime, CPU time and host after cleaning a job.
 - [ ] Requeue a job that fails before it starts without using a retry.
   Hand it back to the scheduler after repeated failures, and finally

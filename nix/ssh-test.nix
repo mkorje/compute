@@ -157,6 +157,10 @@ pkgs.testers.runNixOSTest {
         alice(f"compute wait {after}")
         t.assertIn("failed (out of memory at the 64 MiB limit)", alice(f"compute status {hungry}"))
         t.assertIn("compute: killed: out of memory at the 64 MiB limit", alice(f"compute logs {hungry}"))
+        record = alice(f"compute wait --json {hungry}; true")
+        t.assertIn('"state":"failed"', record)
+        t.assertIn('"exit_code":137,"signal":9,"oom":{"scope":"limit","limit_bytes":67108864},"started":true', record)
+        t.assertIn('"host":"worker1"', record)
 
     with subtest("transfer a client-only Nix closure"):
         worker1.fail("nix-store --query --hash ${demo}")
@@ -180,7 +184,9 @@ pkgs.testers.runNixOSTest {
         t.assertTrue(remote.startswith("q-"), remote)
         worker2.wait_until_succeeds(f"grep -qx live {queue}/{remote}/log", timeout=45)
         t.assertIn("live", alice(f"compute logs {remote}"))
-        t.assertIn(remote, alice(f"compute inspect --json {remote}"))
+        live = alice(f"compute inspect --json {remote}")
+        t.assertIn('"state":"running"', live)
+        t.assertIn('"host":"worker2"', live)
         alice(f"compute pause {remote}")
         worker2.wait_until_succeeds(f"test -e {queue}/{remote}/paused")
         alice(f"compute resume {remote}")

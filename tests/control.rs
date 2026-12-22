@@ -273,6 +273,15 @@ fn management() {
     exits(drain);
     let info = String::from_utf8(q.run(&["inspect", "--json", &a]).stdout).unwrap();
     assert!(info.contains(r#""description":"x \"y\"""#), "{info}");
+    for field in [
+        r#""state":"failed""#,
+        r#""result":"failed (exit status: 7)""#,
+        r#""exit_code":7,"signal":null,"oom":null,"started":true"#,
+        r#""host":null"#,
+    ] {
+        assert!(info.contains(field), "{field} in {info}");
+    }
+    assert!(!info.contains(r#""started_at":null"#) && !info.contains(r#""finished_at":null"#));
     assert!(String::from_utf8_lossy(&q.run(&["logs", "-f", &a]).stdout).contains("hello"));
     let retry = String::from_utf8(q.run(&["retry", &a]).stdout).unwrap();
     let unfinished = q.compute(&["clean", retry.trim()]).output().unwrap();
@@ -287,8 +296,18 @@ fn management() {
     assert!(fetched.join("ran").exists() && !db.exists());
     fs::remove_dir_all(&fetched).unwrap();
     let (c, _) = q.submit(&["--time-limit", "1s", "--no-checkpoint", "--", "sleep", "5"]);
+    let (d, _) = q.submit(&["--no-checkpoint", "--", "sh", "-c", "kill -TERM $$"]);
     exits(q.drain());
     assert_eq!(q.compute(&["wait", &c]).status().unwrap().code(), Some(124));
+    let waited = q.compute(&["wait", "--json", &d]).output().unwrap();
+    assert_eq!(waited.status.code(), Some(143));
+    let record = String::from_utf8(waited.stdout).unwrap();
+    assert!(
+        record.contains(r#""state":"failed""#) && record.contains(r#""exit_code":143,"signal":15"#),
+        "{record}"
+    );
+    let timed = String::from_utf8(q.compute(&["wait", &c, "--json"]).output().unwrap().stdout);
+    assert!(timed.unwrap().contains(r#""state":"timed_out""#));
     assert_ne!(retry.trim(), a);
     q.run(&["clean", "--older-than", "1s"]);
     assert!(!da.exists());
@@ -385,9 +404,17 @@ fn scheduler_owns_ids_and_holds_work() {
     let dir = q.0.join(&id);
     assert_eq!(read(&dir.join("route")), "desktop 0");
     assert!(!q.0.join("pending").join(&id).exists());
+    let record = hub(&["inspect", "--json", &id]);
+    assert!(
+        record.contains(r#""state":"waiting","status":"waiting for desktop""#)
+            && record.contains(r#""started":false"#),
+        "{record}"
+    );
     hub(&["pause", &id]);
     hub(&["resume", &id]);
     assert!(hub(&["cancel", &id]).contains("cancelled"));
+    assert!(hub(&["inspect", "--json", &id]).contains(r#""state":"cancelled""#));
+    assert!(dir.join("finished_at").exists());
     fs::rename(dir.join("work"), dir.join("submitted")).unwrap();
     fs::write(dir.join("submitted/data"), "original").unwrap();
     fs::create_dir(dir.join("work")).unwrap();
