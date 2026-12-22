@@ -16,6 +16,7 @@ practical and ordinary commands such as `compute status` over SSH.
 
 - src/roots.rs registers indirect GC roots in job directories through
   nix-store and the daemon. Declared job services need Nix on PATH.
+  Queued jobs are rooted when stored, since their sandbox hides the daemon.
 - src/gate.rs is the forced command for client and dispatch keys. It runs
   only the compute verbs, rsync server paths and nix-daemon --stdio that
   the peer uses, without a shell. Extend it with any new remote command.
@@ -62,8 +63,11 @@ practical and ordinary commands such as `compute status` over SSH.
   targets. Preserve idle CPU scheduling, nice 19, idle I/O, memory limits,
   GPU isolation and the private network by default. worker.criu.enable grants
   the capabilities, worker.gpu.enable opens only NVIDIA devices and
-  worker.network.enable shares the host's network. Jobs see no home
-  directories, other users' processes or worker.inaccessiblePaths.
+  worker.network.enable shares the host's network. Worker services start
+  from an empty read-only root with only the store, /etc, the system
+  profile, /bin, /usr/bin, the queue and worker.readablePaths. Keep the
+  Nix daemon's socket out, since its builds escape the job's limits.
+  Jobs see no other users' processes.
   Avoid directives that add a seccomp filter, which CRIU cannot dump.
   nix/home-manager.nix configures the client.
 - HTCondor was marked broken in the original nixpkgs pin and a scoped linker

@@ -32,6 +32,9 @@ let
   ++ builtins.genList (i: "compute-slot-${toString (i + 2)}") (cfg.worker.parallelism - 1)
   ++ lib.optional cfg.worker.gpu.enable "compute-gpu";
   queueDir = "/var/lib/compute-queue";
+  pressureDir = "/run/compute-pressure";
+  # Worker services' root directories, where systemd creates mount points.
+  rootDir = "/run/compute-root";
   workerConfig = {
     Slice = "batch.slice";
     RuntimeDirectory = "compute/%N";
@@ -198,18 +201,17 @@ in
       private network namespace with only a loopback interface, so jobs can
       reach neither other hosts nor services listening on this one'';
     worker.enable = lib.mkEnableOption "the persistent worker queue";
-    worker.inaccessiblePaths = mkOption {
+    worker.readablePaths = mkOption {
       type = types.listOf (types.strMatching "/.*");
       default = [ ];
-      example = [
-        "/data"
-        "/persist"
-      ];
+      example = [ "/srv/datasets" ];
       description = ''
-        Paths hidden from queued jobs, in addition to home directories and
-        other users' processes. Missing paths are ignored. A bind mount of
-        the queue directory stays usable when its source is hidden, but a
-        symlink into a hidden path does not.
+        Host paths that queued jobs may read. Jobs start from an empty root
+        directory with only the Nix store, /etc, the system profile, /bin,
+        /usr/bin and their own queue, so everything else, including home
+        directories and the Nix daemon's socket, is absent. Missing paths
+        are ignored. Symlinks are resolved on the host, so a symlink inside
+        a listed path still leads nowhere unless its target is listed too.
       '';
     };
     worker.user = mkOption {
@@ -338,10 +340,14 @@ in
       MemoryMax = cfg.memoryMax;
       MemorySwapMax = 0;
     };
-    systemd.tmpfiles.rules = lib.optionals hasQueue [
-      "d ${queueDir} 0700 ${queueUser} - -"
-      "d ${queueDir}/pending 0700 ${queueUser} - -"
-    ];
+    systemd.tmpfiles.rules = lib.optionals hasQueue (
+      [
+        "d ${queueDir} 0700 ${queueUser} - -"
+        "d ${queueDir}/pending 0700 ${queueUser} - -"
+        "d ${rootDir} 0755 root root -"
+      ]
+      ++ map (name: "d ${rootDir}/${name} 0755 root root -") slots
+    );
     systemd.paths = lib.mkIf hasQueue (
       lib.genAttrs slots (_: {
         wantedBy = [ "multi-user.target" ];
@@ -398,6 +404,8 @@ in
             User = queueUser;
             RuntimeDirectory = "compute-pressure";
             RuntimeDirectoryMode = "0700";
+            # Worker services bind this directory, so it must outlive restarts.
+            RuntimeDirectoryPreserve = true;
             ExecStart = "${lib.getExe' cfg.package "compute"} monitor-pressure ${lib.escapeShellArgs policy.gpuProcesses}";
             Restart = "on-failure";
             NoNewPrivileges = true;
@@ -430,17 +438,37 @@ in
                 DelegateSubgroup = "supervisor";
                 OOMPolicy = "continue";
                 PrivateNetwork = !cfg.worker.network.enable;
-                ReadWritePaths = [ queueDir ];
-                ProtectHome = true;
+                # An empty read-only root with only the paths jobs need. It
+                # hides home directories, secrets and the Nix daemon, which
+                # would build outside the job's limits.
+                RootDirectory = "${rootDir}/${name}";
+                ReadOnlyPaths = [ "+/" ];
+                MountAPIVFS = true;
+                BindPaths = [ queueDir ];
+                BindReadOnlyPaths = [
+                  "/nix/store"
+                  "/etc"
+                  "/run/current-system"
+                  # This bind follows switches, which /run/current-system's
+                  # does not. The current generation is also a GC root.
+                  "-/nix/var/nix/profiles"
+                  # CRIU looks for plugins here.
+                  "/var/empty"
+                  "-/bin"
+                  "-/usr/bin"
+                  "-${pressureDir}"
+                ]
+                ++ lib.optional gpu "-/run/opengl-driver"
+                ++ lib.optional cfg.worker.network.enable "-/run/systemd/resolve"
+                ++ map (path: "-${path}") cfg.worker.readablePaths;
                 ProtectProc = "invisible";
-                InaccessiblePaths = map (path: "-${path}") cfg.worker.inaccessiblePaths;
                 ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
                 Environment =
                   workerConfig.Environment
                   ++ [
                     "COMPUTE_DELEGATED=1"
                     "COMPUTE_SLOT=${if gpu then "gpu" else "cpu"}"
-                    "PATH=${lib.optionalString cfg.worker.criu.enable "${pkgs.criu}/bin:"}/run/current-system/sw/bin"
+                    "PATH=${lib.optionalString cfg.worker.criu.enable "${pkgs.criu}/bin:"}/nix/var/nix/profiles/system/sw/bin:/run/current-system/sw/bin"
                   ]
                   ++ lib.optional cfg.worker.snapshotWork "COMPUTE_SNAPSHOT_WORK=1"
                   # Saving GPU memory can take minutes. Stay inside TimeoutStopSec.

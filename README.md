@@ -208,9 +208,19 @@ compute submit --no-checkpoint -- ffmpeg -i /srv/input.mp4 output.mkv
 
 Install the executable on the worker's system PATH or use an absolute path.
 Arguments are transferred over SSH as data. Use worker files or stage inputs with `--input`. Each job starts in `/var/lib/compute-queue/ID/work`, which also
-holds relative outputs. Jobs see neither home directories nor other users'
-processes. List further private paths, such as `/data` or `/persist`, in
-`services.compute.worker.inaccessiblePaths`. Standard input is closed. Logs combine stdout and stderr.
+holds relative outputs. Standard input is closed. Logs combine stdout and stderr.
+
+Jobs start from an empty, read-only root directory. It holds only the Nix
+store, `/etc`, the system profile, `/bin`, `/usr/bin`, the queue, private
+`/tmp` and `/var/tmp`, `/dev`, `/proc` and `/sys`, plus the pressure
+monitor's state and, for GPU jobs, the graphics driver. Home directories,
+data disks, secrets under `/run` and the Nix daemon's socket are absent, so
+a job cannot start builds outside its own limits. Jobs also see no other
+users' processes. List worker files that jobs may read, such as `/srv` in
+the example above, in `services.compute.worker.readablePaths`. A symlink in
+a listed path leads nowhere unless its target is listed too. Declared jobs
+come from the worker's own configuration and see the host's read-only file
+system without home directories.
 
 Jobs have no network. Each worker service gets a private network namespace
 with only a loopback interface, so a job can reach neither the LAN, the

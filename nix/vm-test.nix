@@ -54,12 +54,14 @@ let
         print("proc writable")
     except PermissionError:
         print("proc protected")
-    for name, path in {"home": "/home/tester/notes", "private": "/srv/private/notes"}.items():
-        try:
-            open(path).read()
-            print(name, "readable")
-        except OSError:
-            print(name, "hidden")
+    readable = {
+        "home": "/home/tester/notes",
+        "unlisted": "/srv/private/notes",
+        "listed": "/srv/shared/notes",
+        "daemon": "/nix/var/nix/daemon-socket/socket",
+    }
+    for name, path in readable.items():
+        print(name, "visible" if os.path.exists(path) else "hidden")
     print("init", "visible" if os.path.exists("/proc/1/stat") else "hidden")
   '';
 in
@@ -85,14 +87,19 @@ pkgs.testers.runNixOSTest {
     };
     services.journald.settings.Journal.Storage = "persistent";
     users.users.tester.isNormalUser = true;
+    # World-readable files that jobs see only when listed.
+    systemd.tmpfiles.rules = [
+      "f /srv/private/notes 0644 root root -"
+      "f /srv/shared/notes 0644 root root -"
+    ];
     services.compute = {
       enable = true;
       worker.enable = true;
       worker.createUser = false;
       worker.user = "tester";
       worker.snapshotWork = true;
-      worker.inaccessiblePaths = [
-        "/srv/private"
+      worker.readablePaths = [
+        "/srv/shared"
         "/missing"
       ];
       jobs.demo.command = [
@@ -165,7 +172,7 @@ pkgs.testers.runNixOSTest {
         as_tester(f"compute worker checkpoint {job_id}")
         worker.wait_until_succeeds(f"grep -q 'manual checkpoint complete' {job}/log", timeout=60)
         worker.succeed(f"nix-store -q --roots ${queued} | grep -F {job}/roots/")
-        worker.succeed(f"nix-store -q --roots ${python} | grep -F {task}/roots/")
+        worker.succeed(f"nix-store -q --roots ${python} | grep -F {job}/roots/")
         worker.succeed(f"test -L {demo}/compute/jobs/demo/roots/path")
 
     with subtest("planned stops publish a fresh pair and roll back later writes"):
@@ -272,7 +279,6 @@ pkgs.testers.runNixOSTest {
         )
         worker.wait_for_open_port(8123)
         worker.succeed("install -o tester -m 600 /dev/null /home/tester/notes")
-        worker.succeed("install -D -m 644 /dev/null /srv/private/notes")
         probed = as_tester(f"compute worker submit --no-checkpoint -- ${python} ${probe} {queue}").strip()
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{probed}/result", timeout=60)
         report = worker.succeed(f"cat {queue}/{probed}/log").splitlines()
@@ -285,7 +291,9 @@ pkgs.testers.runNixOSTest {
             "drain protected",
             "proc protected",
             "home hidden",
-            "private hidden",
+            "unlisted hidden",
+            "listed visible",
+            "daemon hidden",
             "init hidden",
         ])
         worker.succeed(f"test ! -e {queue}/mode")

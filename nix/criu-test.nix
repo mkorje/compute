@@ -219,7 +219,7 @@ pkgs.testers.runNixOSTest {
         as_tester("compute worker resume")
         worker.wait_until_succeeds(f"test -e {queue}/{victim}/result", timeout=60)
         t.assertIn("failed", worker.succeed(f"cat {queue}/{victim}/result"))
-        worker.succeed(f"grep -q 'holds capabilities' {queue}/{victim}/log")
+        t.assertIn("holds capabilities", worker.succeed(f"cat {queue}/{victim}/log"))
         worker.fail("pgrep -u tester -f time.sleep")
 
     with subtest("a tampered PID cannot aim a dump at another process"):

@@ -220,7 +220,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             for path in dir.ancestors().skip(1).take(3) {
                 File::open(path)?.sync_all()?;
             }
-            roots::try_protect(&dir, &job);
+            // A queued job's store paths were rooted when it was stored, and
+            // its sandbox hides the Nix daemon.
+            if !queued {
+                roots::try_protect(&dir, &job);
+            }
             if criu {
                 queue::publish(&dir, "criu", b"")?;
                 criu_job = Some(Some(job));
