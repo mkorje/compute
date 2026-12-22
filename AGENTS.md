@@ -80,6 +80,7 @@ practical and ordinary commands such as `compute status` over SSH.
 - src/jobs.rs owns job controls, metrics and retention. Retry reuses
   the working tree. tests/control.rs covers local scheduling and controls.
 - src/scheduler.rs handles durable dispatch. The scheduler owns /var/lib/compute-scheduler.
+  compute-dispatch.service is sandboxed and can write only that directory.
   Loopback workers also use receipt-checked SSH under a separate account.
   Never reassign a job with an assignment record.
   A lost receipt requires investigation. The SSH VM covers loss of
