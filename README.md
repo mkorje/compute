@@ -454,7 +454,9 @@ job contributes to that number. External activity can include the desktop
 compositor, cameras and system services. Per-process readings depend on
 driver support. A dash in pmon counts as zero for that engine.
 
-All thresholds are optional. `reserveMiB` reduces advertised VRAM and
+All thresholds are optional. External SM and video percentages are
+averaged over five samples, so a brief spike from the desktop does not
+park a job, while a game does within seconds. `reserveMiB` reduces advertised VRAM and
 parks GPU work if free memory falls below the reserve. The monitor tracks
 the job's last measured footprint when parking to avoid immediately
 reclaiming released memory. This estimate cannot enforce a hardware quota.

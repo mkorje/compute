@@ -1,7 +1,11 @@
 //! NVIDIA telemetry for the queue's exclusive GPU slot. Device-wide load
 //! includes our own work, so use pmon attribution to detect foreground demand.
 use super::{Level, Response, limit, metric};
-use std::{fs, process::Command};
+use std::{collections::VecDeque, fs, process::Command};
+
+// External activity is averaged over this many samples, so a brief spike
+// from a desktop compositor does not park a job.
+const WINDOW: usize = 5;
 
 #[derive(Default)]
 struct Processes {
@@ -68,6 +72,8 @@ pub(super) struct Monitor {
     // Once a job is parked its memory looks free. Retain the pre-park
     // footprint until resume or the end of the service workload.
     parked_mib: f64,
+    // Recent external SM and video engine percentages.
+    recent: VecDeque<(f64, f64)>,
 }
 
 #[derive(Default)]
@@ -137,6 +143,21 @@ impl Monitor {
             self.parked_mib = 0.;
         }
         let own = p.map_or(0., |v| v.own_mib);
+        let (sm, video) = match p {
+            Some(p) => {
+                if self.recent.len() == WINDOW {
+                    self.recent.pop_front();
+                }
+                self.recent.push_back((p.sm, p.video));
+                let n = self.recent.len() as f64;
+                let (sm, video) = self
+                    .recent
+                    .iter()
+                    .fold((0., 0.), |(a, b), (sm, video)| (a + sm, b + video));
+                (Some(sm / n), Some(video / n))
+            }
+            None => (None, None),
+        };
         let required = (self.parked_mib - own).max(0.);
         let high = |value: Option<f64>, threshold: Option<f64>| {
             threshold.is_some_and(|max| value.is_none_or(|n| n >= max))
@@ -152,9 +173,9 @@ impl Monitor {
             Response(Level::Park, "vram-reserve")
         } else if mode == "unlimited" {
             Response::default()
-        } else if high(p.map(|p| p.sm), limits.sm) {
+        } else if high(sm, limits.sm) {
             Response(Level::Park, "external-gpu")
-        } else if high(p.map(|p| p.video), limits.video) {
+        } else if high(video, limits.video) {
             Response(Level::Park, "external-video")
         } else {
             Response::default()
@@ -243,6 +264,40 @@ mod tests {
         );
         assert_eq!(r.response, Response(Level::Park, "external-video"));
         assert!(r.summary.contains("gpu_c=51.8"));
+    }
+    #[test]
+    fn brief_external_spikes_do_not_park() {
+        let mut monitor = Monitor::default();
+        let mut sample = |sm| {
+            monitor
+                .evaluate(
+                    "4000,50,100,60,0,0",
+                    Some(Processes {
+                        external: 1,
+                        sm,
+                        ..Default::default()
+                    }),
+                    true,
+                    "background",
+                    Limits {
+                        sm: Some(30.),
+                        ..Default::default()
+                    },
+                )
+                .response
+                .0
+        };
+        for _ in 0..WINDOW {
+            assert_eq!(sample(5.), Level::Run);
+        }
+        // One compositor spike averages out.
+        assert_eq!(sample(80.), Level::Run);
+        for _ in 0..WINDOW {
+            assert_eq!(sample(5.), Level::Run);
+        }
+        // Sustained use, such as a game, parks within a few seconds.
+        assert_eq!(sample(80.), Level::Run);
+        assert_eq!(sample(80.), Level::Park);
     }
     #[test]
     fn parked_vram_does_not_count_as_foreground_headroom() {
