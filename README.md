@@ -517,15 +517,15 @@ your workload's glibc compatible as well, especially for development shells.
 
 ### Signing locally built closures
 
-On a client-only machine set `nix.settings.secret-key-files` directly. On a worker that also builds, set
-`services.compute.signingKeyFile = "/run/secrets/compute-key";`.
-Provision this root-only key outside the store before the daemon starts.
-For example, use `nix-store --generate-binary-cache-key compute-1 PRIVATE PUBLIC`
-once in a private directory and persist PRIVATE through the host's secrets
-manager. On each receiving host add only the contents of PUBLIC to
-`services.compute.trustedPublicKeys`. The trust applies system-wide.
-The daemon signs new builds. Already built unsigned outputs need signing
-separately with `nix store sign --key-file PRIVATE STORE_PATH`.
+Compute leaves the store's trust policy to your Nix configuration. On each
+client that builds, create a key once with
+`nix-store --generate-binary-cache-key compute-1 PRIVATE PUBLIC`, keep PRIVATE
+root-only outside the store and set `nix.settings.secret-key-files` to its
+path. The daemon then signs every path it builds. Sign paths built earlier
+once with `nix store sign --key-file PRIVATE --recursive STORE_PATH`. On the
+scheduler and each worker add the contents of PUBLIC to
+`nix.settings.trusted-public-keys`. Anyone holding PRIVATE can then add any
+store path to those machines, so protect it like their root accounts.
 Both the scheduler and worker must trust the original signer. The scheduler forwards signed paths unchanged.
 
 Run `python3 tests/recovery.py NEW_BINARY OLD_BINARY` to interrupt a job
