@@ -203,8 +203,9 @@ compute submit --no-checkpoint -- ffmpeg -i /srv/input.mp4 output.mkv
 
 Install the executable on the worker's system PATH or use an absolute path.
 Arguments are transferred over SSH as data. Use worker files or stage inputs with `--input`. Each job starts in `/var/lib/compute-queue/ID/work`, which also
-holds relative outputs. The service sees the home directory read-only.
-Standard input is closed. Logs combine stdout and stderr.
+holds relative outputs. Jobs see neither home directories nor other users'
+processes. List further private paths, such as `/data` or `/persist`, in
+`services.compute.worker.inaccessiblePaths`. Standard input is closed. Logs combine stdout and stderr.
 
 Jobs have no network. Each worker service gets a private network namespace
 with only a loopback interface, so a job can reach neither the LAN, the

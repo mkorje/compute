@@ -56,8 +56,10 @@ practical and ordinary commands such as `compute status` over SSH.
   targets. Preserve idle CPU scheduling, nice 19, idle I/O, memory limits,
   GPU isolation and the private network by default. worker.criu.enable grants
   the capabilities, worker.gpu.enable opens only NVIDIA devices and
-  worker.network.enable shares the host's network. nix/home-manager.nix
-  configures the client.
+  worker.network.enable shares the host's network. Jobs see no home
+  directories, other users' processes or worker.inaccessiblePaths.
+  Avoid directives that add a seccomp filter, which CRIU cannot dump.
+  nix/home-manager.nix configures the client.
 - HTCondor was marked broken in the original nixpkgs pin and a scoped linker
   workaround failed. The current backend uses systemd and SSH. Central
   scheduling is required for all client jobs. See TODO.md for the wider roadmap.

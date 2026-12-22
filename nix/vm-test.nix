@@ -49,6 +49,13 @@ let
         print("drain reachable")
     except PermissionError:
         print("drain protected")
+    for name, path in {"home": "/home/tester/notes", "private": "/srv/private/notes"}.items():
+        try:
+            open(path).read()
+            print(name, "readable")
+        except OSError:
+            print(name, "hidden")
+    print("init", "visible" if os.path.exists("/proc/1/stat") else "hidden")
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -79,6 +86,10 @@ pkgs.testers.runNixOSTest {
       worker.createUser = false;
       worker.user = "tester";
       worker.snapshotWork = true;
+      worker.inaccessiblePaths = [
+        "/srv/private"
+        "/missing"
+      ];
       jobs.demo.command = [
         python
         "${declared}"
@@ -249,12 +260,14 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(worker.succeed(f"cat {queue}/{held}/log"), "hello\n")
         worker.succeed(f"nix-store --delete {payload}")
 
-    with subtest("jobs have a private network and write only their own directory"):
+    with subtest("jobs have a private network, see few files and write only their own"):
         worker.succeed(
             "systemd-run --unit host-service -p StandardOutput=null -p StandardError=null"
             " ${python} -m http.server --bind 127.0.0.1 8123"
         )
         worker.wait_for_open_port(8123)
+        worker.succeed("install -o tester -m 600 /dev/null /home/tester/notes")
+        worker.succeed("install -D -m 644 /dev/null /srv/private/notes")
         probed = as_tester(f"compute worker submit --no-checkpoint -- ${python} ${probe} {queue}").strip()
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{probed}/result", timeout=60)
         report = worker.succeed(f"cat {queue}/{probed}/log").splitlines()
@@ -265,6 +278,9 @@ pkgs.testers.runNixOSTest {
             "cgroup protected",
             "own job writable",
             "drain protected",
+            "home hidden",
+            "private hidden",
+            "init hidden",
         ])
         worker.succeed(f"test ! -e {queue}/mode")
 

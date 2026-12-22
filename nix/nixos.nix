@@ -198,6 +198,20 @@ in
       private network namespace with only a loopback interface, so jobs can
       reach neither other hosts nor services listening on this one'';
     worker.enable = lib.mkEnableOption "the persistent worker queue";
+    worker.inaccessiblePaths = mkOption {
+      type = types.listOf (types.strMatching "/.*");
+      default = [ ];
+      example = [
+        "/data"
+        "/persist"
+      ];
+      description = ''
+        Paths hidden from queued jobs, in addition to home directories and
+        other users' processes. Missing paths are ignored. A bind mount of
+        the queue directory stays usable when its source is hidden, but a
+        symlink into a hidden path does not.
+      '';
+    };
     worker.user = mkOption {
       type = types.str;
       default = "compute-worker";
@@ -405,7 +419,9 @@ in
                 OOMPolicy = "continue";
                 PrivateNetwork = !cfg.worker.network.enable;
                 ReadWritePaths = [ queueDir ];
-                ProtectHome = "read-only";
+                ProtectHome = true;
+                ProtectProc = "invisible";
+                InaccessiblePaths = map (path: "-${path}") cfg.worker.inaccessiblePaths;
                 ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
                 Environment =
                   workerConfig.Environment
