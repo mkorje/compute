@@ -70,7 +70,7 @@ compute nodes
   Recheck locally at launch because the probe can go stale. Offer
   `compute nodes --json` with running and queued counts, so drivers can
   size their concurrency to the fleet.
-- [ ] Accept `--disk SIZE` and place jobs by free disk after the reserves
+- [x] Accept `--disk SIZE` and place jobs by free disk after the reserves
   in §8.1.
 - [ ] Replace `worker.parallelism` with one CPU service that supervises many
   jobs, each with its own cgroup and checkpoint runtime. Keep the GPU
@@ -316,8 +316,9 @@ Implemented `compute mode` choices are `unlimited`, `background`, `quiet`, `idle
 
 ### 8.1. Disk space · critical
 
-Implement the portable safeguards first. Keep the existing reflink path
-for upgraded queues and make filesystem-specific changes opt-in.
+Phases 1–5 have initial implementations. See [Disk space](README.md#disk-space)
+for the CLI, defaults and Btrfs prerequisites. Keep the reflink path available
+when upgrading old queues. Phases 6 and 7 are future work.
 
 | Phase | Deliverable | Verification |
 |---|---|---|
@@ -334,18 +335,28 @@ still need a separate budget. Keep the last published pair until its
 replacement is durable. Treat scheduler and worker storage independently,
 including when both roles share a filesystem.
 
-
-- [ ] Detect the backing filesystems for the scheduler spool, worker queue,
-  snapshots, results and Nix store. Set an overridable free-space reserve
-  per filesystem. Count shared mounts once and check both ends of transfers.
-- [ ] Budget staged inputs, missing closures, output growth, checkpoint
-  images, previous generations and changed reflink data. Include concurrent
-  reservations in placement and recheck before accepting transfers.
-- [ ] Monitor free space during execution and collection. Stop new writes
-  before the reserve is exhausted, including when a checkpoint would itself
-  fill the disk. Keep the last good checkpoint and uncollected results.
-- [ ] Test low space at submission, mid-transfer, during checkpoint and
-  during collection. Verify recovery after cleanup without rerunning a job.
+- [x] Measure usable space after the reserve on queue, staging, collection,
+  fetch and store destinations. Report worker headroom and check requests
+  at placement and launch. See `src/storage.rs` and `src/select.rs`.
+- [x] Estimate scratch growth and two memory images from the job request.
+  Check prior image sizes before managed dumps, suspend writers under
+  pressure and abort a receiving rsync if the destination crosses its margin.
+- [x] Reclaim stale uploads with receiver locks and discard redundant copies
+  only after collection. See `src/reclaim.rs` and `tests/control.rs`.
+- [x] Rotate native DMTCP snapshots and restore writable trees. The Btrfs
+  VM exercises failed publication, power loss, reboot and cleanup.
+- [x] Verify an existing parent qgroup, apply an aggregate limit and include
+  newly created work trees and snapshots. Test refusal at admission and a
+  real kernel quota error in `nix/vm-test.nix`.
+- [ ] Track simultaneous transfers across roles on a shared filesystem and
+  support separate margins per mount. Current checks probe each destination
+  independently. Estimate only missing Nix paths instead of the full closure.
+- [ ] Refine estimates for unspecified requests, changed reflink extents and
+  actual checkpoint growth. Consider per-job quotas alongside the worker cap.
+- [ ] Inject exhaustion mid-dump and during collection. Verify the last pair
+  survives and collection can retry after cleanup without rerunning a job.
+- [ ] Reclaim abandoned partial checkpoint generations after a crash. Never
+  delete the published pair or use age alone to classify in-flight writes.
 - [ ] Verify storage capacity on auseklis before large runs. The queue
   shares the root filesystem and the separate data volume was also nearly
   full at the last check. Recheck free space before moving the queue.

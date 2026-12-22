@@ -238,6 +238,80 @@ or DMTCP for CPU jobs. It doesn't inspect the executable.
 and RAYON_NUM_THREADS. Applications may change these settings or need
 their own flags. Neither option changes the worker's idle priority.
 
+### Disk space
+
+```sh
+compute submit --disk 30G --memory 8G --input . -- ./simulate
+compute nodes
+```
+
+`--disk` requests additional scratch and output space on the worker. In
+this example placement budgets 30 GiB plus the input and two 8 GiB images.
+Checkpoint estimates use requested RAM plus VRAM. Unspecified amounts count
+as zero. Before a managed dump the worker also checks the last image size.
+Actual usage depends on compression, application writes and changed snapshot
+extents. `--disk` is an admission request, not an enforced per-job limit.
+
+`DISK-GiB` reports queue capacity after the reserve and active commitments.
+`services.compute.storage.reserveMiB` applies to both roles. Its default
+`null` keeps 5% of each destination filesystem free, bounded between 64 MiB
+and 8 GiB. Zero removes this margin. Input staging, collection, fetch and Nix copies
+probe the destination first. Receiving rsync processes also check during
+the transfer. The Nix estimate includes the entire closure,
+even paths already cached. Upgrade clients, scheduler and workers together
+for the new SSH probes.
+
+The drain samples free space about once per second. At the reserve it
+stops the job in RAM without starting a dump, then resumes when space
+returns. An interruption during this hold may lose progress since the
+last good checkpoint. Check the job log and `compute status ID`. These
+checks cannot prevent bursts, other writers or an in-flight transfer
+from consuming the remaining space. Use a dedicated volume or quota
+where a full filesystem would affect other services.
+
+Every five minutes the scheduler and worker check for abandoned uploads
+older than 24 hours, skipping active receivers. Under disk pressure they
+also discard redundant collection metadata on the scheduler and acknowledged
+worker work trees and checkpoint directories. The scheduler keeps the
+submitted input and collected result. Uncollected jobs and locked jobs
+are skipped. Use `compute fetch --clean` for explicit cleanup.
+
+#### Optional Btrfs storage
+
+```nix
+services.compute.worker = {
+  snapshotWork = true;
+  storage.backend = "btrfs";
+  # Only after provisioning a dedicated parent qgroup for this queue
+  storage.quota = { group = "1/42"; limitMiB = 102400; };
+};
+```
+
+Both options are independent. The default backend is `"reflink"`.
+Native mode creates a work subvolume for each new paired DMTCP job.
+A saved generation has a read-only snapshot and a matching process image.
+Restore clones the snapshot writable. Older ordinary directories continue
+using reflinks. Do not nest other subvolumes inside work. Their contents
+would be missing from snapshots. Process images still occupy separate space.
+CRIU jobs use the disk checks but don't have paired file rollback.
+
+Use a dedicated Btrfs filesystem with `user_subvol_rm_allowed` for native
+mode. This mount option affects unprivileged deletion across the filesystem.
+Keep it available through cleanup of the last native job. The module never
+changes mount options or enables quota accounting.
+
+For an aggregate limit, start with an empty queue at the root of a Btrfs
+subvolume. Provision full quotas and assign that subvolume to an existing,
+dedicated level-one qgroup before enabling `storage.quota`. Include any
+pre-existing nested work and snapshot subvolumes in that group. The
+`compute-quota` service verifies the queue membership and applies the
+referenced-byte limit to the group. Compute adds new native trees to it.
+The worker reads the kernel's group counters and leaves another 5% of
+the limit (up to 64 MiB) for metadata. This limit covers the worker queue.
+Scheduler storage and the Nix store need their own capacity. Removing the
+option leaves the on-disk limit in place. An administrator must change or
+remove it explicitly.
+
 ### Managing jobs
 
 Use the ID printed by submit.
