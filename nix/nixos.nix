@@ -54,63 +54,10 @@ let
     ProtectSystem = "strict";
     UMask = "0077";
   };
-  jobType = types.submodule {
-    options = {
-      command = mkOption {
-        type = types.nonEmptyListOf types.str;
-        description = "Executable and arguments. Use a Nix store executable for reproducible jobs.";
-      };
-      interval = mkOption {
-        type = types.ints.positive;
-        default = 3600;
-        description = "Seconds between DMTCP checkpoints.";
-      };
-      startAtBoot = mkOption {
-        type = types.bool;
-        default = true;
-        description = "Start or recover this job at boot.";
-      };
-    };
-  };
-
-  jobService =
-    name: job:
-    let
-      state = "compute-${name}";
-      executable = lib.getExe' cfg.package "compute";
-    in
-    lib.nameValuePair state {
-      description = "Checkpointed computation ${name}";
-      wantedBy = lib.optional job.startAtBoot "multi-user.target";
-      restartIfChanged = false;
-      # nix-store registers garbage collector roots for the command.
-      path = lib.optional config.nix.enable config.nix.package;
-      serviceConfig = workerConfig // {
-        User = "compute";
-        StateDirectory = state;
-        StateDirectoryMode = "0700";
-        WorkingDirectory = "/var/lib/${state}";
-        RemainAfterExit = true;
-        ProtectHome = true;
-      };
-      script = ''
-        export HOME="$STATE_DIRECTORY"
-        export XDG_STATE_HOME="$STATE_DIRECTORY"
-        job="$STATE_DIRECTORY/compute/jobs/${name}"
-        if test -f "$job/finished"; then
-          exit 0
-        fi
-        if test -d "$job"; then
-          exec ${executable} local resume ${name}
-        fi
-        exec ${executable} local run ${name} --interval ${toString job.interval} -- ${lib.escapeShellArgs job.command}
-      '';
-    };
 in
 {
   imports = [ ./scheduler.nix ];
   options.services.compute = {
-    enable = lib.mkEnableOption "low-priority checkpointed CPU jobs";
     signingKeyFile = mkOption {
       type = types.nullOr (types.strMatching "/.*");
       default = null;
@@ -126,11 +73,6 @@ in
       default = compute.packages.${pkgs.stdenv.hostPlatform.system}.default;
       defaultText = lib.literalExpression "compute.packages.<system>.default";
       description = "The compute CLI used by the worker.";
-    };
-    jobs = mkOption {
-      type = types.attrsOf jobType;
-      default = { };
-      description = "Persistent jobs keyed by unique run name. Use a fresh name when changing a command.";
     };
     worker.snapshotWork = lib.mkEnableOption "paired reflink snapshots for checkpointed queue jobs";
     worker.criu.enable = lib.mkEnableOption ''
@@ -255,7 +197,7 @@ in
     };
   };
 
-  config = lib.mkIf (cfg.enable || cfg.scheduler.enable || hasQueue) {
+  config = lib.mkIf (cfg.scheduler.enable || hasQueue) {
     nix.settings =
       lib.optionalAttrs (cfg.signingKeyFile != null) {
         secret-key-files = [ cfg.signingKeyFile ];
@@ -282,19 +224,7 @@ in
           );
         message = "Use an unprivileged, separate worker account.";
       }
-    ]
-    ++ lib.mapAttrsToList (name: _: {
-      assertion =
-        name != "queue"
-        && builtins.match "q-[0-9]{20}" name == null
-        && builtins.match "[a-zA-Z0-9_-]+" name != null;
-      message = "Invalid or reserved compute job name '${name}'. Use letters, digits, underscores and hyphens.";
-    }) cfg.jobs;
-    users.groups.compute = { };
-    users.users.compute = {
-      isSystemUser = true;
-      group = "compute";
-    };
+    ];
     environment.etc = {
       "compute/capacity".text = ''
         vramReserve=${
@@ -319,7 +249,6 @@ in
         criu=${if cfg.worker.criu.enable then "1" else "0"}
         memoryMax=${cfg.memoryMax}
       '';
-      "compute/jobs".text = lib.concatStringsSep "\n" (builtins.attrNames cfg.jobs);
     };
     # Only the module's keys open the dedicated account. Jobs and SSH
     # commands can write to its home, where sshd would also look for keys.
@@ -374,8 +303,7 @@ in
       })
     );
     systemd.services =
-      lib.mapAttrs' jobService cfg.jobs
-      // lib.optionalAttrs (hasQueue && cfg.worker.retention != null) {
+      lib.optionalAttrs (hasQueue && cfg.worker.retention != null) {
         compute-retention = {
           startAt = "daily";
           serviceConfig = {

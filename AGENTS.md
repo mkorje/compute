@@ -15,8 +15,8 @@ tools and a small Rust CLI. The user wants transparent checkpointing wherever
 practical and ordinary commands such as `compute status` over SSH.
 
 - src/roots.rs registers indirect GC roots in job directories through
-  nix-store and the daemon. Declared job services need Nix on PATH.
-  Queued jobs are rooted when stored, since their sandbox hides the daemon.
+  nix-store and the daemon. Jobs are rooted when stored, since their
+  sandbox hides the daemon.
 - src/gate.rs is the forced command for client and dispatch keys. It runs
   only the compute verbs, rsync server paths and nix-daemon --stdio that
   the peer uses, without a shell. Extend it with any new remote command.
@@ -38,7 +38,9 @@ practical and ordinary commands such as `compute status` over SSH.
   signals and abstract sockets. The drain enters the ruleset last before
   exec, after the cgroup move, and picks a CRIU job's PID range first,
   since /proc is read-only inside. Jobs fail without Landlock.
-- src/main.rs launches or resumes single-process DMTCP jobs. src/snapshot.rs
+- src/main.rs launches or resumes single-process DMTCP jobs for the drain
+  through the internal queue-task verb. Every job goes through the queue,
+  so compute never runs one outside the worker sandbox. src/snapshot.rs
   marks the first checkpoint with several images, after which requests fail
   at once and a resume fails unless a paired rollback exists. DMTCP syncs
   compressed images, but compute must sync its own job metadata before
@@ -61,8 +63,7 @@ practical and ordinary commands such as `compute status` over SSH.
   using a DMTCP RESUME hook, Unix socket and reflink copies. Only managed
   work directories may be rolled back. Preserve the last complete pair on
   failure. Logs and external effects can repeat. Check glibc compatibility.
-- nix/nixos.nix defines worker limits, declared jobs, queued jobs and wake
-  targets. Preserve idle CPU scheduling, nice 19, idle I/O, memory limits,
+- nix/nixos.nix defines worker limits, queued jobs and wake targets. Preserve idle CPU scheduling, nice 19, idle I/O, memory limits,
   GPU isolation and the private network by default. worker.criu.enable grants
   the capabilities, worker.gpu.enable opens only NVIDIA devices and
   worker.network.enable shares the host's network. Worker services start
@@ -139,7 +140,7 @@ The last test needs a short reflink-capable temporary path, a compatible
 Python runtime and local DMTCP sockets. It simulates two interruptions in
 an isolated queue, then checks that a job with a child process fails fast. The flake check builds generated units and the package,
 then boots nix/vm-test.nix with KVM. That test puts the queue on Btrfs and
-covers path activation, planned stops, a declared job, a failed snapshot,
+covers path activation, planned stops, a failed snapshot,
 a forced crash and a planned reboot. Run it alone with
 `nix build -L .#checks.x86_64-linux.vm`. nix/ssh-test.nix boots a client
 and two workers to cover staging, fetching and automatic selection over
@@ -164,7 +165,7 @@ sibling dotfiles input.
   on the LAN. The laptop aizsaule uses the OPNsense subnet route and is client-only.
   Verify connectivity and SSH aliases before assuming access.
 - Both main workers use impermanence. Persist /var/lib/compute-queue with
-  mode 0700 and the correct user, plus any declared job state directories.
+  mode 0700 and the correct user.
   The SSH VM test covers the client against real OpenSSH and rsync, but
   the real hosts, their aliases and hardware-backed keys remain unverified.
 - While jobs are pending, compute-queue.path restarts a stopped worker.

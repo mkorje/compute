@@ -41,7 +41,6 @@ pkgs.testers.runNixOSTest {
     services.journald.settings.Journal.Storage = "persistent";
     users.users.tester.isNormalUser = true;
     services.compute = {
-      enable = true;
       worker.enable = true;
       worker.createUser = false;
       worker.user = "tester";

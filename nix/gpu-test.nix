@@ -35,7 +35,6 @@ pkgs.testers.runNixOSTest {
     };
     users.users.tester.isNormalUser = true;
     services.compute = {
-      enable = true;
       worker = {
         enable = true;
         createUser = false;

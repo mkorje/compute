@@ -117,19 +117,19 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         }
         ("priority", _, Some("high" | "normal" | "low")) => queued,
         ("inspect", _, None | Some("--json")) => queued,
-        ("ready" | "follow" | "wait" | "checkpoint" | "retry", _, None) => queued,
+        ("ready" | "follow" | "wait" | "checkpoint" | "retry" | "logs" | "cancel", _, None) => {
+            queued
+        }
         (
             "mode",
             None
             | Some("background" | "quiet" | "idle-only" | "disabled" | "unlimited" | "default"),
             None,
         ) => true,
-        ("nodes", None, None)
-        | ("status", _, None)
-        | ("pause" | "resume" | "load", None, None)
+        ("nodes" | "status" | "pause" | "resume" | "load", None, None)
         | ("pause", Some("--gpu"), None)
-        | ("start" | "logs" | "wake" | "cancel", Some(_), None) => true,
-        ("pause" | "resume", Some(_), None) => queued,
+        | ("wake", Some(_), None) => true,
+        ("status" | "pause" | "resume", Some(_), None) => queued,
         _ => false,
     };
     if args.len() > 3 || !valid {
@@ -177,55 +177,14 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         };
     }
     match (action, name) {
-        ("pause", mode) => return queue::pause(Some(mode.unwrap_or(""))),
-        ("resume", None) => return queue::pause(None),
-        ("load", None) => return select::report(),
-        ("cancel", Some(_)) => {
-            return Err(
-                "only queued jobs can be cancelled. Remove declared jobs from the configuration"
-                    .into(),
-            );
-        }
-        _ => {}
-    }
-    let mut command = match (action, name) {
+        ("pause", mode) => queue::pause(Some(mode.unwrap_or(""))),
+        ("resume", None) => queue::pause(None),
+        ("load", None) => select::report(),
+        ("status", None) if queue::available() => queue::status(None),
         ("status", None) => {
-            let has_queue = queue::available();
-            if has_queue {
-                queue::status(None)?;
-            }
-            let jobs = match std::fs::read_to_string("/etc/compute/jobs") {
-                Err(e) if has_queue && e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                other => other?,
-            };
-            if jobs.is_empty() {
-                if !has_queue {
-                    println!("No jobs configured");
-                }
-                return Ok(());
-            }
-            let mut cmd = Command::new("systemctl");
-            cmd.args([
-                "--no-pager",
-                "show",
-                "--property=Id,ActiveState,SubState,Result",
-            ])
-            .args(jobs.lines().map(|job| format!("compute-{job}.service")));
-            cmd
+            println!("No queue on this host");
+            Ok(())
         }
-        ("logs", Some(job)) => {
-            let mut cmd = Command::new("journalctl");
-            cmd.args(["--no-pager", "-n", "100", "-u"])
-                .arg(format!("compute-{job}.service"));
-            cmd
-        }
-        (_, Some(job)) => {
-            let mut cmd = Command::new("systemctl");
-            cmd.args(["--no-pager", action])
-                .arg(format!("compute-{job}.service"));
-            cmd
-        }
-        _ => return Err(HELP.into()),
-    };
-    Err(command.exec().into())
+        _ => Err(HELP.into()),
+    }
 }

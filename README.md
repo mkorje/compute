@@ -130,69 +130,6 @@ job with the original placement constraint. Fleet pause, resume and mode
 commands report unavailable workers. Reissue them if necessary once workers
 return. Cleanup on the scheduler and retention on workers are independent.
 
-## Standalone local experiments
-
-Run a single CPU process in the foreground with periodic DMTCP checkpoints.
-On x86_64 Linux, use a fresh job name and an interval in seconds (default 3600).
-
-```sh
-nix run . -- local run demo --interval 10 -- python3 -u -c '
-import time
-for i in range(60):
-    print(i)
-    time.sleep(1)'
-```
-
-After a checkpoint finishes, interrupt the job with Ctrl+C and run
-`nix run . -- local resume demo` on the same machine. The original working
-directory, dependencies and input files must still exist. Checkpoints live
-under `$XDG_STATE_HOME/compute/jobs` (default `~/.local/state/compute/jobs`).
-Keep that directory persistent. DMTCP loads libraries into the program, so
-use compatible glibc builds. Prefer building jobs with the worker's nixpkgs
-revision. For incompatible programs, queued jobs support `--no-checkpoint`. Completed jobs retain their images until
-you remove the job directory.
-
-Use disposable or replay-safe outputs. A restore can repeat writes, and
-files are not rolled back. The foreground wrapper holds an advisory lock.
-If the wrapper alone dies, check the process has stopped before resuming.
-This prototype supports one checkpoint image per job. Only queued jobs
-submitted with `--gpu` and CRIU keep GPU state. See GPU jobs and CRIU below.
-
-## Declared NixOS jobs
-
-Import the flake on each worker. Each job is a single run. Use a new name for a new command.
-
-```nix
-{ inputs, pkgs, ... }:
-{
-  imports = [ inputs.compute.nixosModules.default ];
-  services.compute = {
-    enable = true;
-    memoryHigh = "40%";
-    memoryMax = "50%";
-    jobs.demo = {
-      interval = 30;
-      command = [ "${pkgs.coreutils}/bin/sleep" "300" ];
-    };
-  };
-}
-```
-
-Jobs start at boot by default. Set `startAtBoot = false;` for manual starts.
-Each service runs as the unprivileged compute account with private devices,
-idle I/O scheduling, nice 19 and a shared idle CPU slice with swap disabled.
-The writable working directory is `/var/lib/compute-NAME`. On impermanent
-systems persist that directory for every job. Keep input files readable by
-the compute account outside home directories.
-
-On service start an existing job resumes from its last complete image.
-A completed job is skipped. If interrupted before the first image, recovery
-fails visibly and a fresh name is needed to start over. Boot recovery requires
-compatible binaries and a persistent working directory. On planned service stops, systemd requests a final checkpoint and waits
-up to 60 seconds for a new image, within a 75-second stop timeout.
-A periodic checkpoint already in progress also counts.
-Abrupt power loss can only recover a previously saved checkpoint. The example limits apply to all jobs combined.
-
 ## Persistent queue
 
 Install the executable on each worker. The scheduler stages data and Nix
@@ -218,9 +155,7 @@ data disks, secrets under `/run` and the Nix daemon's socket are absent, so
 a job cannot start builds outside its own limits. Jobs also see no other
 users' processes. List worker files that jobs may read, such as `/srv` in
 the example above, in `services.compute.worker.readablePaths`. A symlink in
-a listed path leads nowhere unless its target is listed too. Declared jobs
-come from the worker's own configuration and see the host's read-only file
-system without home directories.
+a listed path leads nowhere unless its target is listed too.
 
 Jobs have no network. Each worker service gets a private network namespace
 with only a loopback interface, so a job can reach neither the LAN, the
@@ -240,7 +175,9 @@ enabled, as NixOS kernels are by default. Elsewhere jobs fail to start.
 
 A systemd path unit activates the worker when jobs arrive and after boot.
 The default configuration runs one queued CPU job at a time. Checkpointing defaults to once an hour.
-An interruption before the first checkpoint can leave the job failed.
+A planned stop or reboot first requests a fresh checkpoint, while power loss
+recovers the last saved one. An interruption before the first checkpoint can
+leave the job failed.
 compute restores a DMTCP job only if it had a single process at the
 checkpoint. A child process, such as a command run by a shell script, a
 build or Python's `subprocess` or `multiprocessing`, makes that checkpoint
@@ -350,8 +287,7 @@ not a pause: while jobs are pending, its path unit starts it again.
 
 `compute cancel ID` stops a queued or running job and records it as
 cancelled. Processes the job started, including daemons, are killed. The
-working tree remains for `compute fetch`. Declared jobs are removed from
-the configuration instead.
+working tree remains for `compute fetch`.
 
 Use `compute pause --gpu` to keep a job in RAM and release supported CUDA
 contexts without requesting a disk checkpoint. Resume with `compute resume`.
@@ -418,7 +354,7 @@ manual pauses and configured temperature and memory safeguards.
 
 CPU quotas apply to each queued job's assigned logical CPUs via cgroup v2.
 A four-CPU job at 25% gets one CPU's worth of time across its four CPUs.
-Declared services are unaffected. The monitor sleeps one second between samples. NVIDIA polling adds latency.
+The monitor sleeps one second between samples. NVIDIA polling adds latency.
 Every workload outside `compute.slice` has priority: desktop sessions,
 system services such as Frigate, Nix builds, virtual machines and any
 slice added later. `busy` measures their combined CPU consumption as a
@@ -600,13 +536,12 @@ with arbitrary library, kernel or DMTCP changes.
 ## Store paths and garbage collection
 
 Jobs register Nix garbage collector roots for store paths in their arguments
-and for the resolved executable. Queued jobs hold them from submission, so
+and for the resolved executable. They hold them from submission, so
 `nix-collect-garbage` keeps their programs and inputs while they wait or sit
 between checkpoints. The roots are released when the job finishes or the
 queue publishes its result. Running processes are always protected, but
 paths a stopped job reaches only through environment variables or files
-are not. Name them in the command instead. A declared job keeps its roots
-until it completes. Remove its state directory to release them sooner.
+are not. Name them in the command instead.
 
 ### Recovery and delivery guarantees
 

@@ -22,15 +22,6 @@ let
             gpuProcesses = [ "example" ];
           };
           worker.snapshotWork = true;
-          enable = true;
-          jobs.demo.command = [
-            "${pkgs.coreutils}/bin/sleep"
-            "60"
-          ];
-          jobs.manual = {
-            startAtBoot = false;
-            command = [ "${pkgs.coreutils}/bin/true" ];
-          };
         };
       }
     ];
@@ -42,10 +33,7 @@ assert services.compute-queue.serviceConfig.PrivateDevices;
 assert !(services.compute-queue.serviceConfig ? AmbientCapabilities);
 assert builtins.elem "COMPUTE_SNAPSHOT_WORK=1" services.compute-queue.serviceConfig.Environment;
 assert services.compute-queue.serviceConfig.Nice == 19;
-assert services.compute-demo.serviceConfig.Nice == 19;
-assert services.compute-demo.serviceConfig.Slice == "compute.slice";
-assert services.compute-demo.wantedBy == [ "multi-user.target" ];
-assert services.compute-manual.wantedBy == [ ];
+assert services.compute-queue.serviceConfig.Slice == "compute.slice";
 assert slices.compute.sliceConfig.CPUWeight == "idle";
 # The monitor brings defaults for everything it watches.
 assert slices.compute.sliceConfig.MemoryMax == "90%";
@@ -60,6 +48,5 @@ pkgs.runCommand "compute-module-check" { } ''
   cp ${units."compute-pressure.service".unit}/compute-pressure.service "$out/"
   cp ${units."compute-queue.path".unit}/compute-queue.path "$out/"
   cp ${units."compute-queue.service".unit}/compute-queue.service "$out/"
-  cp ${units."compute-demo.service".unit}/compute-demo.service "$out/"
   cp ${units."compute.slice".unit}/compute.slice "$out/"
 ''

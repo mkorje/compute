@@ -28,8 +28,6 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "Usage:
-  compute local run NAME [--interval SECONDS] -- COMMAND [ARG...]
-  compute local resume NAME
   compute submit [--host WORKER] [--wake] [--input DIR] [--criu] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
     [--cpus N] [--memory SIZE] [--threads N] [--gpu] [--vram SIZE] (before --)
     [--devshell FLAKE | --package INSTALLABLE | --flake INSTALLABLE]
@@ -156,32 +154,31 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         client::manage(args.collect(), false)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let queued = first == "queue-task";
-    if !queued && first != "local" {
+    if first != "queue-task" {
         client::manage(env::args_os().skip(1).collect(), true)?;
         return Ok(ExitCode::SUCCESS);
     }
     let action = args.next().ok_or(HELP)?;
     let name = args.next().ok_or(HELP)?;
     let dir = job_dir(name.to_str().ok_or(HELP)?)?;
+    // The drain runs every job inside its sandbox, from the job's directory.
+    let root = dir
+        .ancestors()
+        .nth(3)
+        .filter(|root| {
+            root.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(queue::is_id)
+        })
+        .ok_or("queue-task runs only inside a worker's queue")?
+        .to_owned();
     let mut command = Command::new("nice");
     command.args(["-n", "19"]);
     let lock;
     let mut snapshots = None;
     // Some(job) launches with CRIU, and Some(None) resumes with CRIU.
     let mut criu_job = None;
-    let open_snapshots = || {
-        let root = dir.ancestors().nth(3).ok_or("invalid queue layout")?;
-        if !queued
-            || !root
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(queue::is_id)
-        {
-            return Err("snapshots require a managed queue job".into());
-        }
-        Ok::<_, Box<dyn Error>>(snapshot::Snapshots::open(&dir, root.join("work"))?)
-    };
+    let open_snapshots = || snapshot::Snapshots::open(&dir, root.join("work"));
     match action.to_str() {
         Some("run") => {
             let mut separator = args.next().ok_or(HELP)?;
@@ -192,9 +189,6 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             }
             let criu = separator == "--criu";
             if criu {
-                if !queued {
-                    return Err("CRIU jobs run only in a worker's queue".into());
-                }
                 separator = args.next().ok_or(HELP)?;
             } else {
                 caps::clear()?;
@@ -220,11 +214,6 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             for path in dir.ancestors().skip(1).take(3) {
                 File::open(path)?.sync_all()?;
             }
-            // A queued job's store paths were rooted when it was stored, and
-            // its sandbox hides the Nix daemon.
-            if !queued {
-                roots::try_protect(&dir, &job);
-            }
             if criu {
                 queue::publish(&dir, "criu", b"")?;
                 criu_job = Some(Some(job));
@@ -232,7 +221,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 command
                     .args(["dmtcp_launch", "--new-coordinator", "--coord-port", "0"])
                     .args(shutdown::register(&dir)?);
-                if queued && env::var_os("COMPUTE_SNAPSHOT_WORK").is_some() {
+                if env::var_os("COMPUTE_SNAPSHOT_WORK").is_some() {
                     let plugin = env::var_os("COMPUTE_DMTCP_PLUGIN")
                         .ok_or("missing DMTCP snapshot plugin")?;
                     snapshots = Some(open_snapshots()?);
@@ -306,9 +295,6 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     shutdown::unregister();
     if status.success() {
         queue::publish(&dir, "finished", b"")?;
-        if let Err(err) = roots::release(&dir) {
-            eprintln!("compute: cannot release store paths: {err}");
-        }
     }
     Ok(ExitCode::from(
         status
