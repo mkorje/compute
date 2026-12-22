@@ -38,7 +38,9 @@ practical and ordinary commands such as `compute status` over SSH.
   signals and abstract sockets. The drain enters the ruleset last before
   exec, after the cgroup move, and picks a CRIU job's PID range first,
   since /proc is read-only inside. Jobs fail without Landlock.
-- src/main.rs launches or resumes single-process DMTCP jobs. DMTCP syncs
+- src/main.rs launches or resumes single-process DMTCP jobs. src/snapshot.rs
+  marks the first checkpoint with several images, after which requests fail
+  at once and a resume fails unless a paired rollback exists. DMTCP syncs
   compressed images, but compute must sync its own job metadata before
   launch. src/shutdown.rs requests a fresh image before planned stops.
   DMTCP can acknowledge a checkpoint before the writer finishes. Wait for
@@ -135,7 +137,7 @@ auseklis is now a deployed worker. Tests that drain a queue set
 COMPUTE_CAPACITY to an empty policy, or the host's monitor holds them.
 The last test needs a short reflink-capable temporary path, a compatible
 Python runtime and local DMTCP sockets. It simulates two interruptions in
-an isolated queue. The flake check builds generated units and the package,
+an isolated queue, then checks that a job with a child process fails fast. The flake check builds generated units and the package,
 then boots nix/vm-test.nix with KVM. That test puts the queue on Btrfs and
 covers path activation, planned stops, a declared job, a failed snapshot,
 a forced crash and a planned reboot. Run it alone with

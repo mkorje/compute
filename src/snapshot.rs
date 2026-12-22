@@ -37,7 +37,11 @@ fn clone_tree(source: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn single_image(dir: &Path) -> io::Result<PathBuf> {
+/// Published in a DMTCP job's directory once a checkpoint spans several processes.
+pub const MULTIPROCESS: &str = "multiprocess";
+
+// DMTCP writes one image per process and renames each from a .temp file when complete.
+fn images(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut images = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -45,12 +49,39 @@ pub fn single_image(dir: &Path) -> io::Result<PathBuf> {
             images.push(path);
         }
     }
-    if images.len() != 1 {
-        return Err(io::Error::other(
-            "expected one single-process checkpoint image",
-        ));
+    Ok(images)
+}
+
+pub fn single_image(dir: &Path) -> io::Result<PathBuf> {
+    let mut images = images(dir)?;
+    match images.len() {
+        1 => Ok(images.remove(0)),
+        0 => Err(io::Error::other("no checkpoint image")),
+        n => Err(io::Error::other(format!(
+            "found {n} process images, but compute restores only single-process DMTCP jobs"
+        ))),
     }
-    Ok(images.remove(0))
+}
+
+/// Whether the DMTCP job checkpointing into DIR has saved more than one process.
+/// The first time, record it and explain the consequences in the job's log.
+/// Image names persist across checkpoints, so the answer never reverts.
+pub fn several_processes(dir: &Path) -> bool {
+    if dir.join(MULTIPROCESS).exists() {
+        return true;
+    }
+    if !images(dir).is_ok_and(|images| images.len() > 1) {
+        return false;
+    }
+    if let Err(err) = crate::queue::publish(dir, MULTIPROCESS, b"") {
+        eprintln!("compute: cannot record a multi-process checkpoint: {err}");
+    }
+    eprintln!(
+        "compute: the job now has more than one process, which compute cannot restore \
+         from a DMTCP checkpoint. A pause keeps it in memory, and a stop or reboot may \
+         lose its progress. Submit such jobs with --criu or --no-checkpoint."
+    );
+    true
 }
 
 // Only queue jobs have a managed work directory. Never roll back an arbitrary cwd.
@@ -115,23 +146,37 @@ impl Snapshots {
         fs::rename(restored, &self.work)?;
         Ok(image)
     }
+}
 
-    pub fn run(&self, command: &mut Command) -> io::Result<ExitStatus> {
-        let mut child = command.spawn()?;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok(status);
-            }
-            match self.listener.accept() {
-                Ok((mut stream, _)) => match self.save() {
-                    Ok(()) => {
-                        let _ = stream.write_all(b"1");
+/// Run a DMTCP job until it exits, serving SNAPSHOTS for a paired job and
+/// watching DIR for a checkpoint that compute could not restore.
+pub fn run(
+    dir: &Path,
+    snapshots: Option<&Snapshots>,
+    command: &mut Command,
+) -> io::Result<ExitStatus> {
+    let mut child = command.spawn()?;
+    let mut several = false;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if let Some(snapshots) = snapshots {
+            match snapshots.listener.accept() {
+                Ok((mut stream, _)) => {
+                    // The hook connects after every process has written its image.
+                    several = several || several_processes(dir);
+                    if !several {
+                        match snapshots.save() {
+                            Ok(()) => {
+                                let _ = stream.write_all(b"1");
+                            }
+                            Err(error) => eprintln!("compute: could not save snapshot: {error}"),
+                        }
                     }
-                    Err(error) => eprintln!("compute: could not save snapshot: {error}"),
-                },
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
                 }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -139,11 +184,43 @@ impl Snapshots {
                 }
             }
         }
+        several = several || several_processes(dir);
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
 impl Drop for Snapshots {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.dir.join("snapshot.sock"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_process_image_is_recorded_for_good() {
+        let dir = std::env::temp_dir().join(format!("compute-images-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        assert!(!several_processes(&dir));
+        File::create(dir.join("ckpt_python3_1.dmtcp")).unwrap();
+        // DMTCP renames an image from .temp once it is complete.
+        File::create(dir.join("ckpt_sleep_2.dmtcp.temp")).unwrap();
+        assert!(!several_processes(&dir));
+        assert!(single_image(&dir).is_ok());
+        fs::rename(
+            dir.join("ckpt_sleep_2.dmtcp.temp"),
+            dir.join("ckpt_sleep_2.dmtcp"),
+        )
+        .unwrap();
+        assert!(several_processes(&dir));
+        assert!(dir.join(MULTIPROCESS).exists());
+        assert!(single_image(&dir).is_err());
+        // The child's image is stale once it exits, but compute cannot tell.
+        fs::remove_file(dir.join("ckpt_sleep_2.dmtcp")).unwrap();
+        assert!(several_processes(&dir));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

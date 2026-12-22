@@ -69,8 +69,16 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
     if !port_file.exists() {
         return Ok(());
     }
+    let images = runtime.join("images");
+    // No new image could be restored, so fail without waiting for one.
+    let several = || images.join(crate::snapshot::MULTIPROCESS).exists();
+    const SEVERAL: &str =
+        "the job has more than one process, which compute cannot restore from a DMTCP checkpoint";
+    if several() {
+        return Err(SEVERAL.into());
+    }
     let port = fs::read_to_string(&port_file)?.trim().parse::<u16>()?;
-    let mut dir = runtime.join("images");
+    let mut dir = images.clone();
     if dir.join("paired").exists() {
         dir.push("current");
     }
@@ -90,11 +98,19 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
             accepted = output.status.success();
             refusal = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         }
+        if several() {
+            return Err(SEVERAL.into());
+        }
         // The coordinator acknowledges before its writer renames the temporary image.
         let current = image(&dir)?;
         if current != previous
             && let Some((path, _)) = current
         {
+            // An unpaired image directory holds every process. A paired slot
+            // only ever holds one image.
+            if crate::snapshot::single_image(&dir).is_err() {
+                return Err(SEVERAL.into());
+            }
             File::open(path)?.sync_all()?;
             File::open(dir)?.sync_all()?;
             return Ok(());
@@ -109,4 +125,28 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
         std::thread::sleep(Duration::from_millis(100));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_multi_process_job_refuses_checkpoint_requests_at_once() {
+        let runtime = env::temp_dir().join(format!("compute-request-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&runtime);
+        fs::create_dir_all(runtime.join("images")).unwrap();
+        // Nothing listens here, so a request that reached DMTCP would wait.
+        fs::write(runtime.join("port"), "1").unwrap();
+        fs::write(
+            runtime.join("images").join(crate::snapshot::MULTIPROCESS),
+            "",
+        )
+        .unwrap();
+        let started = Instant::now();
+        let err = request(&runtime).unwrap_err();
+        assert!(err.to_string().contains("more than one process"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        fs::remove_dir_all(&runtime).unwrap();
+    }
 }

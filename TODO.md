@@ -195,6 +195,18 @@ Real hardware wake, SSH credentials and live deployment are outstanding.
 - [ ] Adapt intervals to cost and potential lost work.
 - [ ] Explore incremental images, compression for CRIU and storage quotas.
 - [x] Pair DMTCP images with optional working-tree reflinks.
+- [x] Detect a DMTCP checkpoint with more than one process, refuse checkpoint
+  requests without waiting and explain the failure in the job log.
+- [ ] Restore multi-process DMTCP jobs. Image names persist across
+  checkpoints, so an exited child's image stays beside the live ones. Find
+  each generation's set from DMTCP's restart script or its unique-ckpt
+  plugin, pass every image to `dmtcp_restart` and pair all of them with the
+  working tree. Then retire the image of a child that has since exited.
+- [ ] Investigate a DMTCP hang on auseklis on 2026-12-22. A shell loop's
+  forked child stalled as a periodic checkpoint began, and the job stopped
+  without failing. Consider stopping periodic checkpoints once a job is
+  known to be unrestorable. DMTCP 4.1.1 acknowledges `dmtcp_command
+  --interval` but keeps the old interval.
 - [ ] Extend filesystem consistency to CRIU.
 - [ ] Wait and retry when a GPU restore needs more free VRAM.
 - [ ] Verify real CUDA recovery across a guest or host reboot.

@@ -241,6 +241,15 @@ enabled, as NixOS kernels are by default. Elsewhere jobs fail to start.
 A systemd path unit activates the worker when jobs arrive and after boot.
 The default configuration runs one queued CPU job at a time. Checkpointing defaults to once an hour.
 An interruption before the first checkpoint can leave the job failed.
+compute restores a DMTCP job only if it had a single process at the
+checkpoint. A child process, such as a command run by a shell script, a
+build or Python's `subprocess` or `multiprocessing`, makes that checkpoint
+and every later one unusable, even if the child is brief. The job log says
+so at the first such checkpoint. A pause then suspends the job in memory
+at once and manual checkpoints fail. A stop or reboot fails the job, or
+rolls a paired job back to its last single-process snapshot. DMTCP's
+periodic checkpoints continue. Submit such jobs with `--criu` on workers
+that enable it, or with `--no-checkpoint`.
 `--no-checkpoint` runs without DMTCP and marks interrupted commands instead
 of replaying them. If SSH disconnects before an ID comes back, check status
 before resubmitting. Keep completed directories or configure retention below.

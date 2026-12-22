@@ -258,7 +258,23 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             } else {
                 // The drain decides from a file the job can edit.
                 caps::clear()?;
-                let image = if dir.join("paired").exists() {
+                let paired = dir.join("paired").exists();
+                // A paired job can still roll back to its last single-process pair.
+                if dir.join(snapshot::MULTIPROCESS).exists()
+                    && snapshot::single_image(&if paired {
+                        dir.join("current")
+                    } else {
+                        dir.clone()
+                    })
+                    .is_err()
+                {
+                    return Err(
+                        "cannot resume: the job had more than one process when it was \
+                                checkpointed. Resubmit it with --criu or --no-checkpoint"
+                            .into(),
+                    );
+                }
+                let image = if paired {
                     let manager = open_snapshots()?;
                     let image = manager.restore()?;
                     snapshots = Some(manager);
@@ -285,8 +301,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     let status = match (criu_job, snapshots) {
         (Some(Some(job)), _) => criu::launch(&dir, job)?,
         (Some(None), _) => criu::resume(&dir)?,
-        (None, Some(manager)) => manager.run(&mut command)?,
-        (None, None) => command.status()?,
+        (None, snapshots) => snapshot::run(&dir, snapshots.as_ref(), &mut command)?,
     };
     shutdown::unregister();
     if status.success() {

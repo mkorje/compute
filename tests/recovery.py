@@ -63,6 +63,50 @@ def test_recovery(executable, root, previous=None):
     assert (job / "work/numbers").read_text().splitlines() == list(map(str, range(50)))
 
 
+def test_several_processes(executable, root):
+    """compute restores one DMTCP process, so a job with a child cannot be saved."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--interval", "1", "--", "sh", "-c", "sleep 600 & wait"],
+        text=True,
+    ).strip()
+    job = root / job_id
+    runtime = root / "runtime"
+    runtime.mkdir()
+    env = dict(os.environ, COMPUTE_RUNTIME=str(runtime))
+    process = subprocess.Popen(
+        [executable, "queue-drain"], env=env, start_new_session=True
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not (job / "compute/jobs/task/multiprocess").exists():
+            if process.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError((job / "log").read_text())
+            time.sleep(0.1)
+        started = time.monotonic()
+        request = subprocess.run(
+            [executable, "checkpoint-active"], env=env, capture_output=True, text=True, timeout=30
+        )
+        assert request.returncode != 0, request
+        assert "more than one process" in request.stderr, request
+        # Without the marker this waited 60 seconds for a usable image.
+        assert time.monotonic() - started < 5
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+    log = (job / "log").read_text()
+    assert log.count("now has more than one process") == 1, log
+    assert "could not save snapshot" not in log, log
+    subprocess.run([executable, "queue-drain"], check=True, timeout=30)
+    log = (job / "log").read_text()
+    assert (job / "result").read_text().startswith("failed"), log
+    assert "cannot resume: the job had more than one process" in log, log
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         test_recovery(sys.argv[1], Path(tmp), *sys.argv[2:])
+    with tempfile.TemporaryDirectory() as tmp:
+        test_several_processes(sys.argv[1], Path(tmp))
