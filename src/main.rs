@@ -7,6 +7,7 @@ mod landlock;
 mod nix;
 mod pressure;
 mod queue;
+mod reclaim;
 mod resources;
 mod roots;
 mod scheduler;
@@ -98,6 +99,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     if first == "monitor-pressure" {
         pressure::monitor()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "queue-reclaim" || first == "scheduler-reclaim" {
+        if first == "scheduler-reclaim" {
+            queue::enter_scheduler();
+        }
+        reclaim::run(&queue::root(), queue::scheduling())?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-drain" {

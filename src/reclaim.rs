@@ -1,0 +1,87 @@
+//! Remove only abandoned uploads and copies already superseded by a durable result.
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn stale_upload(name: &str, changed: i64, now: i64) -> bool {
+    name.strip_prefix(".upload-")
+        .is_some_and(|t| t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        && now.saturating_sub(changed) > 86400
+}
+
+pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
+    // Receivers hold this shared throughout rsync. The pending lock
+    // serializes the subsequent upload rename into a job directory.
+    let uploads = File::open(root)?;
+    if uploads.try_lock().is_ok() {
+        let pending = File::open(root.join("pending"))?;
+        pending.lock()?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && stale_upload(
+                    &entry.file_name().to_string_lossy(),
+                    entry.metadata()?.ctime(),
+                    now,
+                )
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+    }
+    drop(uploads);
+    if crate::storage::available(root)? > 0 {
+        return Ok(());
+    }
+    for id in crate::queue::ids(root)? {
+        let dir = root.join(&id);
+        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let lock = File::open(&dir)?;
+        if lock.try_lock().is_err()
+            || root.join("pending").join(&id).exists()
+            || dir.join("route").exists()
+            || !dir.join("result").is_file()
+        {
+            continue;
+        }
+        let copies: &[&str] = if scheduler {
+            // work is the fetched result. Preserve it, the log and the job record.
+            &["received"]
+        } else if dir.join("delivery").is_file() && dir.join("collected").is_file() {
+            // Retain the receipt so a lost acknowledgement can be retried.
+            &["compute", "work"]
+        } else {
+            continue;
+        };
+        for name in copies {
+            let path = dir.join(name);
+            if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                fs::remove_dir_all(path)?;
+            }
+        }
+        if crate::storage::available(root)? > 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn upload_age_uses_local_change_time_and_exact_token() {
+        let name = format!(".upload-{}", "a".repeat(32));
+        assert!(stale_upload(&name, 0, 86401));
+        assert!(!stale_upload(&name, 1, 86401));
+        assert!(!stale_upload(".upload-other", 0, 86401));
+    }
+}

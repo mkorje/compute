@@ -484,3 +484,33 @@ fn disk_pressure_blocks_admission_and_suspends_without_dumping() {
     exits(drain);
     assert_eq!(read(&dir.join("result")), "completed");
 }
+
+#[test]
+fn only_collected_redundant_data_is_reclaimed_under_pressure() {
+    let q = Queue::new("reclaim");
+    let (id, job) = q.submit(&["--no-checkpoint", "--", "true"]);
+    let reclaim = || {
+        assert!(
+            q.compute(&["queue-reclaim"])
+                .env("COMPUTE_CAPACITY", "diskReserve=999999999")
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    fs::write(job.join("delivery"), "test").unwrap();
+    fs::write(job.join("result"), "completed").unwrap();
+    fs::remove_file(q.0.join("pending").join(id)).unwrap();
+    reclaim();
+    assert!(job.join("work").exists());
+    fs::write(job.join("collected"), "").unwrap();
+    let lock = fs::File::open(&job).unwrap();
+    lock.lock().unwrap();
+    reclaim();
+    assert!(job.join("work").exists());
+    drop(lock);
+    reclaim();
+    assert!(!job.join("work").exists());
+    assert!(job.join("delivery").exists());
+    assert!(job.join("result").exists());
+}

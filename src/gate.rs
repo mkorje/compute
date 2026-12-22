@@ -110,6 +110,15 @@ pub fn serve(role: &str) -> Result<()> {
         ["rsync", "--server", rest @ ..] if rsync_allowed(rest, root) => {
             let mut command = Command::new("rsync");
             command.arg("--server").args(rest);
+            if rest.first() != Some(&"--sender") {
+                let lock = std::fs::File::open(root)?;
+                lock.lock_shared()?;
+                crate::storage::check(Path::new(root), 0)?;
+                if !command.status()?.success() {
+                    return Err("upload failed".into());
+                }
+                return Ok(());
+            }
             command
         }
         ["nix-daemon", "--stdio"] => {

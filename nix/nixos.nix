@@ -33,6 +33,21 @@ let
   ]
   ++ builtins.genList (i: "compute-slot-${toString (i + 2)}") (cfg.worker.parallelism - 1)
   ++ lib.optional cfg.worker.gpu.enable "compute-gpu";
+  reclaim = user: dir: verb: {
+    startAt = "*:0/5";
+    serviceConfig = {
+      Type = "oneshot";
+      User = user;
+      ExecStart = "${lib.getExe' cfg.package "compute"} ${verb}-reclaim";
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateNetwork = true;
+      NoNewPrivileges = true;
+      ReadWritePaths = [ dir ];
+      Nice = 19;
+      IOSchedulingClass = "idle";
+    };
+  };
   queueDir = "/var/lib/compute-queue";
   pressureDir = "/run/compute-pressure";
   # Worker services' root directories, where systemd creates mount points.
@@ -292,7 +307,11 @@ in
       })
     );
     systemd.services =
-      lib.optionalAttrs (hasQueue && cfg.worker.retention != null) {
+      lib.optionalAttrs hasQueue { compute-reclaim = reclaim queueUser queueDir "queue"; }
+      // lib.optionalAttrs cfg.scheduler.enable {
+        compute-scheduler-reclaim = reclaim "compute-scheduler" "/var/lib/compute-scheduler" "scheduler";
+      }
+      // lib.optionalAttrs (hasQueue && cfg.worker.retention != null) {
         compute-retention = {
           startAt = "daily";
           serviceConfig = {
