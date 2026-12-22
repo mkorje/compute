@@ -112,7 +112,8 @@ fn jobs_write_only_inside_their_own_directory() {
     let queue = Queue::under(Path::new(env!("CARGO_TARGET_TMPDIR")), "confined");
     let script = "echo ok > inside && echo ok > ../beside \
         && ! echo forged > ../../mode && ! echo forged > ../../pending/forged \
-        && ! kill -0 $PPID && touch confined";
+        && ! kill -0 $PPID && ! echo $(cat /proc/self/oom_score_adj) > /proc/self/oom_score_adj \
+        && touch confined";
     let (_, dir) = queue.submit(&["--no-checkpoint", "--", "sh", "-c", script]);
     exits(queue.drain());
     assert_eq!(

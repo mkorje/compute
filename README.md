@@ -222,9 +222,9 @@ that need the host's network.
 Jobs run as the queue's account, which also owns the queue, every other job
 and the job's own cgroup. compute therefore starts each job under a Landlock
 ruleset that allows writes only beneath the job's directory, the worker's
-runtime directory, the service's private `/tmp` and `/var/tmp`, `/dev` and
-`/proc`. A job cannot change the queue's markers, other jobs or its own
-limits. Since Linux 6.12 it also cannot signal processes outside the job,
+runtime directory, the service's private `/tmp` and `/var/tmp`, and `/dev`.
+A job cannot change the queue's markers, other jobs, its own limits or the
+`/proc` settings of any process. Since Linux 6.12 it also cannot signal processes outside the job,
 such as the drain. Reads are unaffected. Workers need a kernel with Landlock
 enabled, as NixOS kernels are by default. Elsewhere jobs fail to start.
 

@@ -33,9 +33,10 @@ practical and ordinary commands such as `compute status` over SSH.
   job files with open_job_file and replace them with publish. sshd reads
   only the module's keys for the dedicated accounts.
 - src/landlock.rs confines each queued job's writes to its job directory,
-  the runtime directory, temporary directories, /dev and /proc, and scopes
-  its signals and abstract sockets. The drain enters the ruleset last
-  before exec, after the cgroup move. Jobs fail without Landlock.
+  the runtime directory, temporary directories and /dev, and scopes its
+  signals and abstract sockets. The drain enters the ruleset last before
+  exec, after the cgroup move, and picks a CRIU job's PID range first,
+  since /proc is read-only inside. Jobs fail without Landlock.
 - src/main.rs launches or resumes single-process DMTCP jobs. DMTCP syncs
   compressed images, but compute must sync its own job metadata before
   launch. src/shutdown.rs requests a fresh image before planned stops.

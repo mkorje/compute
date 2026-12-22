@@ -49,6 +49,11 @@ let
         print("drain reachable")
     except PermissionError:
         print("drain protected")
+    try:
+        open("/proc/self/oom_score_adj", "w").write("-1000")
+        print("proc writable")
+    except PermissionError:
+        print("proc protected")
     for name, path in {"home": "/home/tester/notes", "private": "/srv/private/notes"}.items():
         try:
             open(path).read()
@@ -278,6 +283,7 @@ pkgs.testers.runNixOSTest {
             "cgroup protected",
             "own job writable",
             "drain protected",
+            "proc protected",
             "home hidden",
             "private hidden",
             "init hidden",

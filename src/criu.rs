@@ -29,8 +29,9 @@ unsafe extern "C" {
 
 // CRIU restores a job under its original PIDs, which fail if taken. After a
 // reboot, new processes take low PIDs again, so start the job high up.
-// Writing ns_last_pid needs CAP_CHECKPOINT_RESTORE, which the worker holds.
-fn pick_high_pid() {
+// Writing ns_last_pid needs CAP_CHECKPOINT_RESTORE, which the worker holds,
+// so the drain calls this before it starts the confined supervisor.
+pub fn pick_high_pid() {
     let Some(max) = fs::read_to_string("/proc/sys/kernel/pid_max")
         .ok()
         .and_then(|max| max.trim().parse::<u64>().ok())
@@ -50,7 +51,6 @@ fn pick_high_pid() {
 /// Start JOB under DIR and supervise it until it exits.
 pub fn launch(dir: &Path, job: Vec<OsString>) -> Result<ExitStatus> {
     supervise::adopt_orphans()?;
-    pick_high_pid();
     let mut command = Command::new("nice");
     command.args(["-n", "19"]).args(job).stdin(Stdio::null());
     // SAFETY: both only make system calls. CRIU dumps a whole session, so

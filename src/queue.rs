@@ -381,8 +381,9 @@ fn note(dir: &Path, message: &str) {
 }
 
 /// Confine a job's writes to its own directory, its unit's runtime directory,
-/// temporary files, devices and /proc. The queue, its markers, other jobs
-/// and the job's own cgroup limits stay out of reach.
+/// temporary files and devices. The queue, its markers, other jobs, the
+/// job's own cgroup limits and every process's /proc entries stay out of
+/// reach.
 fn confine(dir: &Path) -> io::Result<crate::landlock::Sandbox> {
     let runtime = crate::shutdown::runtime();
     let mut writable = vec![
@@ -390,7 +391,6 @@ fn confine(dir: &Path) -> io::Result<crate::landlock::Sandbox> {
         Path::new("/tmp"),
         Path::new("/var/tmp"),
         Path::new("/dev"),
-        Path::new("/proc"),
     ];
     writable.extend(runtime.as_deref());
     crate::landlock::Sandbox::new(&writable)
@@ -466,6 +466,10 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         dir.join("work")
     };
     let restoring = state.exists();
+    // The confined job cannot write to /proc, so choose its PID range here.
+    if criu && !restoring {
+        crate::criu::pick_high_pid();
+    }
     let mut child = command
         .current_dir(cwd)
         .stdin(Stdio::null())
