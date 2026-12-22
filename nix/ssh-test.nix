@@ -53,7 +53,7 @@ pkgs.testers.runNixOSTest {
       };
       environment.etc.test-wake.text = "02:00:00:00:00:02 255.255.255.255";
       systemd.tmpfiles.rules = [
-        "C /run/dispatch-key 0600 compute-scheduler - - ${keys.snakeOilEd25519PrivateKey}"
+        "C /run/dispatch-key 0644 root - - ${keys.snakeOilEd25519PrivateKey}"
       ];
       systemd.services.compute-dispatch.startLimitIntervalSec = 0;
       virtualisation.cores = 1;
@@ -102,6 +102,9 @@ pkgs.testers.runNixOSTest {
     )
 
     with subtest("scheduler and worker have separate credentials and state"):
+        worker1.wait_for_unit("compute-dispatch-keygen.service")
+        key_owner = "stat -c '%U %a' /run/dispatch-key"
+        t.assertEqual("compute-scheduler 400", worker1.succeed(key_owner).strip())
         worker1.fail("runuser -u compute-worker -- cat /run/dispatch-key")
         worker1.fail(f"runuser -u compute-worker -- ls {central}")
         worker1.fail(f"runuser -u compute-scheduler -- ls {queue}")
@@ -277,5 +280,14 @@ pkgs.testers.runNixOSTest {
         worker1.wait_until_succeeds(f"grep -qx completed {central}/{job}/result", timeout=60)
         alice(f"compute fetch {job} recovered")
         t.assertEqual("once", alice("cat recovered/runs").strip())
+
+    with subtest("a missing dispatch key is generated once"):
+        worker1.succeed("rm /run/dispatch-key", "systemctl restart compute-dispatch-keygen.service")
+        t.assertEqual("compute-scheduler 400", worker1.succeed(key_owner).strip())
+        derived = worker1.succeed("runuser -u compute-scheduler -- ssh-keygen -y -f /run/dispatch-key")
+        t.assertEqual(derived.split()[:2], worker1.succeed("cat /run/dispatch-key.pub").split()[:2])
+        before = worker1.succeed("sha256sum /run/dispatch-key")
+        worker1.succeed("systemctl restart compute-dispatch-keygen.service")
+        t.assertEqual(before, worker1.succeed("sha256sum /run/dispatch-key"))
   '';
 }

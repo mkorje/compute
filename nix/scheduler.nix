@@ -25,7 +25,13 @@ in
     };
     identityFile = mkOption {
       type = types.strMatching "/[^[:space:]]+";
-      description = "Runtime private key readable only by compute-scheduler.";
+      description = "Runtime private key for dispatch, kept outside the store. It is generated at boot if missing, then owned by compute-scheduler with mode 0400.";
+    };
+    identityType = mkOption {
+      type = types.strMatching "[a-z0-9-]+";
+      default = "ed25519";
+      example = "mldsa44-ed25519";
+      description = "ssh-keygen key type used to generate a missing identityFile.";
     };
     workers = mkOption {
       default = { };
@@ -134,10 +140,36 @@ in
         AccuracySec = "1s";
       };
     };
+    # Like sshd-keygen.service, create a missing key and keep it private.
+    systemd.services.compute-dispatch-keygen = {
+      description = "Generate the compute dispatch SSH key";
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        key=${lib.escapeShellArg cfg.identityFile}
+        if ! [ -s "$key" ]; then
+          if ! [ -h "$key" ]; then
+            rm -f "$key"
+          fi
+          mkdir -m 0755 -p "$(dirname "$key")"
+          ${lib.getExe' pkgs.openssh "ssh-keygen"} -q -t ${cfg.identityType} -N "" \
+            -C ${lib.escapeShellArg "${user}@${config.networking.hostName}"} -f "$key"
+        fi
+        chown ${user}:${user} "$key"
+        chmod 0400 "$key"
+      '';
+    };
     systemd.services.compute-dispatch = {
       description = "Dispatch compute jobs and collect worker results";
       wants = [ "network-online.target" ];
-      after = [ "network-online.target" ];
+      requires = [ "compute-dispatch-keygen.service" ];
+      after = [
+        "network-online.target"
+        "compute-dispatch-keygen.service"
+      ];
       path = [
         pkgs.rsync
         pkgs.openssh

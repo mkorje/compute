@@ -40,7 +40,7 @@ On the scheduler, add:
 services.compute.scheduler = {
   enable = true;
   authorizedKeys = [ laptopPublicKey desktopPublicKey ];
-  identityFile = "/run/secrets/dispatch";
+  identityFile = "/etc/ssh/compute_dispatch_key";
   workers = {
     server = { local = true; publicKey = serverHostKey; };
     desktop = {
@@ -54,9 +54,12 @@ services.compute.scheduler = {
 
 A local target uses SSH to 127.0.0.1 with its pinned host key, through the
 same delivery protocol as a remote worker. Omit it for a dedicated scheduler.
-Each worker defaults to port 22 and user `compute-worker`. The scheduler's
-private key must be readable by `compute-scheduler` alone (0400). Keep it
-outside the store. The module writes a dedicated SSH config for its probes,
+Each worker defaults to port 22 and user `compute-worker`. Like an OpenSSH
+host key, the scheduler's dispatch key is generated at boot if missing, with
+type `identityType` (ed25519 by default). Its owner becomes `compute-scheduler`
+and its mode 0400. Keep it outside the store on persistent storage, in a
+directory that account can traverse. Authorize the public half from
+`identityFile.pub` on each worker. The module writes a dedicated SSH config for its probes,
 management, rsync and Nix transfers. It never needs a forwarded client agent.
 For an optional wake target, put the Ethernet MAC and IPv4 broadcast address
 on one line in wakeFile, e.g. `02:00:00:00:00:02 192.168.1.255`.
