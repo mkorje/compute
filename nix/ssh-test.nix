@@ -6,6 +6,13 @@
 let
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
   demo = pkgs.writeShellScriptBin "compute-demo" ''echo "$1" > answer'';
+  # A worker gate that refuses only the scheduler's request to remove a copy.
+  refuseClean = pkgs.writeShellScript "refuse-clean" ''
+    case "$SSH_ORIGINAL_COMMAND" in
+      *" clean "*) exit 1 ;;
+    esac
+    exec ${package}/bin/compute ssh-gate worker
+  '';
   worker = {
     nix.extraOptions = "!include /etc/compute-test-signing.conf";
     imports = [ module ];
@@ -65,6 +72,7 @@ pkgs.testers.runNixOSTest {
     worker2 = pkgs.lib.recursiveUpdate worker {
       services.compute.worker.parallelism = 2;
       virtualisation.cores = 2;
+      virtualisation.additionalPaths = [ refuseClean ];
     };
     client = {
       nix.settings.secret-key-files = [ "/run/compute-signing-key" ];
@@ -268,6 +276,30 @@ pkgs.testers.runNixOSTest {
         t.assertIn("worker2 drained", alice("compute nodes"))
         alice("compute resume --host worker2")
         t.assertIn("worker2 online", alice("compute nodes"))
+
+    with subtest("a copy left behind by a handback is replaced when the job returns"):
+        # As if the scheduler stopped after clearing the assignment.
+        keys = "/etc/ssh/authorized_keys.d/compute-worker"
+        worker2.succeed(
+            f"cp -L {keys} /root/keys && rm {keys}",
+            f"sed 's|command=\"[^\"]*\"|command=\"${refuseClean}\"|' /root/keys > {keys}",
+        )
+        alice("compute pause --host worker1")
+        first = alice(f"compute submit --cpus 2 --memory 32M --no-checkpoint -- {hold}").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=45)
+        back = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- echo back").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/pending/{back}", timeout=45)
+        alice("compute drain worker2")
+        worker1.wait_until_succeeds(f"test ! -e {central}/{back}/assigned", timeout=45)
+        worker2.succeed(f"grep -qx withdrawn {queue}/{back}/result", f"test -e {queue}/{back}/collected")
+        t.assertIn("waiting for auto", alice(f"compute status {back}"))
+        worker2.succeed(f"cp /root/keys {keys}", f"touch {queue}/{first}/work/finish")
+        alice(f"compute wait {first}")
+        alice("compute resume --host worker2")
+        worker1.wait_until_succeeds(f"grep -q ^worker2 {central}/{back}/assigned", timeout=45)
+        alice(f"compute wait {back}")
+        t.assertEqual("back", alice(f"compute logs {back}").strip())
+        alice("compute resume --host worker1")
 
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute submit --host worker1 --no-checkpoint -- sleep 600").strip()
