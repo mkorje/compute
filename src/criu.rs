@@ -108,7 +108,7 @@ pub fn resume(dir: &Path) -> Result<ExitStatus> {
 /// Ask the job's supervisor to save the job and stop it. Used by ExecStop
 /// and by pausing. Returns once the image is durable or the job has ended.
 pub fn request(runtime: &Path) -> Result<()> {
-    File::create(runtime.join("stop"))?;
+    queue::publish(runtime, "stop", b"")?;
     let seconds = env::var("COMPUTE_STOP_TIMEOUT")
         .ok()
         .and_then(|s| s.parse().ok())

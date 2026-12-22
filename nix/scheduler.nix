@@ -112,6 +112,13 @@ in
       shell = pkgs.bashInteractive;
       openssh.authorizedKeys.keys = map (k: "restrict ${k}") cfg.authorizedKeys;
     };
+    # Only the module's keys open this account. Commands run over SSH can
+    # write to its home, where sshd would otherwise also look for keys.
+    services.openssh.extraConfig = lib.mkAfter ''
+      Match User ${user}
+        AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u
+      Match all
+    '';
     systemd.tmpfiles.rules = [
       "d ${state} 0700 ${user} - -"
       "d ${state}/pending 0700 ${user} - -"

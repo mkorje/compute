@@ -301,6 +301,15 @@ in
       '';
       "compute/jobs".text = lib.concatStringsSep "\n" (builtins.attrNames cfg.jobs);
     };
+    # Only the module's keys open the dedicated account. Jobs and SSH
+    # commands can write to its home, where sshd would also look for keys.
+    services.openssh.extraConfig = lib.mkIf (hasQueue && cfg.worker.createUser) (
+      lib.mkAfter ''
+        Match User ${queueUser}
+          AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u
+        Match all
+      ''
+    );
     users.groups.${queueUser} = lib.mkIf (hasQueue && cfg.worker.createUser) { };
     users.users.${queueUser} = lib.mkIf hasQueue (
       {

@@ -55,7 +55,8 @@ fn image(dir: &Path) -> std::io::Result<Option<(PathBuf, u64)>> {
 /// ExecStop: keep the drain from starting more work, then save the running job.
 pub fn checkpoint() -> Result<(), Box<dyn Error>> {
     let runtime = runtime().ok_or("missing worker runtime directory")?;
-    File::create(runtime.join("stopping"))?;
+    // The job can write to this directory, so never follow what it left.
+    crate::queue::publish(&runtime, "stopping", b"")?;
     request(&runtime)
 }
 

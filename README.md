@@ -34,6 +34,8 @@ services.compute.worker = {
 
 Supply public keys as single lines without trailing newlines. The worker
 accepts the scheduler's login key. Its SSH server identity is a separate key.
+sshd ignores `~/.ssh/authorized_keys` for the `compute-worker` and
+`compute-scheduler` accounts, so only these options grant a login.
 On the scheduler, add:
 
 ```nix

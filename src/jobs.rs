@@ -88,7 +88,10 @@ impl Metadata {
 }
 
 pub fn read(dir: &Path, name: &str) -> String {
-    fs::read_to_string(dir.join(name)).unwrap_or_default()
+    queue::read_job_file(&dir.join(name))
+        .ok()
+        .and_then(|data| String::from_utf8(data).ok())
+        .unwrap_or_default()
 }
 fn number(dir: &Path, name: &str) -> u64 {
     read(dir, name).trim().parse().unwrap_or(0)
@@ -248,7 +251,7 @@ fn checkpoint(dir: &Path) -> (u64, Option<u64>) {
 
 pub fn inspect(id: &str, json: bool) -> Result<()> {
     let d = queue::root().join(id);
-    let job = queue::decode(&fs::read(d.join("command"))?)?;
+    let job = queue::decode(&queue::read_job_file(&d.join("command"))?)?;
     let meta = job.meta;
     let (bytes, age) = checkpoint(&d);
     let mut fields = vec![
@@ -359,7 +362,8 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             loop {
                 let done = d.join("result").exists();
                 if file.is_none() {
-                    file = File::open(d.join("log")).ok();
+                    file = queue::open_job_file(&d.join("log"), fs::OpenOptions::new().read(true))
+                        .ok();
                 }
                 if let Some(f) = &mut file {
                     io::copy(f, &mut io::stdout())?;
@@ -382,7 +386,7 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             let lock = File::open(&d)?;
             lock.lock()?;
             let token = crate::transfer::stage(queue::DEFAULT_ROOT, None, &d.join("work"))?;
-            let command = fs::read(d.join("command"))?;
+            let command = queue::read_job_file(&d.join("command"))?;
             let id = if queue::scheduling() {
                 let target = read(&d, "target");
                 let (host, wake) = target.split_once(' ').ok_or("missing original target")?;
@@ -419,7 +423,7 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
         }
         "priority" => publish(&d, "priority", extra.ok_or("missing priority")?.as_bytes())?,
         "checkpoint" => {
-            let job = queue::decode(&fs::read(d.join("command"))?)?;
+            let job = queue::decode(&queue::read_job_file(&d.join("command"))?)?;
             if job.interval == 0
                 || !d.join("started").exists()
                 || state(&d, job.request.gpu) == "paused"

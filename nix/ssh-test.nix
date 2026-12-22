@@ -111,6 +111,14 @@ pkgs.testers.runNixOSTest {
         worker1.fail(f"runuser -u compute-worker -- ls {central}")
         worker1.fail(f"runuser -u compute-scheduler -- ls {queue}")
         client.fail("su -l alice -c 'ssh -o BatchMode=yes compute-worker@worker1 true'")
+        # A key the account itself could add to its home never opens it.
+        home = "/var/lib/compute-worker/.ssh"
+        worker1.succeed(
+            f"install -d -o compute-worker -m 700 {home}",
+            f"echo '${keys.snakeOilPublicKey}' > {home}/authorized_keys",
+            f"chown compute-worker {home}/authorized_keys",
+        )
+        client.fail("su -l alice -c 'ssh -o BatchMode=yes compute-worker@worker1 true'")
 
     with subtest("inputs and outputs travel over SSH"):
         alice("mkdir project && echo data > project/input")

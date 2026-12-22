@@ -45,9 +45,43 @@ pub fn is_id(name: &str) -> bool {
         .is_some_and(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
+// Not every architecture shares the generic value.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "powerpc",
+    target_arch = "powerpc64"
+))]
+const O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(not(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "powerpc",
+    target_arch = "powerpc64"
+)))]
+const O_NOFOLLOW: i32 = 0o400_000;
+
+/// Open a file in a job directory, unless it is a symlink. A job can plant
+/// one there, and controls and the drain run outside the job's sandbox.
+pub fn open_job_file(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(O_NOFOLLOW).open(path)
+}
+
+pub fn read_job_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    open_job_file(path, OpenOptions::new().read(true))?.read_to_end(&mut data)?;
+    Ok(data)
+}
+
 pub fn publish(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
-    let mut file = File::create(&tmp)?;
+    // Never write through a file left behind, which may be a planted symlink.
+    match fs::remove_file(&tmp) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     file.write_all(data)?;
     file.sync_all()?;
     fs::rename(tmp, dir.join(name))?;
@@ -338,11 +372,10 @@ pub fn paused(root: &Path) -> bool {
 
 // Record queue actions alongside the job's own output.
 fn note(dir: &Path, message: &str) {
-    if let Ok(mut log) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("log"))
-    {
+    if let Ok(mut log) = open_job_file(
+        &dir.join("log"),
+        OpenOptions::new().create(true).append(true),
+    ) {
         let _ = writeln!(log, "compute: {message}");
     }
 }
@@ -371,7 +404,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         environment,
         mut args,
         meta,
-    } = decode(&fs::read(dir.join("command"))?)?;
+    } = decode(&read_job_file(&dir.join("command"))?)?;
     if let Some(env) = environment {
         crate::nix::wrap(dir, &env, &mut args);
     }
@@ -414,10 +447,10 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     let sandbox = confine(dir)?;
     // SAFETY: enter only makes system calls.
     unsafe { command.pre_exec(move || sandbox.enter()) };
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("log"))?;
+    let log = open_job_file(
+        &dir.join("log"),
+        OpenOptions::new().create(true).append(true),
+    )?;
     {
         // Cancel decides under the same lock whether a job has started.
         let lock = File::open(root.join("pending"))?;
@@ -610,7 +643,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     for id in ids(&pending)? {
         let dir = root.join(&id);
         let lock = File::open(&dir)?;
-        let job = decode(&fs::read(dir.join("command"))?)?;
+        let job = decode(&read_job_file(&dir.join("command"))?)?;
         let r = job.request;
         match lock.try_lock() {
             Ok(()) => {
@@ -631,7 +664,9 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
                 active = true;
                 gpu |= r.gpu;
                 memory = memory.saturating_sub(r.memory);
-                for cpu in fs::read_to_string(dir.join("cores"))?.split_whitespace() {
+                for cpu in
+                    String::from_utf8_lossy(&read_job_file(&dir.join("cores"))?).split_whitespace()
+                {
                     let cpu = cpu.parse::<usize>()?;
                     cores.retain(|n| *n != cpu);
                 }
@@ -713,7 +748,7 @@ pub fn drain() -> Result<()> {
             let retries = crate::jobs::read(&dir, "retries")
                 .parse::<u32>()
                 .unwrap_or(0);
-            let job = decode(&fs::read(dir.join("command"))?)?;
+            let job = decode(&read_job_file(&dir.join("command"))?)?;
             if retries < job.meta.retries {
                 publish(&dir, "retries", (retries + 1).to_string().as_bytes())?;
                 let state = dir.join("compute");
@@ -778,7 +813,10 @@ pub fn cancel(id: &str) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    println!("{id}  {}", fs::read_to_string(dir.join("result"))?);
+    println!(
+        "{id}  {}",
+        String::from_utf8_lossy(&read_job_file(&dir.join("result"))?)
+    );
     Ok(())
 }
 
@@ -843,7 +881,7 @@ pub fn status(name: Option<&str>) -> Result<()> {
             }
             continue;
         }
-        let command = decode(&fs::read(dir.join("command"))?)?;
+        let command = decode(&read_job_file(&dir.join("command"))?)?;
         let result = crate::jobs::state(&dir, command.request.gpu);
         let label = if command.meta.name.is_empty() {
             format!("{:?}", command.args[0])
@@ -857,7 +895,7 @@ pub fn status(name: Option<&str>) -> Result<()> {
 
 pub fn logs(id: &str) -> Result<()> {
     io::copy(
-        &mut File::open(root().join(id).join("log"))?,
+        &mut open_job_file(&root().join(id).join("log"), OpenOptions::new().read(true))?,
         &mut io::stdout(),
     )?;
     Ok(())
@@ -903,5 +941,25 @@ mod tests {
         assert!(submission(&["--criu"]).is_err());
         // Older workers wrote the interval alone.
         assert!(decode(b"3600\0true\0").is_ok_and(|s| !s.criu));
+    }
+
+    #[test]
+    fn job_files_never_lead_through_a_planted_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = env::temp_dir().join(format!("compute-planted-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        fs::write(&target, "kept").unwrap();
+        symlink(&target, dir.join(".result.tmp")).unwrap();
+        symlink(&target, dir.join("log")).unwrap();
+        publish(&dir, "result", b"done").unwrap();
+        note(&dir, "message");
+        let kept = fs::read_to_string(&target).unwrap();
+        let result = fs::read_to_string(dir.join("result")).unwrap();
+        let followed = read_job_file(&dir.join("log")).is_ok();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(kept, "kept");
+        assert_eq!(result, "done");
+        assert!(!followed);
     }
 }
