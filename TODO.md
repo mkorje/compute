@@ -26,18 +26,23 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Verify worker draining during maintenance and interrupted handoffs | §5 |
-| 2 | Protect worker and scheduler filesystems from exhaustion | §8.1 |
-| 3 | Budget host RAM for GPU parking and checkpoints | §8.2 |
-| 4 | Wait for VRAM on restore and retry transient failures | §7 |
-| 5 | Evict only enough jobs to relieve memory pressure | §8.3 |
-| 6 | Align advertised capacity with admission and improve placement | §1 |
-| 7 | Measure desktop responsiveness and server workloads under contention | §8.6 |
-| 8 | Adjust CPU quotas gradually | §8.4 |
-| 9 | Improve GPU contention detection using hardware measurements | §8.5 |
-| 10 | Restore multi-process DMTCP jobs | §7 |
+| 1 | Report structured job results and requeue jobs that never started | §3 |
+| 2 | Give jobs a writable home, progress reporting and multi-job waits | §3 |
+| 3 | Share one admission calculation between workers and placement | §1 |
+| 4 | Run many jobs per worker and start fewer as the host gets busy | §1 |
+| 5 | Assign jobs only when a worker can start them | §1 |
+| 6 | Drop the scheduler's input copy once a job starts | §5 |
+| 7 | Verify worker draining during maintenance and interrupted handoffs | §5 |
+| 8 | Budget host RAM for GPU parking and checkpoints | §8.2 |
+| 9 | Wait for VRAM on restore and retry transient failures | §7 |
+| 10 | Evict only enough jobs to relieve memory pressure | §8.3 |
+| 11 | Measure desktop responsiveness and server workloads under contention | §8.6 |
+| 12 | Adjust CPU quotas gradually | §8.4 |
+| 13 | Improve GPU contention detection using hardware measurements | §8.5 |
+| 14 | Restore multi-process DMTCP jobs | §7 |
 
-Add regression tests with each change. Arrays, migration, power policies and
+Protecting filesystems from exhaustion (§8.1), including disk requests in
+placement, proceeds in parallel. Add regression tests with each change. Arrays, migration, power policies and
 application-specific recovery remain on the broader roadmap below.
 
 ## 1. Resource-aware scheduling · very high
@@ -62,13 +67,29 @@ compute nodes
 - [x] Report architecture, kernel, accelerator policy and checkpoint support.
 - [ ] Share the worker admission calculation with scheduler probes. Report
   free CPU slots and unreserved CPUs, RAM, VRAM and disk in `compute nodes`.
-  Recheck locally at launch because the probe can go stale.
+  Recheck locally at launch because the probe can go stale. Offer
+  `compute nodes --json` with running and queued counts, so drivers can
+  size their concurrency to the fleet.
+- [ ] Accept `--disk SIZE` and place jobs by free disk after the reserves
+  in §8.1.
+- [ ] Replace `worker.parallelism` with one CPU service that supervises many
+  jobs, each with its own cgroup and checkpoint runtime. Keep the GPU
+  service separate. Offer an optional `maxJobs` cap, unlimited by default.
+- [ ] Start a job only when its CPUs fit beside smoothed external CPU use
+  and a per-host reserve, by default 10% of cores. Its memory must also fit
+  and the monitor must not be throttling or holding work. Start jobs one
+  at a time, so each one's pressure shows before the next starts.
+- [ ] Later, size jobs that omit `--cpus` or `--memory` from measured use
+  instead of running them alone, so that a small job does not block others.
 - [ ] Explain why a job is waiting, including which request each worker
   cannot satisfy and whether the constraint is temporary.
 - [ ] Rank eligible workers by resource fit as well as queue length and load.
   Test preserving scarce GPU capacity when a CPU job fits another worker.
-- [ ] Reconsider unstarted assignments when capacity changes, using the
-  confirmed withdrawal protocol in §5. Respect explicit host constraints.
+- [ ] Assign a job only when a worker can start it now and hold it
+  centrally otherwise. Subtract each assignment from the probed capacity
+  within a dispatch pass. Withdraw a job left unstarted while another worker
+  could run it, using the confirmed withdrawal protocol in §5. Respect
+  explicit host constraints.
 
 Target output with illustrative capacity after reserves and commitments
 
@@ -131,6 +152,20 @@ compute clean --older-than 30d
 - [x] Run all submitted jobs through the sandboxed worker queue.
 - [x] Report job-limit and host OOM kills separately and wait for killed
   processes to exit before reusing the slot.
+- [ ] Report structured fields in `inspect --json`: state, exit code or
+  signal, the memory limit or host for an out-of-memory kill, whether and
+  where the job started, and its submission, start and finish times.
+  Distinguish a failed job from one compute could not start.
+- [ ] Print the final record with `wait --json`, so drivers keep peak
+  memory, runtime, CPU time and host after cleaning a job.
+- [ ] Requeue a job that fails before it starts without using a retry.
+  Hand it back to the scheduler after repeated failures, and finally
+  report `failed to start` with exit code 125.
+- [ ] Wait for several jobs over one connection with `compute wait ID...`,
+  or for the first of them with `--any`.
+- [ ] Show one line of job-reported progress, written to
+  `$COMPUTE_PROGRESS`, in `compute status`.
+- [ ] Give each job a writable home inside its job directory.
 
 ```text
 Job             simulation-42
@@ -196,6 +231,10 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [x] Use `compute drain WORKER` to finish started work and return unstarted
   jobs. Clear an assignment only after the worker confirms withdrawal.
   Show `draining` and `drained` in `compute nodes`. Resume ends the drain.
+- [ ] Drop the scheduler's copy of a job's input once the worker reports
+  that it started. A handback needs the copy until then. Only the scheduler
+  reaches workers, so a job placed on the submitting host still crosses
+  the network twice.
 - [ ] Test a lost withdrawal response and scheduler or worker restart
   mid-handoff. Verify no duplicate execution, no lost jobs and correct
   handling of pinned, paused, retrying and checkpointed jobs.
