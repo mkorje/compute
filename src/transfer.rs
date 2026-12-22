@@ -19,12 +19,41 @@ fn location(root: &str, host: Option<&OsStr>, path: &str) -> Result<OsString> {
     Ok(format!("{host}:{}/{path}", root).into())
 }
 
-fn copy(source: &OsStr, destination: &OsStr) -> Result<()> {
-    let status = Command::new("rsync")
-        .args(["-rltp", "--safe-links", "--chmod=Du+rwx", "--fsync", "--"])
+// On the receiving host, stop rsync if another writer consumes the
+// margin during a long transfer. A failed copy never acknowledges a job.
+pub fn receive(cmd: &mut Command, dir: &Path) -> Result<()> {
+    use std::time::{Duration, Instant};
+    crate::storage::check(dir, 0)?;
+    let mut child = cmd.spawn()?;
+    let mut due = Instant::now() + Duration::from_secs(1);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(format!("rsync failed ({status})").into());
+            }
+            return Ok(());
+        }
+        if Instant::now() >= due {
+            if let Err(err) = crate::storage::check(dir, 0) {
+                let _ = child.kill();
+                child.wait()?;
+                return Err(err.into());
+            }
+            due = Instant::now() + Duration::from_secs(1);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn copy(source: &OsStr, destination: &OsStr, local: Option<&Path>) -> Result<()> {
+    let mut cmd = Command::new("rsync");
+    cmd.args(["-rltp", "--safe-links", "--chmod=Du+rwx", "--fsync", "--"])
         .arg(source)
-        .arg(destination)
-        .status()?;
+        .arg(destination);
+    if let Some(dir) = local {
+        return receive(&mut cmd, dir);
+    }
+    let status = cmd.status()?;
     if !status.success() {
         return Err(format!("rsync failed ({status})").into());
     }
@@ -65,7 +94,7 @@ pub fn stage(root: &str, host: Option<&OsStr>, input: &Path) -> Result<String> {
     } else {
         None
     };
-    copy(&source, &dest)?;
+    copy(&source, &dest, host.is_none().then(queue::root).as_deref())?;
     Ok(token)
 }
 
@@ -89,13 +118,19 @@ pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path) -> Result<()> {
     if host.is_none() && dest.starts_with(queue::root().join(id).join("work")) {
         return Err("destination is inside the source directory".into());
     }
-    copy(&source, dest.as_os_str())
+    let bytes = match host {
+        Some(alias) => crate::storage::remote(alias.to_str().ok_or("invalid alias")?, false, id)?,
+        None => crate::jobs::size(Path::new(&source)),
+    };
+    crate::storage::check(&dest, bytes)?;
+    copy(&source, dest.as_os_str(), Some(&dest))
 }
 
 pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
     crate::storage::check(dir, crate::storage::remote(host, true, id)?)?;
     let source = location(queue::DEFAULT_ROOT, Some(host.as_ref()), &format!("{id}/"))?;
-    let status = Command::new("rsync")
+    let mut metadata = Command::new("rsync");
+    metadata
         .args([
             "-rltp",
             "--safe-links",
@@ -112,11 +147,8 @@ pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
             "--",
         ])
         .arg(&source)
-        .arg(dir.join("received"))
-        .status()?;
-    if !status.success() {
-        return Err("failed to collect job metadata".into());
-    }
+        .arg(dir.join("received"));
+    receive(&mut metadata, dir)?;
     for item in fs::read_dir(dir.join("received"))? {
         let item = item?;
         if item.file_name() != "result" {
@@ -139,5 +171,23 @@ pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
             &format!("{id}/work/"),
         )?,
         dir.join("returned").as_os_str(),
+        Some(dir),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_probe_aborts_a_transfer_in_progress() {
+        let dir = std::env::temp_dir().join(format!("compute-receiver-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", r#"rmdir "$1" && exec sleep 15"#, "sh"])
+            .arg(&dir);
+        let err = receive(&mut cmd, &dir).unwrap_err();
+        assert!(err.to_string().contains("cannot measure"), "{err}");
+        assert!(!dir.exists());
+    }
 }

@@ -146,8 +146,12 @@ pub fn probe(target: &str) -> io::Result<u64> {
             if !dir.join("result").exists() {
                 return Err(io::Error::other("result unavailable"));
             }
-            Ok(crate::jobs::size(&dir.join("work"))
-                .saturating_add(crate::jobs::size(&dir.join("log")).saturating_mul(2)))
+            let work = crate::jobs::size(&dir.join("work"));
+            if crate::queue::scheduling() {
+                Ok(work)
+            } else {
+                Ok(work.saturating_add(crate::jobs::size(&dir.join("log")).saturating_mul(2)))
+            }
         }
         _ => Err(io::Error::other("invalid disk probe")),
     }

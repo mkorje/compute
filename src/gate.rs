@@ -113,11 +113,7 @@ pub fn serve(role: &str) -> Result<()> {
             if rest.first() != Some(&"--sender") {
                 let lock = crate::reclaim::upload_lock(Path::new(root))?;
                 lock.lock_shared()?;
-                crate::storage::check(Path::new(root), 0)?;
-                if !command.status()?.success() {
-                    return Err("upload failed".into());
-                }
-                return Ok(());
+                return crate::transfer::receive(&mut command, Path::new(root));
             }
             command
         }
