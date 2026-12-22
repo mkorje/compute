@@ -11,10 +11,17 @@ fn stale_upload(name: &str, changed: i64, now: i64) -> bool {
         && now.saturating_sub(changed) > 86400
 }
 
+pub fn upload_lock(root: &Path) -> io::Result<File> {
+    crate::queue::open_job_file(
+        &root.join(".uploads.lock"),
+        fs::OpenOptions::new().create(true).append(true),
+    )
+}
+
 pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
     // Receivers hold this shared throughout rsync. The pending lock
     // serializes the subsequent upload rename into a job directory.
-    let uploads = File::open(root)?;
+    let uploads = upload_lock(root)?;
     if uploads.try_lock().is_ok() {
         let pending = File::open(root.join("pending"))?;
         pending.lock()?;

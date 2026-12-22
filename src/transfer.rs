@@ -59,7 +59,7 @@ pub fn stage(root: &str, host: Option<&OsStr>, input: &Path) -> Result<String> {
     let mut source = input.into_os_string();
     source.push("/");
     let _upload = if host.is_none() {
-        let lock = File::open(queue::root())?;
+        let lock = crate::reclaim::upload_lock(&queue::root())?;
         lock.lock_shared()?;
         Some(lock)
     } else {

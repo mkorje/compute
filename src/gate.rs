@@ -111,7 +111,7 @@ pub fn serve(role: &str) -> Result<()> {
             let mut command = Command::new("rsync");
             command.arg("--server").args(rest);
             if rest.first() != Some(&"--sender") {
-                let lock = std::fs::File::open(root)?;
+                let lock = crate::reclaim::upload_lock(Path::new(root))?;
                 lock.lock_shared()?;
                 crate::storage::check(Path::new(root), 0)?;
                 if !command.status()?.success() {
