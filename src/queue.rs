@@ -640,7 +640,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     let guard = File::open(&pending)?;
     guard.lock()?;
     let mut cores = crate::resources::cores()?;
-    let mut memory = crate::resources::memory();
+    let mut requested = 0;
     let mut active = false;
     let mut gpu = false;
     let mut waiting = Vec::new();
@@ -667,7 +667,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
                 }
                 active = true;
                 gpu |= r.gpu;
-                memory = memory.saturating_sub(r.memory);
+                requested += r.memory;
                 for cpu in
                     String::from_utf8_lossy(&read_job_file(&dir.join("cores"))?).split_whitespace()
                 {
@@ -681,6 +681,11 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     if paused(root) || crate::shutdown::stopping() {
         return Ok(None);
     }
+    let memory = crate::resources::unreserved(
+        crate::resources::memory(),
+        requested,
+        crate::resources::held(),
+    );
     waiting.sort_by_cached_key(|(id, _)| {
         match crate::jobs::read(&root.join(id), "priority").as_str() {
             "high" => 0,

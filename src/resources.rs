@@ -261,6 +261,34 @@ pub fn memory() -> u64 {
     available.min(limit.unwrap_or(u64::MAX).saturating_sub(used))
 }
 
+/// Memory that running queued jobs already hold. Free memory excludes it,
+/// so only the rest of their requests still needs reserving. Page cache is
+/// left out because free memory counts it as reclaimable.
+pub fn held() -> u64 {
+    let Ok(services) = fs::read_dir(SLICE) else {
+        return 0;
+    };
+    services
+        .flatten()
+        .filter_map(|service| fs::read_to_string(service.path().join("workload/memory.stat")).ok())
+        .map(|stat| unreclaimable(&stat))
+        .sum()
+}
+
+fn unreclaimable(stat: &str) -> u64 {
+    stat.lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(key, _)| matches!(*key, "anon" | "shmem"))
+        .filter_map(|(_, value)| value.parse::<u64>().ok())
+        .sum()
+}
+
+/// What a new job may request, given the memory compute may use now, the
+/// requests of running jobs and what those jobs already hold.
+pub fn unreserved(available: u64, requested: u64, held: u64) -> u64 {
+    available.saturating_sub(requested.saturating_sub(held))
+}
+
 pub fn gpu() -> Option<(u64, String)> {
     if policy("gpu").as_deref() != Some("1") {
         return None;
@@ -300,6 +328,15 @@ fn best_gpu(csv: &str) -> Option<(u64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn running_jobs_reserve_only_what_they_have_not_used() {
+        const G: u64 = 1 << 30;
+        assert_eq!(unreclaimable("anon 5\nfile 100\nshmem 2\nanon_thp 4\n"), 7);
+        // 40 GiB available minus a 6 GiB reserve, with one 20 GiB job.
+        assert_eq!(unreserved(14 * G, 20 * G, 20 * G), 14 * G);
+        assert_eq!(unreserved(29 * G, 20 * G, 5 * G), 14 * G);
+        assert_eq!(unreserved(4 * G, 20 * G, 5 * G), 0);
+    }
     #[test]
     fn capacity_units() {
         assert_eq!(size("6GiB").unwrap(), 6 << 30);

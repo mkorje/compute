@@ -268,8 +268,9 @@ Include space for checkpoint helpers and file cache. Running queue-drain
 manually outside the delegated service only checks RAM at admission.
 Set `services.compute.worker.parallelism = 2;` for two CPU workers (default
 one). Jobs with both `--cpus` and `--memory` can overlap when they fit.
-The scheduler assigns disjoint logical CPUs and conservatively subtracts
-active reservations from available memory. Jobs omitting either request
+The scheduler assigns disjoint logical CPUs. Available memory already
+excludes what running jobs hold, so it subtracts only the unused rest of
+their requests. Jobs omitting either request
 run exclusively. Each slot owns its own service, cgroup and checkpoint
 runtime. A shared lock protects admission. A job lock protects execution.
 
