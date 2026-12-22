@@ -13,6 +13,7 @@ mod scheduler;
 mod select;
 mod shutdown;
 mod snapshot;
+mod storage;
 mod supervise;
 mod transfer;
 mod wake;

@@ -17,6 +17,7 @@ pub struct Load {
     cpus: usize,
     load: f64,
     memory: u64,
+    disk: Option<u64>,
     vram: Option<u64>,
     criu: bool,
     arch: String,
@@ -28,6 +29,7 @@ impl Load {
     fn parse(line: &str) -> Option<Self> {
         let (mut queued, mut paused, mut cpus, mut load) = (None, None, None, None);
         let (mut memory, mut vram, mut criu, mut draining) = (0, None, false, false);
+        let mut disk = None;
         let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
         for field in line.split_whitespace() {
             match field.split_once('=')? {
@@ -35,6 +37,7 @@ impl Load {
                 ("paused", value) => paused = Some(value == "1"),
                 ("cpus", value) => cpus = value.parse().ok().filter(|&n| n > 0),
                 ("load", value) => load = value.parse().ok(),
+                ("disk", value) => disk = Some(value.parse().ok()?),
                 ("memory", value) => memory = value.parse().ok()?,
                 ("vram", value) => vram = value.parse().ok(),
                 ("criu", value) => criu = value == "1",
@@ -53,6 +56,7 @@ impl Load {
             cpus: cpus?,
             load: load?,
             memory,
+            disk,
             arch,
             accel,
             kernel,
@@ -109,6 +113,7 @@ fn local(probe_gpu: bool) -> Result<Load> {
         }
         .into(),
         memory: resources::memory(),
+        disk: Some(crate::storage::available(&crate::queue::root())?),
         vram: if probe_gpu {
             resources::gpu().map(|g| g.0)
         } else {
@@ -138,6 +143,7 @@ pub fn report() -> Result<()> {
         cpus,
         load,
         memory,
+        disk,
         vram,
         criu,
         arch,
@@ -150,10 +156,11 @@ pub fn report() -> Result<()> {
         vram
     };
     println!(
-        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1",
+        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1",
         // Older schedulers skip a draining worker as paused.
         u8::from(paused || draining),
         u8::from(draining),
+        disk.unwrap_or(0),
         vram.map_or_else(|| "-".to_owned(), |n| n.to_string()),
         u8::from(criu)
     );
@@ -203,7 +210,7 @@ fn candidates(hosts: &[String]) -> Vec<(String, Option<Load>)> {
 }
 
 pub fn nodes(hosts: &[String]) -> Result<()> {
-    println!("HOST STATE CPUS LOAD RAM-GiB VRAM-GiB CRIU QUEUED ARCH ACCELERATOR KERNEL");
+    println!("HOST STATE CPUS LOAD RAM-GiB VRAM-GiB CRIU QUEUED ARCH ACCELERATOR KERNEL DISK-GiB");
     for (host, load) in candidates(hosts) {
         let Some(l) = load else {
             println!("{host} unreachable");
@@ -211,7 +218,7 @@ pub fn nodes(hosts: &[String]) -> Result<()> {
         };
         let gib = |n: u64| format!("{:.2}", n as f64 / 1073741824.);
         println!(
-            "{host} {} {} {} {} {} {} {} {} {} {}",
+            "{host} {} {} {} {} {} {} {} {} {} {} {}",
             match (l.draining, l.queued, l.paused) {
                 (true, 0, _) => "drained",
                 (true, _, _) => "draining",
@@ -226,7 +233,8 @@ pub fn nodes(hosts: &[String]) -> Result<()> {
             l.queued,
             l.arch,
             l.accel,
-            l.kernel
+            l.kernel,
+            l.disk.map_or_else(|| "-".to_string(), gib)
         );
     }
     Ok(())
@@ -255,6 +263,7 @@ mod tests {
             accel: "-".into(),
             kernel: "-".into(),
             memory: 0,
+            disk: None,
             vram: None,
             criu: false,
         })

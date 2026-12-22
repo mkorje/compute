@@ -130,6 +130,11 @@ in
         description = "Seconds of continuous quiet before automatic resume.";
       };
     };
+    storage.reserveMiB = mkOption {
+      type = types.nullOr types.ints.unsigned;
+      default = null;
+      description = "Free space to leave on each destination filesystem. Null reserves 5% (64 MiB to 8 GiB), zero disables the margin.";
+    };
     worker.retention = mkOption {
       type = types.nullOr (types.strMatching "[1-9][0-9]*[smhd]");
       default = null;
@@ -210,6 +215,7 @@ in
     ];
     environment.etc = {
       "compute/capacity".text = ''
+        diskReserve=${if cfg.storage.reserveMiB == null then "auto" else toString cfg.storage.reserveMiB}
         vramReserve=${
           if policy.gpu.reserveMiB != null then
             toString policy.gpu.reserveMiB
