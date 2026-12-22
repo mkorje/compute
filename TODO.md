@@ -18,22 +18,27 @@ compute submit \
   -- python experiment.py
 ```
 
-## Suggested order
+## Next priorities
 
-Sections 1, 3 and 5 have implementations and automated coverage. Section 2 still needs real-host verification.
+Use spare capacity while keeping interactive work and system services responsive.
+Before admitting a job, budget for the resources needed to pause and restore it.
+Checked items track implementation. Hardware validation is tracked separately.
 
-| Order | Feature | Complexity |
+| Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Inspection, live logs, wait, retry and cleanup | Low |
-| 2 | CPU, memory and GPU requests | Medium |
-| 3 | Resource-aware selection | Medium |
-| 4 | Native Nix environment transfer | Medium |
-| 5 | Checkpoint preflight and recovery | Medium |
-| 6 | Power policies and automatic wake | Medium |
-| 7 | Per-job isolation and parallel execution | Medium–high |
-| 8 | Arrays and dependencies | Medium |
-| 9 | Single central scheduler | High |
-| 10 | Cross-machine migration | Very high |
+| 1 | Verify worker draining during maintenance and interrupted handoffs | §5 |
+| 2 | Protect worker and scheduler filesystems from exhaustion | §8.1 |
+| 3 | Budget host RAM for GPU parking and checkpoints | §8.2 |
+| 4 | Wait for VRAM on restore and retry transient failures | §7 |
+| 5 | Evict only enough jobs to relieve memory pressure | §8.3 |
+| 6 | Align advertised capacity with admission and improve placement | §1 |
+| 7 | Measure desktop responsiveness and server workloads under contention | §8.6 |
+| 8 | Adjust CPU quotas gradually | §8.4 |
+| 9 | Improve GPU contention detection using hardware measurements | §8.5 |
+| 10 | Restore multi-process DMTCP jobs | §7 |
+
+Add regression tests with each change. Arrays, migration, power policies and
+application-specific recovery remain on the broader roadmap below.
 
 ## 1. Resource-aware scheduling · very high
 
@@ -48,21 +53,30 @@ compute nodes
 - [x] Support a single CPU slot by default per worker under shared idle scheduling and memory limits.
 - [x] Carry explicit CPU, RAM, GPU and VRAM requests through submission.
 - [x] Advertise available CPU, memory, GPU policy, free VRAM and checkpoint support.
-- [x] Filter workers before ranking by load. Exclude meness for GPU work when its GPU is reserved for Frigate. Exclude hosts without enough memory for a 32 GiB job.
+- [x] Filter workers before ranking by load. Check CPU count, available RAM, GPU eligibility, VRAM and CRIU support.
 - [x] Show host state and resource availability with `compute nodes`.
 - [x] Restrict jobs to their requested CPUs and support a separate thread-count hint.
 - [x] Enforce hard per-job memory budgets inside the NixOS worker-wide limit.
 - [x] Isolate CPU and GPU jobs and reserve the entire GPU for one queued job.
 - [x] Run independent jobs concurrently when they fit available budgets.
 - [x] Report architecture, kernel, accelerator policy and checkpoint support.
+- [ ] Share the worker admission calculation with scheduler probes. Report
+  free CPU slots and unreserved CPUs, RAM, VRAM and disk in `compute nodes`.
+  Recheck locally at launch because the probe can go stale.
+- [ ] Explain why a job is waiting, including which request each worker
+  cannot satisfy and whether the constraint is temporary.
+- [ ] Rank eligible workers by resource fit as well as queue length and load.
+  Test preserving scarce GPU capacity when a CPU job fits another worker.
+- [ ] Reconsider unstarted assignments when capacity changes, using the
+  confirmed withdrawal protocol in §5. Respect explicit host constraints.
 
-Illustrative output:
+Target output with illustrative capacity after reserves and commitments
 
 ```text
-HOST       STATE    CPU      RAM          GPU          QUEUE
-meness     online   12%      18/64 GiB    reserved         1
-auseklis   online    4%      11/32 GiB    1.2/8 GiB        0
-aizsaule   battery   8%       6/16 GiB    -                0
+HOST       STATE      CPU FREE/TOTAL   RAM FREE   VRAM FREE   DISK FREE   JOBS
+meness     online          22/24       33.8 GiB     1.4 GiB     300 GiB      1
+auseklis   online          14/16       16.9 GiB     5.7 GiB      40 GiB      1
+laima      draining          1/2        1.0 GiB           -       8 GiB      1
 ```
 
 The NixOS queue reserves the entire first NVIDIA device for one GPU
@@ -85,7 +99,7 @@ compute submit --package nixpkgs#sage -- sage calculation.sage
 - [x] Use `nix copy` to transfer missing closures before enqueueing.
 - [x] Retain transferred environments for queued jobs and checkpoint recovery.
 - [x] Configure signing for local builds and verify signed dev shells over SSH in VMs.
-- [ ] Verify with the real workers after deploying public trust keys and provisioning the signing key. The desktop has no compute module deployed and meness requires interactive SSH authentication.
+- [ ] Verify signed closures end to end on real workers with signing and trust configured through `nix.settings`.
 - [x] Restore a DMTCP job across two compute builds with compatible glibc. See tests/recovery.py. Arbitrary glibc upgrades remain unsupported.
 - [ ] Exercise a university project with unpublished changes end to end.
 
@@ -112,6 +126,11 @@ compute clean --older-than 30d
 - [x] Retry explicitly and automatically with a configurable limit.
 - [x] Reorder the queue and set priorities.
 - [x] Clean completed jobs and apply retention policies.
+- [x] Remove individual finished jobs with `compute clean ID` and clean up
+  after a successful transfer with `compute fetch --clean ID DIR`.
+- [x] Run all submitted jobs through the sandboxed worker queue.
+- [x] Report job-limit and host OOM kills separately and wait for killed
+  processes to exit before reusing the slot.
 
 ```text
 Job             simulation-42
@@ -172,7 +191,17 @@ compute submit --host auseklis --input . -- ./simulation
 The scheduler uses a timer and a durable assignment per job.
 Reconsider pending placements until dispatch. Keep uncertain assignments
 on the original worker for reconciliation. The SSH VM tests both paths.
-Real hardware wake, SSH credentials and live deployment are outstanding.
+
+- [x] Target `pause`, `resume` and `mode` with `--host WORKER`.
+- [x] Use `compute drain WORKER` to finish started work and return unstarted
+  jobs. Clear an assignment only after the worker confirms withdrawal.
+  Show `draining` and `drained` in `compute nodes`. Resume ends the drain.
+- [ ] Test a lost withdrawal response and scheduler or worker restart
+  mid-handoff. Verify no duplicate execution, no lost jobs and correct
+  handling of pinned, paused, retrying and checkpointed jobs.
+- [ ] Exercise maintenance on a real worker. Integrate scheduled updates
+  with draining, checkpointing at the shutdown deadline and resuming after
+  boot. Preserve manual pauses and report jobs that cannot survive reboot.
 
 ## 6. Power-aware computing · high
 
@@ -189,7 +218,7 @@ Real hardware wake, SSH credentials and live deployment are outstanding.
 ## 7. Checkpointing and recovery · medium–high
 
 - [ ] Preflight an early checkpoint and restore before committing days of work.
-- [ ] Select a compatible backend with `--checkpoint auto` and offer `--require-checkpoint`.
+- [ ] Check executable compatibility beyond the current CPU/GPU choice in `--checkpoint auto` and offer `--require-checkpoint`.
 - [ ] Retain multiple selectable generations and fall back on corruption.
 - [ ] Verify integrity and record kernel, driver and environment compatibility.
 - [ ] Adapt intervals to cost and potential lost work.
@@ -208,11 +237,26 @@ Real hardware wake, SSH credentials and live deployment are outstanding.
   known to be unrestorable. DMTCP 4.1.1 acknowledges `dmtcp_command
   --interval` but keeps the old interval.
 - [ ] Extend filesystem consistency to CRIU.
-- [ ] Wait and retry when a GPU restore needs more free VRAM.
+- [ ] Keep a parked job suspended when VRAM is insufficient. Show the
+  reason in `compute status`, retry transient allocation failures with
+  backoff and surface permanent restore errors. Test cancellation while
+  waiting and successful restoration when memory becomes available.
 - [ ] Verify real CUDA recovery across a guest or host reboot.
 - [ ] Investigate `compute migrate 42 meness`. Move the checkpoint, files and Nix closure and validate CPU features, kernel, PIDs, external resources and GPU compatibility before restoring.
 
-## 8. Automatic resource management · medium–high
+## 8. Automatic resource management · critical safeguards first
+
+- [x] Run jobs in `compute.slice` at idle CPU and I/O priority. Discover
+  other top-level cgroups dynamically, including system services and VMs.
+  Track aggregate external CPU use and the highest external pressure.
+- [x] With automatic management enabled, use 80% / 90% soft and hard RAM
+  limits and favour compute as the OOM victim. Reserve 10% of RAM
+  (512 MiB–8 GiB) and monitored VRAM (512 MiB–2 GiB) by default.
+- [x] Deduct only the unused part of running jobs’ RAM reservations.
+- [x] Checkpoint and stop eligible jobs on memory pressure. Suspending a
+  job in place after a failed or unsupported checkpoint still holds RAM.
+- [x] Average external GPU compute and video activity over five samples.
+  Track the parked job’s footprint when deciding whether it can resume.
 
 - [x] Sample Linux pressure metrics and respond to configured foreground process names.
 - [x] Release supported CUDA contexts into host memory on a GPU pause.
@@ -230,6 +274,80 @@ Real hardware wake, SSH credentials and live deployment are outstanding.
 | Critical temperature | Suspend work |
 
 Implemented `compute mode` choices are `unlimited`, `background`, `quiet`, `idle-only` and `disabled`.
+
+### 8.1. Disk space · critical
+
+- [ ] Detect the backing filesystems for the scheduler spool, worker queue,
+  snapshots, results and Nix store. Set an overridable free-space reserve
+  per filesystem. Count shared mounts once and check both ends of transfers.
+- [ ] Budget staged inputs, missing closures, output growth, checkpoint
+  images, previous generations and changed reflink data. Include concurrent
+  reservations in placement and recheck before accepting transfers.
+- [ ] Monitor free space during execution and collection. Stop new writes
+  before the reserve is exhausted, including when a checkpoint would itself
+  fill the disk. Keep the last good checkpoint and uncollected results.
+- [ ] Test low space at submission, mid-transfer, during checkpoint and
+  during collection. Verify recovery after cleanup without rerunning a job.
+- [ ] Verify storage capacity on auseklis before large runs. The queue
+  shares the root filesystem and the separate data volume was also nearly
+  full at the last check. Recheck free space before moving the queue.
+
+### 8.2. Host RAM for GPU parking and checkpoints · critical
+
+- [ ] Budget host memory for CUDA state and temporary checkpoint allocations
+  alongside ordinary RAM requests. Consider host availability, the worker
+  slice and per-job limits. Use measured footprints where available.
+- [ ] Account for concurrent CPU and GPU jobs without charging already
+  parked allocations twice. Recheck headroom before a dump or release.
+- [ ] Define a safe fallback when parking cannot fit. Report whether the
+  job still holds VRAM. Test simultaneous RAM and VRAM pressure, including
+  a foreground allocation arriving during a checkpoint.
+
+### 8.3. Selective memory reclamation · very high
+
+- [ ] Stop new admissions first. Estimate the shortfall and checkpoint
+  only enough jobs to cover it. Choose by priority, reclaimable memory,
+  checkpoint support, age, cost and available storage.
+- [ ] Confirm memory was released before admitting or resuming more work.
+  Respect manual holds and resume gradually after conditions improve.
+- [ ] Define behaviour for jobs that cannot checkpoint. Test mixed jobs,
+  failed dumps and an OOM kill followed by successful work in the same slot.
+
+### 8.4. CPU responsiveness
+
+- [ ] Compare the fixed background quotas (100%, 50%, 25% while parking)
+  and pause behaviour with gradual adjustments. Yield quickly under load,
+  recover slowly and avoid repeated checkpoints for brief spikes.
+- [ ] Test competing desktop and system service loads, new cgroups appearing
+  at runtime and simultaneous CPU, I/O and memory pressure.
+
+### 8.5. GPU coexistence
+
+- [ ] Distinguish baseline activity, brief spikes and sustained external
+  demand. React to sudden VRAM loss before the next averaged decision.
+- [ ] Handle missing or misleading per-process readings. Test a decoder
+  busy at the device level while individual process counters report zero.
+  Avoid pausing a job solely because of its own utilization.
+- [ ] Validate CUDA parking and video workloads separately. Measure
+  service latency before adding optional health signals or coordinating
+  Ollama model loading. Start with the existing resident model.
+
+### 8.6. Verification
+
+- [x] Cover system-service CPU throttling, simulated GPU contention,
+  parking, resume and guest reboot in VM tests. Cover reservation accounting
+  and short GPU spikes in unit tests. Exercise cleanup, OOM reporting and
+  draining in the SSH VM suite.
+- [x] Demonstrate real CUDA parking and same-boot checkpoint recovery on
+  auseklis using a transient unit.
+- [ ] Compare idle and loaded runs on auseklis. Record compilation time,
+  desktop or game responsiveness, time to release VRAM and resume latency.
+- [ ] On meness, compare Frigate dropped frames, decoder load and Ollama
+  response latency with and without CPU and GPU jobs during camera events.
+  Record peak RAM, VRAM, disk usage and any failed allocations.
+- [ ] Run the actual worker service with its device restrictions through
+  a real GPU reboot and restore. Check for lost or repeated output.
+  Keep these results separate from simulated-driver VM coverage.
 
 ## 9. Notifications and desktop integration · medium
 
