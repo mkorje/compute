@@ -7,6 +7,7 @@
 use std::env;
 use std::error::Error;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 
 use crate::queue;
@@ -23,41 +24,58 @@ fn hex32(s: &str) -> bool {
 }
 
 // rsync's server arguments for the copies in transfer.rs: an upload into a
-// fresh directory, or a download of a job or its working tree.
-fn rsync_allowed(args: &[&str], root: &str) -> bool {
+// fresh directory, or a download of a job or its working tree. Returns
+// whether rsync sends, and the path below ROOT.
+fn rsync_target<'a>(args: &[&'a str], root: &str) -> Option<(bool, &'a str)> {
     let (sender, rest) = match args {
         ["--sender", rest @ ..] => (true, rest),
         rest => (false, rest),
     };
     let [flags, options @ .., ".", path] = rest else {
-        return false;
+        return None;
     };
     // The options the client sets, then the protocol capabilities after "e.".
-    let Some((short, capabilities)) = flags
-        .strip_prefix('-')
-        .and_then(|flags| flags.split_once("e."))
-    else {
-        return false;
-    };
+    let (short, capabilities) = flags.strip_prefix('-')?.split_once("e.")?;
     if short.is_empty()
         || !short.bytes().all(|b| b"ltpr".contains(&b))
         || !capabilities.bytes().all(|b| b.is_ascii_alphabetic())
         || !options
             .iter()
             .all(|option| matches!(*option, "--safe-links" | "--fsync"))
+        // A receiver keeps symlinks that point out of the upload otherwise.
+        || (!sender && !options.contains(&"--safe-links"))
     {
-        return false;
+        return None;
     }
-    let Some(relative) = path.strip_prefix(root).and_then(|p| p.strip_prefix('/')) else {
-        return false;
-    };
-    if sender {
+    let relative = path.strip_prefix(root)?.strip_prefix('/')?;
+    let valid = if sender {
         let id = relative.strip_suffix('/').unwrap_or_default();
-        let id = id.strip_suffix("/work").unwrap_or(id);
-        queue::is_id(id)
+        queue::is_id(id.strip_suffix("/work").unwrap_or(id))
     } else {
         relative.strip_prefix(".upload-").is_some_and(hex32)
+    };
+    valid.then_some((sender, relative))
+}
+
+// rsync follows a symlink given as its source, and a job can replace its own
+// working tree with one. Before a worker publishes a result, it kills the
+// job's whole cgroup, and results are collected only after publication, so
+// nothing can swap a checked directory before rsync opens it.
+fn on_disk(root: &Path, sender: bool, relative: &str) -> bool {
+    let mut path = root.to_path_buf();
+    if !sender {
+        // Uploads go to a new directory.
+        return path.join(relative).symlink_metadata().is_err();
     }
+    relative.trim_end_matches('/').split('/').all(|part| {
+        path.push(part);
+        path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+    })
+}
+
+fn rsync_allowed(args: &[&str], root: &str) -> bool {
+    rsync_target(args, root)
+        .is_some_and(|(sender, relative)| on_disk(Path::new(root), sender, relative))
 }
 
 /// Run the command a scheduler (ROLE worker) or client (ROLE scheduler)
@@ -110,7 +128,7 @@ mod tests {
     fn rsync_reaches_only_uploads_and_results() {
         let root = queue::DEFAULT_ROOT;
         let upload = format!("{root}/.upload-{}", "a".repeat(32));
-        let allowed = |line: &str| rsync_allowed(&words(line), root);
+        let allowed = |line: &str| rsync_target(&words(line), root).is_some();
         assert!(allowed(&format!(
             "-ltpre.iLsfxCIvu --safe-links --fsync . {upload}"
         )));
@@ -120,27 +138,63 @@ mod tests {
         assert!(allowed(&format!(
             "--sender -ltpre.iLsfxCIvu --safe-links . {root}/{ID}/work/"
         )));
-        // Writing anywhere but a fresh upload.
+        // Writing anywhere but a fresh upload, or keeping unsafe symlinks.
         assert!(!allowed(&format!(
             "-ltpre.iLsfxCIvu --safe-links . {root}/{ID}/"
         )));
         assert!(!allowed(&format!(
-            "-ltpre.iLsfxCIvu . {root}/.upload-x/../{ID}"
+            "-ltpre.iLsfxCIvu --safe-links . {root}/.upload-x/../{ID}"
         )));
+        assert!(!allowed(&format!("-ltpre.iLsfxCIvu --fsync . {upload}")));
         // Reading outside the queue's jobs.
         assert!(!allowed("--sender -ltpre.iLsfxCIvu . /etc/"));
         assert!(!allowed(&format!("--sender -ltpre.iLsfxCIvu . {root}/../")));
         assert!(!allowed(&format!(
             "--sender -ltpre.iLsfxCIvu . {root}/{ID}/../"
         )));
-        // Options that write elsewhere or delete.
+        // Options that write elsewhere, delete or follow links.
         assert!(!allowed(&format!(
-            "-ltpre.iLsfxCIvu --temp-dir=/tmp . {upload}"
+            "-ltpre.iLsfxCIvu --safe-links --temp-dir=/tmp . {upload}"
         )));
         assert!(!allowed(&format!(
-            "-ltpre.iLsfxCIvu --remove-source-files . {upload}"
+            "-ltpre.iLsfxCIvu --safe-links --remove-source-files . {upload}"
         )));
-        assert!(!allowed(&format!("-ltpTre.iLsfxCIvu . {upload}")));
-        assert!(!allowed(&format!("-ltpre.iLsfxCIvu . {upload} {upload}")));
+        assert!(!allowed(&format!(
+            "-ltpTre.iLsfxCIvu --safe-links . {upload}"
+        )));
+        assert!(!allowed(&format!(
+            "--sender -Lltpre.iLsfxCIvu . {root}/{ID}/"
+        )));
+        assert!(!allowed(&format!(
+            "-ltpre.iLsfxCIvu --safe-links . {upload} {upload}"
+        )));
+    }
+
+    #[test]
+    fn rsync_never_follows_a_planted_symlink() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("compute-gate-{}", std::process::id()));
+        let job = root.join(ID);
+        std::fs::create_dir_all(job.join("work")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        let checks = [
+            on_disk(&root, true, &format!("{ID}/")),
+            on_disk(&root, true, &format!("{ID}/work/")),
+            on_disk(&root, false, &format!(".upload-{}", "a".repeat(32))),
+        ];
+        std::fs::remove_dir(job.join("work")).unwrap();
+        symlink(root.join("elsewhere"), job.join("work")).unwrap();
+        symlink(
+            root.join("elsewhere"),
+            root.join(format!(".upload-{}", "b".repeat(32))),
+        )
+        .unwrap();
+        let planted = [
+            on_disk(&root, true, &format!("{ID}/work/")),
+            on_disk(&root, false, &format!(".upload-{}", "b".repeat(32))),
+        ];
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(checks, [true; 3]);
+        assert_eq!(planted, [false; 2]);
     }
 }

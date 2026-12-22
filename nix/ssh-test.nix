@@ -300,6 +300,15 @@ pkgs.testers.runNixOSTest {
         worker1.fail(f"{dispatch} worker2 true < /dev/null")
         worker1.fail(f"{dispatch} worker2 rsync --server --sender -ltpre.iLsfxCIvu . /etc/ < /dev/null")
         worker1.succeed(f"{dispatch} worker2 compute worker load < /dev/null")
+        # A job can replace its own working tree with a symlink.
+        fetch = f"runuser -u compute-scheduler -- rsync -e 'ssh -F /etc/compute/ssh_config' -rltp --safe-links worker2:{queue}/{job}/work/"
+        worker1.succeed(f"{fetch} /tmp/fetched")
+        worker2.succeed(
+            f"mv {queue}/{job}/work {queue}/{job}/kept",
+            f"runuser -u compute-worker -- ln -s /etc {queue}/{job}/work",
+        )
+        worker1.fail(f"{fetch} /tmp/followed")
+        worker2.succeed(f"rm {queue}/{job}/work", f"mv {queue}/{job}/kept {queue}/{job}/work")
 
     with subtest("a missing dispatch key is generated once"):
         worker1.succeed("rm /run/dispatch-key", "systemctl restart compute-dispatch-keygen.service")
