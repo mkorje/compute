@@ -46,7 +46,7 @@ services.compute.scheduler = {
     desktop = {
       hostName = "desktop.local";
       publicKey = desktopHostKey;
-      wakeFile = "/run/secrets/wake-desktop";
+      wake = { mac = "02:00:00:00:00:02"; broadcast = "192.168.1.255"; };
     };
   };
 };
@@ -61,8 +61,8 @@ and its mode 0400. Keep it outside the store on persistent storage, in a
 directory that account can traverse. Authorize the public half from
 `identityFile.pub` on each worker. The module writes a dedicated SSH config for its probes,
 management, rsync and Nix transfers. It never needs a forwarded client agent.
-For an optional wake target, put the Ethernet MAC and IPv4 broadcast address
-on one line in wakeFile, e.g. `02:00:00:00:00:02 192.168.1.255`.
+For an optional wake target, set `wake` to the worker's Ethernet MAC and the
+IPv4 broadcast address of its network. The scheduler must share that network.
 
 On each client, choose an SSH alias for the scheduler. Home Manager installs
 the CLI and sets `COMPUTE_SCHEDULER`. Configure SSH independently, including

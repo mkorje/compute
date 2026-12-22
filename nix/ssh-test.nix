@@ -47,11 +47,13 @@ pkgs.testers.runNixOSTest {
           };
           worker2 = {
             publicKey = keys.snakeOilEd25519PublicKey;
-            wakeFile = "/etc/test-wake";
+            wake = {
+              mac = "02:00:00:00:00:02";
+              broadcast = "255.255.255.255";
+            };
           };
         };
       };
-      environment.etc.test-wake.text = "02:00:00:00:00:02 255.255.255.255";
       systemd.tmpfiles.rules = [
         "C /run/dispatch-key 0644 root - - ${keys.snakeOilEd25519PrivateKey}"
       ];

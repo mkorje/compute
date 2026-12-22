@@ -56,10 +56,25 @@ in
                 type = types.singleLineStr;
                 description = "Pinned SSH server public key.";
               };
-              wakeFile = mkOption {
-                type = types.nullOr types.str;
+              wake = mkOption {
                 default = null;
-                description = "Runtime file containing the MAC and broadcast address separated by a space.";
+                description = "Optional Wake-on-LAN target for this worker.";
+                type = types.nullOr (
+                  types.submodule {
+                    options = {
+                      mac = mkOption {
+                        type = types.strMatching "([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}";
+                        example = "02:00:00:00:00:02";
+                        description = "Ethernet MAC address of the worker's network card.";
+                      };
+                      broadcast = mkOption {
+                        type = types.strMatching "([0-9]{1,3}\\.){3}[0-9]{1,3}";
+                        example = "192.168.1.255";
+                        description = "IPv4 broadcast address of the worker's network.";
+                      };
+                    };
+                  }
+                );
               };
             };
           }
@@ -129,9 +144,9 @@ in
         ''
       ) names;
     }
-    // lib.mapAttrs' (n: w: lib.nameValuePair "compute/wake/${n}" { source = w.wakeFile; }) (
-      lib.filterAttrs (_: w: w.wakeFile != null) cfg.workers
-    );
+    // lib.mapAttrs' (
+      n: w: lib.nameValuePair "compute/wake/${n}" { text = "${w.wake.mac} ${w.wake.broadcast}\n"; }
+    ) (lib.filterAttrs (_: w: w.wake != null) cfg.workers);
     systemd.timers.compute-dispatch = {
       wantedBy = [ "timers.target" ];
       timerConfig = {
