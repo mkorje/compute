@@ -145,6 +145,14 @@ in
         description = "Seconds of continuous quiet before automatic resume.";
       };
     };
+    worker.storage.backend = mkOption {
+      type = types.enum [
+        "reflink"
+        "btrfs"
+      ];
+      default = "reflink";
+      description = "Working tree backend for paired DMTCP jobs. Btrfs requires user_subvol_rm_allowed on the queue filesystem.";
+    };
     storage.reserveMiB = mkOption {
       type = types.nullOr types.ints.unsigned;
       default = null;
@@ -230,6 +238,7 @@ in
     ];
     environment.etc = {
       "compute/capacity".text = ''
+        diskBackend=${if cfg.worker.snapshotWork then cfg.worker.storage.backend else "reflink"}
         diskReserve=${if cfg.storage.reserveMiB == null then "auto" else toString cfg.storage.reserveMiB}
         vramReserve=${
           if policy.gpu.reserveMiB != null then

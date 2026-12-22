@@ -72,6 +72,7 @@ pkgs.testers.runNixOSTest {
       fileSystems."/var/lib/compute-queue" = {
         device = "/dev/vdb";
         fsType = "btrfs";
+        options = [ "user_subvol_rm_allowed" ];
         autoFormat = true;
       };
     };
@@ -87,6 +88,7 @@ pkgs.testers.runNixOSTest {
       worker.createUser = false;
       worker.user = "tester";
       worker.snapshotWork = true;
+      worker.storage.backend = "btrfs";
       worker.readablePaths = [
         "/srv/shared"
         "/missing"
@@ -125,6 +127,8 @@ pkgs.testers.runNixOSTest {
     def stopped_cleanly(unit):
         # A failed ExecStop leaves Result=exit-code even though the unit stops.
         result = worker.succeed(f"systemctl show -P Result {unit}").strip()
+        if result != "success":
+            print(worker.execute(f"cat {job}/log")[1])
         t.assertEqual(result, "success", worker.succeed(f"journalctl -o cat -u {unit}"))
 
 
@@ -145,6 +149,8 @@ pkgs.testers.runNixOSTest {
         numbers = f"{job}/work/numbers"
         worker.wait_for_unit("compute-queue.service")
         worker.wait_until_succeeds(f"test -L {task}/current", timeout=60)
+        worker.succeed(f"test $(stat -c %i {job}/work) = 256", f"test $(stat -c %i {task}/current/work) = 256")
+        worker.fail(f"touch {task}/current/work/forged")
         count = wait_for_lines(20)
         as_tester(f"compute worker checkpoint {job_id}")
         worker.wait_until_succeeds(f"grep -q 'manual checkpoint complete' {job}/log", timeout=60)
@@ -223,6 +229,10 @@ pkgs.testers.runNixOSTest {
         t.assertIn(f"{job_id}  completed", worker.succeed("runuser -u tester -- compute worker status"))
         worker.succeed(f"test ! -e {job}/roots", f"test ! -e {task}/roots")
         worker.fail(f"grep -q 'not protected' {job}/log")
+
+    with subtest("cleanup removes native snapshots and rollback trees"):
+        as_tester(f"compute worker clean {job_id}")
+        worker.fail(f"test -e {job}")
 
     with subtest("queued store paths survive garbage collection until the job ends"):
         payload = worker.succeed("echo hello > /tmp/payload && nix-store --add /tmp/payload").strip()

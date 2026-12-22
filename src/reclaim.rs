@@ -64,7 +64,7 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
         for name in copies {
             let path = dir.join(name);
             if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                fs::remove_dir_all(path)?;
+                crate::btrfs::remove(&path)?;
             }
         }
         if crate::storage::available(root)? > 0 {

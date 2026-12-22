@@ -20,9 +20,12 @@ fn sync_tree(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-fn clone_tree(source: &Path, target: &Path) -> io::Result<()> {
+fn clone_tree(source: &Path, target: &Path, readonly: bool) -> io::Result<()> {
     if target.try_exists()? {
-        fs::remove_dir_all(target)?;
+        crate::btrfs::remove(target)?;
+    }
+    if crate::btrfs::native(source)? {
+        return crate::btrfs::snapshot(source, target, readonly);
     }
     let status = Command::new("cp")
         .args(["-a", "--reflink=always", "--"])
@@ -115,12 +118,12 @@ impl Snapshots {
         };
         let slot = self.dir.join(next);
         if slot.try_exists()? {
-            fs::remove_dir_all(&slot)?;
+            crate::btrfs::remove(&slot)?;
         }
         fs::create_dir(&slot)?;
         let image = single_image(&self.dir)?;
         fs::hard_link(&image, slot.join("image.dmtcp"))?;
-        clone_tree(&self.work, &slot.join("work"))?;
+        clone_tree(&self.work, &slot.join("work"), true)?;
         sync_tree(&slot)?;
         let link = self.dir.join("next");
         if link.is_symlink() {
@@ -135,11 +138,11 @@ impl Snapshots {
         let current = self.dir.join("current");
         let image = single_image(&current)?;
         let restored = self.dir.join("restored");
-        clone_tree(&current.join("work"), &restored)?;
+        clone_tree(&current.join("work"), &restored, false)?;
         let previous = self.dir.join("interrupted");
         if self.work.try_exists()? {
             if previous.try_exists()? {
-                fs::remove_dir_all(&previous)?;
+                crate::btrfs::remove(&previous)?;
             }
             fs::rename(&self.work, previous)?;
         }

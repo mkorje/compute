@@ -1,3 +1,4 @@
+mod btrfs;
 mod caps;
 mod client;
 mod criu;

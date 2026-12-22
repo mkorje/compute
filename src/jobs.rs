@@ -323,7 +323,7 @@ pub fn clean(age: &str) -> Result<()> {
             if lock.try_lock().is_err() {
                 continue;
             }
-            fs::remove_dir_all(&d)?;
+            crate::btrfs::remove(&d)?;
             println!("{id}");
         }
     }
@@ -356,7 +356,7 @@ pub fn remove(id: &str) -> Result<()> {
     if d.join("delivery").exists() && !d.join("collected").exists() {
         return Err("the scheduler has not collected this job".into());
     }
-    fs::remove_dir_all(&d)?;
+    crate::btrfs::remove(&d)?;
     Ok(())
 }
 

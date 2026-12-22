@@ -290,10 +290,14 @@ pub fn store(
     {
         old.lock()?;
         if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+            crate::btrfs::remove(&dir)?;
         }
     }
     fs::create_dir(&dir)?;
+    let native = route.is_none()
+        && job.interval != 0
+        && !job.criu
+        && crate::resources::policy("diskBackend").as_deref() == Some("btrfs");
     if let Some(token) = upload {
         if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid upload token".into());
@@ -302,7 +306,13 @@ pub fn store(
         if !source.symlink_metadata()?.is_dir() {
             return Err("missing upload directory".into());
         }
-        fs::rename(source, dir.join("work"))?;
+        if native {
+            crate::btrfs::create(&dir.join("work"), Some(&source))?;
+        } else {
+            fs::rename(source, dir.join("work"))?;
+        }
+    } else if native {
+        crate::btrfs::create(&dir.join("work"), None)?;
     } else {
         fs::create_dir(dir.join("work"))?;
     }

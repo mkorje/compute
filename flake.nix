@@ -74,6 +74,7 @@
           nativeBuildInputs = [ pkgs.makeWrapper ];
           postInstall = ''
             wrapProgram $out/bin/compute \
+              --set COMPUTE_BTRFS ${pkgs.btrfs-progs}/bin/btrfs \
               --set COMPUTE_DMTCP_PLUGIN ${snapshotPlugin} \
               --set COMPUTE_CUDA_HELPER ${cudaHelper} \
               --prefix PATH : ${
