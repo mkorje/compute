@@ -35,7 +35,10 @@ services.compute.worker = {
 Supply public keys as single lines without trailing newlines. The worker
 accepts the scheduler's login key. Its SSH server identity is a separate key.
 sshd ignores `~/.ssh/authorized_keys` for the `compute-worker` and
-`compute-scheduler` accounts, so only these options grant a login.
+`compute-scheduler` accounts, so only these options grant a login. Neither
+key opens a shell. Each runs only the compute commands its peer needs,
+rsync limited to uploads and job results, and the Nix daemon for closure
+transfers.
 On the scheduler, add:
 
 ```nix

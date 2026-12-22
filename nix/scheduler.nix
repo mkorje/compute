@@ -110,7 +110,11 @@ in
       createHome = true;
       homeMode = "0700";
       shell = pkgs.bashInteractive;
-      openssh.authorizedKeys.keys = map (k: "restrict ${k}") cfg.authorizedKeys;
+      # Client keys submit and manage jobs and transfer files, nothing else.
+      openssh.authorizedKeys.keys = map (
+        k:
+        ''restrict,command="${lib.getExe' config.services.compute.package "compute"} ssh-gate scheduler" ${k}''
+      ) cfg.authorizedKeys;
     };
     # Only the module's keys open this account. Commands run over SSH can
     # write to its home, where sshd would otherwise also look for keys.

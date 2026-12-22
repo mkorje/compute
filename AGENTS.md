@@ -16,6 +16,9 @@ practical and ordinary commands such as `compute status` over SSH.
 
 - src/roots.rs registers indirect GC roots in job directories through
   nix-store and the daemon. Declared job services need Nix on PATH.
+- src/gate.rs is the forced command for client and dispatch keys. It runs
+  only the compute verbs, rsync server paths and nix-daemon --stdio that
+  the peer uses, without a shell. Extend it with any new remote command.
 - src/client.rs and transfer.rs handle client SSH and rsync.
   Preserve argument boundaries. Submission uses a length-prefixed payload.
   Clients use COMPUTE_SCHEDULER only. src/select.rs probes the scheduler inventory.

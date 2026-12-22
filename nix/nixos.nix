@@ -313,7 +313,10 @@ in
     users.groups.${queueUser} = lib.mkIf (hasQueue && cfg.worker.createUser) { };
     users.users.${queueUser} = lib.mkIf hasQueue (
       {
-        openssh.authorizedKeys.keys = map (k: "restrict ${k}") cfg.worker.authorizedKeys;
+        # The scheduler's key runs only queue commands, rsync and the Nix daemon.
+        openssh.authorizedKeys.keys = map (
+          k: ''restrict,command="${lib.getExe' cfg.package "compute"} ssh-gate worker" ${k}''
+        ) cfg.worker.authorizedKeys;
       }
       // lib.optionalAttrs cfg.worker.createUser {
         isSystemUser = true;

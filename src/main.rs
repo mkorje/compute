@@ -1,6 +1,7 @@
 mod caps;
 mod client;
 mod criu;
+mod gate;
 mod jobs;
 mod landlock;
 mod nix;
@@ -84,6 +85,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     if first.is_empty() || first == "--help" || first == "-h" {
         println!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "ssh-gate" {
+        let role = args.next().ok_or(HELP)?;
+        gate::serve(role.to_str().ok_or(HELP)?)?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "checkpoint-active" {

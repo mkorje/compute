@@ -291,6 +291,16 @@ pkgs.testers.runNixOSTest {
         alice(f"compute fetch {job} recovered")
         t.assertEqual("once", alice("cat recovered/runs").strip())
 
+    with subtest("SSH keys run only the commands compute needs"):
+        for command in ["true", "sh -c id", "compute worker status",
+                        "rsync --server --sender -ltpre.iLsfxCIvu . /etc/"]:
+            client.fail(f"su -l alice -c {shlex.quote('ssh -T worker1 ' + command)} < /dev/null")
+        client.fail("su -l alice -c 'rsync worker1:/etc/hostname /tmp/stolen' < /dev/null")
+        dispatch = "runuser -u compute-scheduler -- ssh -F /etc/compute/ssh_config"
+        worker1.fail(f"{dispatch} worker2 true < /dev/null")
+        worker1.fail(f"{dispatch} worker2 rsync --server --sender -ltpre.iLsfxCIvu . /etc/ < /dev/null")
+        worker1.succeed(f"{dispatch} worker2 compute worker load < /dev/null")
+
     with subtest("a missing dispatch key is generated once"):
         worker1.succeed("rm /run/dispatch-key", "systemctl restart compute-dispatch-keygen.service")
         t.assertEqual("compute-scheduler 400", worker1.succeed(key_owner).strip())
