@@ -26,11 +26,12 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Return a worker that compute woke to sleep, unless someone used it | §6 |
-| 2 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 3 | Arrays and dependencies | §4 |
-| 4 | Avoid repeated input transfers | §5, storage step 9 |
-| 5 | Preflight checkpoints and keep several generations | §7 |
+| 1 | Run CUDA jobs through the deployed keeper on auseklis, then restore one after a real reboot | §8.6 |
+| 2 | Return a worker that compute woke to sleep, unless someone used it | §6 |
+| 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
+| 4 | Arrays and dependencies | §4 |
+| 5 | Avoid repeated input transfers | §5, storage step 9 |
+| 6 | Preflight checkpoints and keep several generations | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
 between them. The scheduler withdraws unstarted jobs and the worker now
@@ -506,6 +507,9 @@ including when both roles share a filesystem.
 - [ ] On meness, compare Frigate dropped frames, decoder load and Ollama
   response latency with and without CPU and GPU jobs during camera events.
   Record peak RAM, VRAM, disk usage and any failed allocations.
+- [ ] Repeat the CUDA experiment's compute arm and `pause --gpu` on
+  auseklis with the deployed worker, now that compute-keeper's warden runs
+  the CUDA helper and restores into a time namespace.
 - [ ] Run the actual worker service with its device restrictions through
   a real GPU reboot and restore. Check for lost or repeated output.
   Keep these results separate from simulated-driver VM coverage.
