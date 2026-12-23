@@ -150,6 +150,14 @@ pkgs.testers.runNixOSTest {
         return worker.succeed(f"readlink {task}/current && stat -L -c %i {task}/current/*.dmtcp")
 
 
+    # A restored DMTCP process shows only its program's name, such as
+    # [DMTCP:python3.1], so look for the job's processes in its cgroup.
+    job_running = (
+        "grep -qs . /sys/fs/cgroup$(systemctl show -P ControlGroup compute-queue.service)"
+        "/workload/cgroup.procs"
+    )
+
+
     def as_tester(command):
         return worker.succeed(f"runuser -u tester -- {command}")
 
@@ -249,6 +257,7 @@ pkgs.testers.runNixOSTest {
     with subtest("a dump that runs out of space resumes from the last complete pair"):
         group = "/run/compute-quota/group"
         filler = f"{queue}/filler"
+        worker.succeed(job_running)
         # The dump must still be writing when the quota fills, so try again
         # if it finished first.
         for attempt in range(3):
@@ -267,7 +276,7 @@ pkgs.testers.runNixOSTest {
             )
             try:
                 # A job that finished its dump stays suspended in memory instead.
-                worker.wait_until_fails("pgrep -u tester -f ${queued}", timeout=15)
+                worker.wait_until_fails(job_running, timeout=15)
                 break
             except Exception:
                 worker.succeed(f"rm -f {filler} {filler}2", f"btrfs filesystem sync {queue}")
@@ -277,7 +286,7 @@ pkgs.testers.runNixOSTest {
         count = lines()
         # The job waits for room, and its drain neither exits nor fails it.
         worker.sleep(3)
-        worker.fail("pgrep -u tester -f ${queued}")
+        worker.fail(job_running)
         worker.succeed("systemctl is-active compute-queue.service", f"test ! -e {job}/result")
         worker.succeed(f"rm -f {filler} {filler}2", f"btrfs filesystem sync {queue}")
         # If a process other than the job's first ended, the others wait
@@ -304,7 +313,7 @@ pkgs.testers.runNixOSTest {
     with subtest("pausing checkpoints and stops the job, also across a reboot"):
         as_tester("compute worker pause")
         worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {job}/log", timeout=90)
-        worker.fail("pgrep -u tester -f ${queued}")
+        worker.fail(job_running)
         t.assertIn(f"{job_id}  paused", as_tester("compute worker status"))
         count = lines()
         worker.succeed(f"echo stale >> {numbers}", f"touch {job}/work/extra2")
@@ -312,7 +321,7 @@ pkgs.testers.runNixOSTest {
         worker.start()
         worker.wait_for_unit("compute-queue.service")
         worker.sleep(3)
-        worker.fail("pgrep -u tester -f ${queued}")
+        worker.fail(job_running)
         as_tester("compute worker resume")
         worker.wait_until_succeeds(f"test -e {task}/interrupted/extra2", timeout=60)
         count = wait_for_lines(count + 20)
