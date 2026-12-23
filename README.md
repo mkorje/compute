@@ -605,8 +605,10 @@ compute fetch "$id" ./results
 
 The transfer includes hidden files and executable
 permissions. Use a directory containing only what you intend to send. Rsync
-skips links that point outside the tree. A failed transfer can leave a partial
-`.upload-*` directory on the worker or an incomplete local destination.
+skips links that point outside the tree. A failed fetch removes its partial
+destination, so the same command can run again. A failed upload within one
+host removes its partial copy. One abandoned across SSH stays as an
+`.upload-*` directory until its host reclaims it a day later.
 The worker queues a job only after rsync succeeds. Fetch copies the entire
 collected working tree, including inputs. `compute fetch --clean ID DIR`
 then runs `compute clean ID`. The files are synced first, so a failed

@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
 #[test]
@@ -78,17 +79,29 @@ fn queue_preserves_arguments_and_never_replays_finished_or_interrupted_commands(
     assert!(submission.status.success());
     let id = String::from_utf8(submission.stdout).unwrap();
     assert!(compute().arg("queue-drain").status().unwrap().success());
-    let output = root.join("results");
-    let fetch = || {
+    let fetch = |output: &std::path::Path| {
         compute()
             .args(["worker", "fetch", id.trim()])
-            .arg(&output)
+            .arg(output)
             .output()
             .unwrap()
             .status
     };
-    assert!(fetch().success());
+    let output = root.join("results");
+    assert!(fetch(&output).success());
     assert_eq!(fs::read(output.join("output")).unwrap(), b"abc");
-    assert!(!fetch().success());
+    // An existing destination is refused and left alone.
+    assert!(!fetch(&output).success());
+    assert!(output.join("output").exists());
+    // A failed copy removes its partial destination.
+    let secret = root.join(id.trim()).join("work/unreadable");
+    fs::write(&secret, "x").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    let partial = root.join("partial");
+    if fs::read(&secret).is_err() {
+        assert!(!fetch(&partial).success());
+        assert!(!partial.exists());
+    }
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
     fs::remove_dir_all(root).unwrap();
 }

@@ -98,7 +98,13 @@ pub fn stage(root: &str, host: Option<&OsStr>, input: &Path) -> Result<String> {
     } else {
         None
     };
-    copy(&source, &dest, host.is_none().then(queue::root).as_deref())?;
+    if let Err(err) = copy(&source, &dest, host.is_none().then(queue::root).as_deref()) {
+        // A remote host reclaims an abandoned upload after a day.
+        if host.is_none() && Path::new(&dest).symlink_metadata().is_ok() {
+            crate::btrfs::remove(Path::new(&dest))?;
+        }
+        return Err(err);
+    }
     Ok(token)
 }
 
@@ -120,14 +126,24 @@ pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path) -> Result<()> {
     fs::create_dir(destination)?;
     let dest = destination.canonicalize()?;
     if host.is_none() && dest.starts_with(queue::root().join(id).join("work")) {
+        fs::remove_dir(&dest)?;
         return Err("destination is inside the source directory".into());
     }
-    let bytes = match host {
-        Some(alias) => crate::storage::remote(alias.to_str().ok_or("invalid alias")?, false, id)?,
-        None => crate::jobs::size(Path::new(&source)),
-    };
-    crate::storage::check(&dest, bytes)?;
-    copy(&source, dest.as_os_str(), Some(&dest))
+    let copied = (|| {
+        let bytes = match host {
+            Some(alias) => {
+                crate::storage::remote(alias.to_str().ok_or("invalid alias")?, false, id)?
+            }
+            None => crate::jobs::size(Path::new(&source)),
+        };
+        crate::storage::check(&dest, bytes)?;
+        copy(&source, dest.as_os_str(), Some(&dest))
+    })();
+    // Leave no partial tree behind, so the same command can run again.
+    if copied.is_err() {
+        fs::remove_dir_all(&dest)?;
+    }
+    copied
 }
 
 pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
