@@ -231,13 +231,26 @@ Include space for checkpoint helpers and file cache. A job that exceeds the
 limit is killed at once, with no swapping first. `wait` returns 137 and its
 result reads `failed (out of memory at the 16 GiB limit)`. Running queue-drain
 manually outside the delegated service only checks RAM at admission.
-Set `services.compute.worker.parallelism = 2;` for two CPU workers (default
-one). Jobs with both `--cpus` and `--memory` can overlap when they fit.
-The scheduler assigns disjoint logical CPUs. Available memory already
-excludes what running jobs hold, so it subtracts only the unused rest of
-their requests. Jobs omitting either request
-run exclusively. Each slot owns its own service, cgroup and checkpoint
-runtime. A shared lock protects admission. A job lock protects execution.
+A worker runs as many CPU jobs at once as fit, up to
+`services.compute.worker.maxJobs` (default 16). Jobs with both `--cpus` and
+`--memory` can overlap. The worker assigns disjoint logical CPUs. Available
+memory already excludes what running jobs hold, so it subtracts only the
+unused rest of their requests. Jobs omitting either request run
+exclusively. Each running job has its own service, with its own private
+`/tmp`, network namespace, cgroup and checkpoint runtime, so concurrent
+jobs cannot reach each other's temporary files or coordinators. Idle slots
+check the queue at most every five seconds. A shared lock protects
+admission. A job lock protects execution. The old `parallelism` option is
+an alias for `maxJobs`.
+
+With `worker.automatic.enable`, the first CPU job and the GPU job start
+whenever they fit. A further CPU job starts only when its CPUs fit beside
+the CPUs that work outside compute has recently used and a reserve of
+`worker.automatic.reserveCpuPercent` (default 10) of all cores, rounded to
+whole cores. None start while the monitor throttles compute, and starts
+are at least five seconds apart. Outside use counts at once when it rises
+and fades over about half a minute, so a brief lull starts nothing. Running
+jobs are never stopped to make room. Pressure handling still pauses them.
 
 Enabling worker.gpu.enable adds a dedicated service allowed to use NVIDIA device
 zero. CPU services cannot open GPU devices. Only one queued GPU job runs

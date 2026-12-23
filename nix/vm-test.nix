@@ -102,6 +102,8 @@ pkgs.testers.runNixOSTest {
     ];
     services.compute = {
       worker.enable = true;
+      # Planned stops target the first slot.
+      worker.maxJobs = 1;
       worker.createUser = false;
       worker.user = "tester";
       worker.snapshotWork = true;

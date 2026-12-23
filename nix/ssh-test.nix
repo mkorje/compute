@@ -70,8 +70,9 @@ pkgs.testers.runNixOSTest {
       virtualisation.cores = 1;
     };
     worker2 = pkgs.lib.recursiveUpdate worker {
-      services.compute.worker.parallelism = 2;
-      virtualisation.cores = 2;
+      services.compute.worker.maxJobs = 2;
+      # Further jobs need room beside the guest's own activity.
+      virtualisation.cores = 4;
       virtualisation.additionalPaths = [ refuseClean ];
     };
     client = {
@@ -235,13 +236,13 @@ pkgs.testers.runNixOSTest {
 
     with subtest("requests filter workers before ranking"):
         nodes = alice("compute nodes")
-        t.assertIn("worker2 online 2", nodes)
+        t.assertIn("worker2 online 4", nodes)
         t.assertIn("x86_64 disabled", nodes)
         records = [json.loads(line) for line in alice("compute nodes --json").splitlines()]
         record = next(r for r in records if r["host"] == "worker2")
         t.assertEqual(record["state"], "online")
         t.assertEqual(record["running"], 0)
-        t.assertEqual((record["cpus"], record["free_cpus"]), (2, 2))
+        t.assertEqual((record["cpus"], record["free_cpus"]), (4, 4))
         t.assertGreater(record["free_memory_bytes"], 0)
         selected = alice("compute submit --cpus 2 --memory 64M --no-checkpoint -- sleep 10").strip()
         t.assertTrue(selected.startswith("q-"), selected)
@@ -281,7 +282,7 @@ pkgs.testers.runNixOSTest {
         worker1.succeed(f"test -e {queue}/paused", f"test ! -e {central}/paused")
         t.assertIn("worker1 paused", alice("compute nodes"))
         hold = "sh -c 'while ! test -e finish; do sleep 1; done'"
-        first = alice(f"compute submit --cpus 2 --memory 32M --no-checkpoint -- {hold}").strip()
+        first = alice(f"compute submit --cpus 4 --memory 32M --no-checkpoint -- {hold}").strip()
         worker2.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=45)
         moved = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- echo moved").strip()
         worker2.wait_until_succeeds(f"test -e {queue}/pending/{moved}", timeout=45)
@@ -311,7 +312,7 @@ pkgs.testers.runNixOSTest {
             f"sed 's|command=\"[^\"]*\"|command=\"${refuseClean}\"|' /root/keys > {keys}",
         )
         alice("compute pause --host worker1")
-        first = alice(f"compute submit --cpus 2 --memory 32M --no-checkpoint -- {hold}").strip()
+        first = alice(f"compute submit --cpus 4 --memory 32M --no-checkpoint -- {hold}").strip()
         worker2.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=45)
         back = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- echo back").strip()
         worker2.wait_until_succeeds(f"test -e {queue}/pending/{back}", timeout=45)
@@ -329,7 +330,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a job one worker cannot start runs on another"):
         alice("compute pause --host worker1")
-        first = alice(f"compute submit --cpus 2 --memory 32M --no-checkpoint -- {hold}").strip()
+        first = alice(f"compute submit --cpus 4 --memory 32M --no-checkpoint -- {hold}").strip()
         worker2.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=45)
         stuck = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- echo ran").strip()
         worker2.wait_until_succeeds(f"test -e {queue}/pending/{stuck}", timeout=45)

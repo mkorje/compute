@@ -37,6 +37,7 @@ impl Load {
         let mut disk = None;
         let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
             (None, None, None, false);
+        let mut withheld = 0;
         let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
         for field in line.split_whitespace() {
             match field.split_once('=')? {
@@ -51,6 +52,7 @@ impl Load {
                 ("draining", value) => draining = value == "1",
                 ("running", value) => running = value.parse().ok(),
                 ("free_cpus", value) => free_cpus = value.parse().ok(),
+                ("withheld_cpus", value) => withheld = value.parse().ok()?,
                 ("free_memory", value) => free_memory = value.parse().ok(),
                 ("gpu_running", value) => gpu_running = value == "1",
                 ("arch", v) => arch = v.into(),
@@ -77,6 +79,7 @@ impl Load {
             free: (|| {
                 Some(Capacity {
                     cpus: free_cpus?,
+                    withheld,
                     memory: free_memory?,
                     disk: disk?,
                     running: running?,
@@ -199,7 +202,7 @@ pub fn report() -> Result<()> {
         vram
     };
     println!(
-        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={}",
+        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={}",
         // Older schedulers skip a draining worker as paused.
         u8::from(paused || draining),
         u8::from(draining),
@@ -210,6 +213,7 @@ pub fn report() -> Result<()> {
         free.cpus,
         free.memory,
         u8::from(free.gpu),
+        free.withheld,
     );
     Ok(())
 }
@@ -293,7 +297,7 @@ pub fn nodes(hosts: &[String], json: bool) -> Result<()> {
                 r#"{{"host":{},"state":"{state}","cpus":{},"free_cpus":{},"load":{},"memory_bytes":{},"free_memory_bytes":{},"vram_bytes":{},"gpu_running":{},"criu":{},"running":{},"queued":{queued},"arch":{},"accelerator":{},"kernel":{},"disk_bytes":{}}}"#,
                 quote(&host),
                 l.cpus,
-                number(free.map(|f| f.cpus as u64)),
+                number(free.map(|f| f.room(false) as u64)),
                 l.load,
                 l.memory,
                 number(free.map(|f| f.memory)),
@@ -313,7 +317,7 @@ pub fn nodes(hosts: &[String], json: bool) -> Result<()> {
         println!(
             "{host} {state} {} {} {} {} {} {} {} {} {queued} {} {} {} {}",
             l.cpus,
-            free.map_or_else(dash, |f| f.cpus.to_string()),
+            free.map_or_else(dash, |f| f.room(false).to_string()),
             l.load,
             gib(l.memory),
             free.map_or_else(dash, |f| gib(f.memory)),
@@ -374,9 +378,10 @@ mod tests {
         );
         assert_eq!(Load::parse("queued=2 paused=0 cpus=16"), None);
         assert_eq!(Load::parse("queued=2 paused=0 cpus=0 load=1"), None);
-        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 gpu_running=1";
+        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 gpu_running=1 withheld_cpus=2";
         let free = Capacity {
             cpus: 5,
+            withheld: 2,
             memory: 4096,
             disk: 900,
             running: 2,
@@ -399,7 +404,7 @@ mod tests {
                 memory: 2 << 30,
                 disk: u64::MAX,
                 running,
-                gpu: false,
+                ..Capacity::default()
             });
             load
         };

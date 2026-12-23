@@ -314,6 +314,20 @@ pub fn policy(key: &str) -> Option<String> {
 
 const MIB: u64 = 1 << 20;
 
+/// CPUs a further job may claim: unclaimed cores, less what other work uses
+/// and a reserve of RESERVE percent of all cores, to the nearest core.
+pub fn spare(free: usize, total: usize, other: f64, reserve: f64) -> usize {
+    let spare = free as f64 - other - total as f64 * reserve / 100.;
+    (spare.max(0.).round() as usize).min(free)
+}
+
+/// The percentage of cores that further jobs leave for other work.
+pub fn cpu_reserve() -> f64 {
+    policy("cpuReserve")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10.)
+}
+
 // A configured number of MiB, or by default a tenth of the total within
 // the given bounds.
 fn reserve(value: Option<&str>, total: Option<u64>, (min, max): (u64, u64)) -> u64 {
@@ -457,6 +471,18 @@ fn best_gpu(csv: &str) -> Option<(u64, String, Option<u64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn further_jobs_leave_other_work_and_a_reserve() {
+        // 24 cores, one claimed: 2.4 reserved and 3.5 in use elsewhere.
+        assert_eq!(spare(23, 24, 3.5, 10.), 17);
+        assert_eq!(spare(23, 24, 0., 0.), 23);
+        assert_eq!(spare(2, 24, 5., 10.), 0);
+        assert_eq!(spare(4, 4, 0., 100.), 0);
+        // A fraction of a core cannot be kept free.
+        assert_eq!(spare(1, 2, 0.1, 10.), 1);
+        assert_eq!(spare(1, 2, 0.4, 10.), 0);
+    }
+
     #[test]
     fn out_of_memory_kills_name_their_limit() {
         let events = |oom, kill| {

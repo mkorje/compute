@@ -31,7 +31,9 @@ pkgs.testers.runNixOSTest {
     virtualisation = {
       additionalPaths = [ (if hardware then binaries else counter) ];
       memorySize = if hardware then 8192 else 2048;
-      cores = 2;
+      # A parked GPU job keeps its core, and the test harness itself
+      # loads the guest. Leave room for a CPU job beside both.
+      cores = 4;
     };
     users.users.tester.isNormalUser = true;
     services.compute = {

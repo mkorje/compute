@@ -42,6 +42,8 @@ pkgs.testers.runNixOSTest {
     users.users.tester.isNormalUser = true;
     services.compute = {
       worker.enable = true;
+      # Stops and restores target the first slot.
+      worker.maxJobs = 1;
       worker.createUser = false;
       worker.user = "tester";
       worker.criu.enable = true;

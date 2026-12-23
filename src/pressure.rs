@@ -136,7 +136,9 @@ pub fn command(choice: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 pub fn summary() -> String {
-    let path = Path::new(DIRECTORY).join("state");
+    // Tests drain a queue with a simulated monitor.
+    let dir = std::env::var_os("COMPUTE_PRESSURE_DIR").unwrap_or_else(|| DIRECTORY.into());
+    let path = Path::new(&dir).join("state");
     if path
         .metadata()
         .and_then(|m| m.modified())
@@ -242,6 +244,23 @@ impl Activity {
         let others = other_usage(total.saturating_sub(previous), was, ours);
         (others as f64 / (elapsed * 10000. * cores as f64)).min(100.)
     }
+}
+
+// CPUs other work uses, for starting further jobs. A rise counts at once,
+// and a fall over about half a minute, so brief lulls start nothing.
+fn smooth(previous: Option<f64>, now: f64) -> f64 {
+    match previous {
+        Some(previous) if now < previous => previous + (now - previous) / 30.,
+        _ => now,
+    }
+}
+
+/// The CPUs that work outside compute has recently used, if the monitor
+/// reports them.
+pub fn other_cpus() -> Option<f64> {
+    summary()
+        .split_whitespace()
+        .find_map(|v| v.strip_prefix("other_cpus=")?.parse().ok())
 }
 
 // systemd removes an idle slice and recreates it from zero later.
@@ -371,6 +390,7 @@ pub fn monitor() -> io::Result<()> {
     let mut gpu = gpu::Monitor::default();
     let mut previous = String::new();
     let mut last_action = None;
+    let mut other_cpus = None;
     loop {
         let mode = profile();
         if mode != previous {
@@ -378,6 +398,8 @@ pub fn monitor() -> io::Result<()> {
             previous = mode.clone();
         }
         let s = sample(&mut activity, &mode, &names);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        other_cpus = Some(smooth(other_cpus, s.load * cores as f64 / 100.));
         let reading = gpu.poll(&mode);
         let mut decision = decide(&s, &limits, &mode);
         if reading.response.0 > decision.0 {
@@ -394,8 +416,9 @@ pub fn monitor() -> io::Result<()> {
         let quota = pct(&mode, level);
         let reason = if reason.is_empty() { "clear" } else { reason };
         let summary = format!(
-            "action={action} mode={mode} reason={reason} cpu_pct={quota} other_cpu_pct={:.1} cpu_psi={} io_psi={} memory_psi={} cpu_c={} available_mib={}",
+            "action={action} mode={mode} reason={reason} cpu_pct={quota} other_cpu_pct={:.1} other_cpus={:.2} cpu_psi={} io_psi={} memory_psi={} cpu_c={} available_mib={}",
             s.load,
+            other_cpus.unwrap_or(0.),
             metric(s.psi[0]),
             metric(s.psi[1]),
             metric(s.psi[2]),
@@ -425,6 +448,18 @@ pub fn monitor() -> io::Result<()> {
 mod tests {
     use super::*;
     use Level::*;
+
+    #[test]
+    fn outside_use_rises_at_once_and_falls_slowly() {
+        assert_eq!(smooth(None, 3.), 3.);
+        assert_eq!(smooth(Some(1.), 6.), 6.);
+        let mut value = Some(6.);
+        for _ in 0..30 {
+            value = Some(smooth(value, 0.));
+        }
+        let value = value.unwrap();
+        assert!(value > 1.5 && value < 3., "{value}");
+    }
     #[test]
     fn graduated_policy() {
         assert_eq!(

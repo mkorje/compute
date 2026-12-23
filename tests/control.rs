@@ -357,6 +357,64 @@ fn probes_report_what_running_jobs_leave_free() {
 }
 
 #[test]
+fn further_jobs_start_only_beside_other_work() {
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+        return;
+    }
+    let q = Queue::new("busy");
+    let monitor = q.0.with_extension("monitor");
+    fs::create_dir_all(&monitor).unwrap();
+    let state = |other: &str| {
+        let line =
+            format!("action=run mode=background reason=clear cpu_pct=100 other_cpus={other}");
+        fs::write(monitor.join("state"), line).unwrap();
+    };
+    state("1000");
+    let slot = || {
+        q.compute(&["queue-drain"])
+            .env("COMPUTE_SLOT", "cpu")
+            .env("COMPUTE_CAPACITY", "automatic=1\ncpuReserve=0")
+            .env("COMPUTE_PRESSURE_DIR", &monitor)
+            .spawn()
+            .unwrap()
+    };
+    // Release the jobs even if an assertion fails, so the slots exit.
+    struct Finish<'a>(&'a Path);
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0.join("finish"), "");
+        }
+    }
+    let _finish = Finish(&q.0);
+    let gate = "touch started; while ! test -f ../../finish; do sleep 0.05; done";
+    let job = [
+        "--cpus",
+        "1",
+        "--memory",
+        "16M",
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        gate,
+    ];
+    let (_, first) = q.submit(&job);
+    let (_, second) = q.submit(&job);
+    let slots = [slot(), slot()];
+    wait_for("the first job", || first.join("work/started").exists());
+    // Other work fills the machine, so only the first job runs.
+    sleep(Duration::from_secs(6));
+    assert!(!second.join("work/started").exists());
+    state("0");
+    wait_for("the second job", || second.join("work/started").exists());
+    fs::write(q.0.join("finish"), "").unwrap();
+    for slot in slots {
+        exits(slot);
+    }
+    fs::remove_dir_all(&monitor).unwrap();
+}
+
+#[test]
 fn one_wait_follows_several_jobs() {
     let q = Queue::new("waits");
     let (ok, _) = q.submit(&["--no-checkpoint", "--", "true"]);

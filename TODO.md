@@ -26,17 +26,16 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Run many jobs per worker and start fewer as the host gets busy | §1 |
-| 2 | Assign jobs only when a worker can start them | §1 |
-| 3 | Drop the scheduler's input copy once a job starts | §5 |
-| 4 | Verify worker draining during maintenance and interrupted handoffs | §5 |
-| 5 | Budget host RAM for GPU parking and checkpoints | §8.2 |
-| 6 | Wait for VRAM on restore and retry transient failures | §7 |
-| 7 | Evict only enough jobs to relieve memory pressure | §8.3 |
-| 8 | Measure desktop responsiveness and server workloads under contention | §8.6 |
-| 9 | Adjust CPU quotas gradually | §8.4 |
-| 10 | Improve GPU contention detection using hardware measurements | §8.5 |
-| 11 | Restore multi-process DMTCP jobs | §7 |
+| 1 | Assign jobs only when a worker can start them | §1 |
+| 2 | Drop the scheduler's input copy once a job starts | §5 |
+| 3 | Verify worker draining during maintenance and interrupted handoffs | §5 |
+| 4 | Budget host RAM for GPU parking and checkpoints | §8.2 |
+| 5 | Wait for VRAM on restore and retry transient failures | §7 |
+| 6 | Evict only enough jobs to relieve memory pressure | §8.3 |
+| 7 | Measure desktop responsiveness and server workloads under contention | §8.6 |
+| 8 | Adjust CPU quotas gradually | §8.4 |
+| 9 | Improve GPU contention detection using hardware measurements | §8.5 |
+| 10 | Restore multi-process DMTCP jobs | §7 |
 
 Protecting filesystems from exhaustion (§8.1), including disk requests in
 placement, proceeds in parallel. Add regression tests with each change. Arrays, migration, power policies and
@@ -70,11 +69,13 @@ compute nodes
   size their concurrency to the fleet.
 - [x] Accept `--disk SIZE` and place jobs by free disk after the reserves
   in §8.1.
-- [ ] Replace `worker.parallelism` with one CPU service that supervises many
-  jobs, each with its own cgroup and checkpoint runtime. Keep the GPU
-  service separate. Offer an optional `maxJobs` cap, unlimited by default.
-- [ ] Start a job only when its CPUs fit beside smoothed external CPU use
-  and a per-host reserve, by default 10% of cores. Its memory must also fit
+- [x] Replace `worker.parallelism` with `maxJobs`, a cap on concurrent CPU
+  jobs (default 16) that admission fills dynamically. Each job keeps its own
+  service, so concurrent jobs never share `/tmp`, a network namespace, a
+  cgroup or a checkpoint runtime. The GPU service stays separate.
+- [x] Start a further CPU job only when its CPUs fit beside smoothed
+  external CPU use and a per-host reserve, by default 10% of cores. The
+  first CPU job and the GPU job start whenever they fit. Memory must fit
   and the monitor must not be throttling or holding work. Start jobs one
   at a time, so each one's pressure shows before the next starts.
 - [ ] Later, size jobs that omit `--cpus` or `--memory` from measured use

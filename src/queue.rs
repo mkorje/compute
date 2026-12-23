@@ -970,12 +970,21 @@ struct Claim {
     _lock: File,
 }
 
+/// Further jobs start at least this far apart.
+const RAMP: Duration = Duration::from_secs(5);
+/// When a drain last started a job, in milliseconds since the epoch.
+const LAST_START: &str = "last-start";
+
 /// What running jobs leave free for the next job on this worker. Claims and
 /// the scheduler's probes share this calculation, and a claim repeats it
 /// under the pending lock because a probe can go stale.
 #[derive(Debug, Default, PartialEq)]
 pub struct Capacity {
+    /// Cores no running job holds.
     pub cpus: usize,
+    /// Of those, the cores that further jobs leave for other work and the
+    /// reserve.
+    pub withheld: usize,
     pub memory: u64,
     pub disk: u64,
     pub running: usize,
@@ -984,13 +993,29 @@ pub struct Capacity {
 }
 
 impl Capacity {
+    /// The cores a CPU or GPU job could claim now. The first CPU job and
+    /// the GPU job may always start. Further CPU jobs need room beside
+    /// other work.
+    pub fn room(&self, gpu: bool) -> usize {
+        let first = if gpu {
+            !self.gpu
+        } else {
+            self.running == usize::from(self.gpu)
+        };
+        if first {
+            self.cpus
+        } else {
+            self.cpus.saturating_sub(self.withheld)
+        }
+    }
+
     /// Whether a job with this request, needing NEEDED bytes of disk, can
     /// start now. A job without CPU or memory requests runs alone.
     pub fn admits(&self, r: &crate::resources::Request, needed: u64) -> bool {
         needed < self.disk
             && (self.running == 0 || (r.cpus > 0 && r.memory > 0 && !(r.gpu && self.gpu)))
             && r.memory <= self.memory
-            && r.cpus <= self.cpus
+            && r.cpus <= self.room(r.gpu)
     }
 }
 
@@ -1022,6 +1047,7 @@ struct Idle {
 fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
     let pending = root.join("pending");
     let mut cores = crate::resources::cores()?;
+    let total = cores.len();
     let mut requested = 0;
     let mut disk = crate::storage::available(root)?;
     let mut running = 0;
@@ -1069,8 +1095,22 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
     if exclusive {
         cores.clear();
     }
+    let cpus = cores.len();
+    // Further jobs need their CPUs beside what other work uses and a
+    // reserve, and none start while the monitor holds back compute's CPU use.
+    let withheld = if crate::pressure::enabled() {
+        match crate::pressure::other_cpus() {
+            Some(other) if crate::pressure::quota() >= 100 => {
+                cpus - crate::resources::spare(cpus, total, other, crate::resources::cpu_reserve())
+            }
+            _ => cpus,
+        }
+    } else {
+        0
+    };
     let capacity = Capacity {
-        cpus: cores.len(),
+        cpus,
+        withheld,
         memory: if exclusive { 0 } else { memory },
         disk,
         running,
@@ -1115,6 +1155,14 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     if paused(root) || crate::shutdown::stopping() {
         return Ok(None);
     }
+    // Start further jobs one at a time, so that each settles first.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let last = crate::jobs::read(root, LAST_START)
+        .parse::<u128>()
+        .unwrap_or(0);
+    if capacity.running > 0 && now.saturating_sub(last) < RAMP.as_millis() {
+        return Ok(None);
+    }
     waiting.sort_by_cached_key(|(id, _, _)| {
         match crate::jobs::read(&root.join(id), "priority").as_str() {
             "high" => 0,
@@ -1129,6 +1177,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         let dir = root.join(&id);
         let lock = File::open(&dir)?;
         lock.lock()?;
+        publish(root, LAST_START, now.to_string().as_bytes())?;
         cores.truncate(r.cpus);
         publish(
             &dir,
@@ -1157,14 +1206,18 @@ pub fn drain() -> Result<()> {
         lock.lock()?;
     }
     supervise::adopt_orphans()?;
+    // Idle slots wait longer between attempts, up to five seconds.
+    let mut idle = Duration::from_millis(250);
     while !crate::shutdown::stopping() {
         let Some(claim) = claim(&root, slot.as_deref())? else {
             if ids(&root.join("pending"))?.is_empty() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(idle);
+            idle = (idle * 2).min(Duration::from_secs(5));
             continue;
         };
+        idle = Duration::from_millis(250);
         let dir = root.join(&claim.id);
         let result = match execute(&root, &dir, &claim.cores) {
             Ok(Outcome::Paused) => continue,
@@ -1391,6 +1444,27 @@ mod tests {
         .unwrap();
         assert_eq!(crate::storage::budget(&plain), 1 << 30);
         assert!(submission(&["--disk", "0", "--", "true"]).is_err());
+    }
+
+    #[test]
+    fn only_further_jobs_of_a_kind_leave_room_for_other_work() {
+        let cpu = submission(&["--cpus", "2", "--memory", "1G", "--", "true"]).unwrap();
+        let gpu = submission(&["--gpu", "--cpus", "2", "--memory", "1G", "--", "true"]).unwrap();
+        let busy = Capacity {
+            cpus: 3,
+            withheld: 2,
+            memory: 4 << 30,
+            disk: u64::MAX,
+            running: 1,
+            gpu: true,
+        };
+        // A running GPU job does not hold back the first CPU job.
+        assert!(busy.admits(&cpu.request, 0));
+        assert!(!busy.admits(&gpu.request, 0));
+        let busy = Capacity { gpu: false, ..busy };
+        assert!(!busy.admits(&cpu.request, 0));
+        assert!(busy.admits(&gpu.request, 0));
+        assert_eq!((busy.room(false), busy.room(true)), (1, 3));
     }
 
     #[test]

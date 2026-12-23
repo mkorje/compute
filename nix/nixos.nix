@@ -31,7 +31,7 @@ let
   slots = [
     "compute-queue"
   ]
-  ++ builtins.genList (i: "compute-slot-${toString (i + 2)}") (cfg.worker.parallelism - 1)
+  ++ builtins.genList (i: "compute-slot-${toString (i + 2)}") (cfg.worker.maxJobs - 1)
   ++ lib.optional cfg.worker.gpu.enable "compute-gpu";
   reclaim = user: dir: verb: {
     startAt = "*:0/5";
@@ -73,7 +73,13 @@ let
   };
 in
 {
-  imports = [ ./scheduler.nix ];
+  imports = [
+    ./scheduler.nix
+    (lib.mkRenamedOptionModule
+      [ "services" "compute" "worker" "parallelism" ]
+      [ "services" "compute" "worker" "maxJobs" ]
+    )
+  ];
   options.services.compute = {
     package = mkOption {
       type = types.package;
@@ -113,6 +119,15 @@ in
         type = types.nullOr types.ints.positive;
         default = null;
         description = "Checkpoint and pause at this CPU sensor temperature or if no supported sensor is readable.";
+      };
+      reserveCpuPercent = mkOption {
+        type = types.ints.between 0 100;
+        default = 10;
+        description = ''
+          Share of all cores that further jobs leave for everything outside
+          compute. A job beyond the first starts only when its CPUs fit
+          beside this reserve and the CPUs other work has recently used.
+        '';
       };
       reserveMemoryMiB = mkOption {
         type = types.nullOr types.ints.unsigned;
@@ -190,10 +205,15 @@ in
       example = "30d";
       description = "Remove terminal jobs and their outputs older than this age daily. Null keeps them.";
     };
-    worker.parallelism = mkOption {
-      type = types.ints.between 1 64;
-      default = 1;
-      description = "Concurrent CPU jobs with explicit CPU and RAM requests.";
+    worker.maxJobs = mkOption {
+      type = types.ints.between 1 128;
+      default = 16;
+      description = ''
+        The most CPU jobs that may run at once, each in its own service.
+        Admission decides how many actually run: a job without CPU and RAM
+        requests runs alone, and with the automatic policy further jobs
+        start only beside other work and the CPU reserve.
+      '';
     };
     worker.gpu.enable = lib.mkEnableOption "NVIDIA GPU access for queued jobs";
     worker.network.enable = lib.mkEnableOption ''
@@ -284,6 +304,7 @@ in
             toString policy.reserveMemoryMiB
         }
         automatic=${if policy.enable then "1" else "0"}
+        cpuReserve=${toString policy.reserveCpuPercent}
         mode=${policy.mode}
         gpu=${if cfg.worker.gpu.enable then "1" else "0"}
         criu=${if cfg.worker.criu.enable then "1" else "0"}
