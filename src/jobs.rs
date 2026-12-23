@@ -239,7 +239,7 @@ pub fn phase(dir: &Path, gpu: bool) -> &'static str {
 }
 
 pub fn state(dir: &Path, gpu: bool) -> String {
-    match phase(dir, gpu) {
+    let state = match phase(dir, gpu) {
         "assigned" => format!("assigned to {} ({})", host(dir), read(dir, "progress")),
         "waiting" => format!(
             "waiting for {}",
@@ -251,7 +251,14 @@ pub fn state(dir: &Path, gpu: bool) -> String {
         "running" => "running / recovering".into(),
         "waiting_for_disk" => "waiting for disk space".into(),
         phase if !dir.join("result").exists() => phase.into(),
-        _ => read(dir, "result"),
+        _ => return read(dir, "result"),
+    };
+    // A job compute could not start yet says why.
+    let error = read(dir, "start_error");
+    if error.is_empty() || dir.join("started").exists() {
+        state
+    } else {
+        format!("{state} (could not start: {error})")
     }
 }
 
@@ -456,6 +463,7 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
                 "completed" => 0,
                 "cancelled" => 130,
                 "timed out" => 124,
+                result if result.starts_with("failed to start") => 125,
                 _ => read(&d, "exit")
                     .parse::<i32>()
                     .ok()

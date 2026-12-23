@@ -26,20 +26,19 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Report structured job results and requeue jobs that never started | §3 |
-| 2 | Give jobs a writable home, progress reporting and multi-job waits | §3 |
-| 3 | Share one admission calculation between workers and placement | §1 |
-| 4 | Run many jobs per worker and start fewer as the host gets busy | §1 |
-| 5 | Assign jobs only when a worker can start them | §1 |
-| 6 | Drop the scheduler's input copy once a job starts | §5 |
-| 7 | Verify worker draining during maintenance and interrupted handoffs | §5 |
-| 8 | Budget host RAM for GPU parking and checkpoints | §8.2 |
-| 9 | Wait for VRAM on restore and retry transient failures | §7 |
-| 10 | Evict only enough jobs to relieve memory pressure | §8.3 |
-| 11 | Measure desktop responsiveness and server workloads under contention | §8.6 |
-| 12 | Adjust CPU quotas gradually | §8.4 |
-| 13 | Improve GPU contention detection using hardware measurements | §8.5 |
-| 14 | Restore multi-process DMTCP jobs | §7 |
+| 1 | Give jobs a writable home, progress reporting and multi-job waits | §3 |
+| 2 | Share one admission calculation between workers and placement | §1 |
+| 3 | Run many jobs per worker and start fewer as the host gets busy | §1 |
+| 4 | Assign jobs only when a worker can start them | §1 |
+| 5 | Drop the scheduler's input copy once a job starts | §5 |
+| 6 | Verify worker draining during maintenance and interrupted handoffs | §5 |
+| 7 | Budget host RAM for GPU parking and checkpoints | §8.2 |
+| 8 | Wait for VRAM on restore and retry transient failures | §7 |
+| 9 | Evict only enough jobs to relieve memory pressure | §8.3 |
+| 10 | Measure desktop responsiveness and server workloads under contention | §8.6 |
+| 11 | Adjust CPU quotas gradually | §8.4 |
+| 12 | Improve GPU contention detection using hardware measurements | §8.5 |
+| 13 | Restore multi-process DMTCP jobs | §7 |
 
 Protecting filesystems from exhaustion (§8.1), including disk requests in
 placement, proceeds in parallel. Add regression tests with each change. Arrays, migration, power policies and
@@ -158,7 +157,7 @@ compute clean --older-than 30d
   Distinguish a failed job from one compute could not start.
 - [x] Print the final record with `wait --json`, so drivers keep peak
   memory, runtime, CPU time and host after cleaning a job.
-- [ ] Requeue a job that fails before it starts without using a retry.
+- [x] Requeue a job that fails before it starts without using a retry.
   Hand it back to the scheduler after repeated failures, and finally
   report `failed to start` with exit code 125.
 - [ ] Wait for several jobs over one connection with `compute wait ID...`,

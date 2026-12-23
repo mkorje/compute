@@ -379,6 +379,55 @@ fn a_draining_worker_finishes_started_jobs_and_returns_the_rest() {
 }
 
 #[test]
+fn a_job_compute_cannot_start_is_retried_without_using_its_retries() {
+    let q = Queue::new("unstartable");
+    let key = "c".repeat(32);
+    let (_, recovers) = q.submit(&["--no-checkpoint", "--", "touch", "ran"]);
+    let (fails, never) = q.submit(&["--no-checkpoint", "--", "touch", "ran"]);
+    let (returned, delivered) = q.submit(&["--no-checkpoint", "--", "touch", "ran"]);
+    // A directory where the log belongs stops compute starting a job.
+    for dir in [&recovers, &never, &delivered] {
+        fs::create_dir(dir.join("log")).unwrap();
+    }
+    fs::write(delivered.join("delivery"), &key).unwrap();
+    let drain = q.drain();
+    wait_for("a failed start", || {
+        read(&recovers.join("start_failures")) == "1"
+    });
+    let status = String::from_utf8(q.run(&["status"]).stdout).unwrap();
+    assert!(
+        status.contains("queued (could not start: Is a directory (os error 21))"),
+        "{status}"
+    );
+    fs::remove_dir(recovers.join("log")).unwrap();
+    wait_for("the next attempt", || recovers.join("result").exists());
+    assert_eq!(read(&recovers.join("result")), "completed");
+    assert!(!recovers.join("retries").exists());
+
+    // The third failure ends a job that never ran.
+    wait_for("the third failure", || never.join("result").exists());
+    assert_eq!(
+        q.compute(&["wait", &fails]).status().unwrap().code(),
+        Some(125)
+    );
+    let record = String::from_utf8(q.run(&["inspect", "--json", &fails]).stdout).unwrap();
+    assert!(
+        record.contains(r#""state":"failed_to_start""#)
+            && record.contains(r#""started":false,"start_error":"Is a directory (os error 21)""#),
+        "{record}"
+    );
+    // A delivered job goes back to its scheduler instead.
+    wait_for("the handback", || delivered.join("unstartable").exists());
+    let reply = q.run(&["queue-poll", &returned, &key]).stdout;
+    assert_eq!(
+        String::from_utf8(reply).unwrap(),
+        "unstartable normal Is a directory (os error 21)\n"
+    );
+    exits(drain);
+    assert!(!never.join("work/ran").exists() && !delivered.join("work/ran").exists());
+}
+
+#[test]
 fn scheduler_owns_ids_and_holds_work() {
     let q = Queue::new("scheduler");
     let hub = |args: &[&str]| {

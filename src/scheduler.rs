@@ -1,7 +1,8 @@
 //! Durable store-and-forward scheduling. Never reassign a delivery
 //! once a worker may have accepted it, even if SSH loses the acknowledgement.
-//! The one exception is a job its draining worker reports withdrawn, which
-//! it removed from its queue before answering.
+//! The one exception is a job its worker reports withdrawn, because it was
+//! draining or could not start the job, which it removed from its queue
+//! before answering.
 use crate::{
     jobs::read,
     queue::{self, publish},
@@ -129,7 +130,12 @@ pub fn worker(action: &str, id: &str, key: &str, host: Option<&str>) -> Result<(
             publish(&dir, "collected", b"")?;
         }
         if read(&dir, "result") == queue::WITHDRAWN && !dir.join("started").exists() {
-            println!("withdrawn {}", read(&dir, "priority"));
+            if dir.join("unstartable").exists() {
+                let error = read(&dir, "start_error");
+                println!("unstartable {} {error}", read(&dir, "priority"));
+            } else {
+                println!("withdrawn {}", read(&dir, "priority"));
+            }
         } else {
             println!("done");
         }
@@ -152,7 +158,12 @@ fn collect(dir: &Path, id: &str, host: &str, key: &str) -> Result<()> {
         return Ok(());
     }
     if let Some(priority) = response.stdout.strip_prefix(b"withdrawn ") {
-        return hand_back(dir, id, host, key, priority.trim_ascii());
+        return hand_back(dir, id, host, key, priority.trim_ascii(), None);
+    }
+    if let Some(reply) = response.stdout.strip_prefix(b"unstartable ") {
+        let reply = String::from_utf8_lossy(reply.trim_ascii());
+        let (priority, error) = reply.split_once(' ').unwrap_or((&reply, ""));
+        return hand_back(dir, id, host, key, priority.as_bytes(), Some(error));
     }
     if response.stdout != b"done\n" {
         return Err("unexpected worker response".into());
@@ -175,9 +186,20 @@ fn collect(dir: &Path, id: &str, host: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Handbacks after failed starts before the scheduler gives up on a job.
+const START_HANDBACKS: usize = 3;
+
 // The worker can no longer start the job, so the next tick places it again.
-// Its copy is removed afterwards, or replaced by a later delivery.
-fn hand_back(dir: &Path, id: &str, host: &str, key: &str, priority: &[u8]) -> Result<()> {
+// Its copy is removed afterwards, or replaced by a later delivery. A worker
+// that failed to start the job is recorded once per delivery.
+fn hand_back(
+    dir: &Path,
+    id: &str,
+    host: &str,
+    key: &str,
+    priority: &[u8],
+    failure: Option<&str>,
+) -> Result<()> {
     if !ssh(host)
         .args(["queue-ack", id, key])
         .stdout(Stdio::null())
@@ -188,6 +210,15 @@ fn hand_back(dir: &Path, id: &str, host: &str, key: &str, priority: &[u8]) -> Re
     }
     if matches!(priority, b"high" | b"normal" | b"low") {
         publish(dir, "priority", priority)?;
+    }
+    if let Some(error) = failure {
+        let mut failures = read(dir, "start_handbacks");
+        if !failures.lines().any(|line| line == format!("{host} {key}")) {
+            failures.push_str(&format!("{host} {key}\n"));
+            publish(dir, "start_handbacks", failures.as_bytes())?;
+        }
+        publish(dir, "start_error", error.as_bytes())?;
+        eprintln!("{id}: {host} could not start it: {error}");
     }
     // A follower waits for progress before it follows a new assignment.
     for name in ["progress", "assigned"] {
@@ -204,6 +235,20 @@ fn hand_back(dir: &Path, id: &str, host: &str, key: &str, priority: &[u8]) -> Re
         .stderr(Stdio::null())
         .status();
     Ok(())
+}
+
+/// Prefer workers that have not failed to start the job. Give up after
+/// repeated failures.
+fn untried(hosts: Vec<String>, failed: &[&str]) -> Option<Vec<String>> {
+    if failed.len() >= START_HANDBACKS {
+        return None;
+    }
+    let fresh: Vec<String> = hosts
+        .iter()
+        .filter(|h| !failed.contains(&h.as_str()))
+        .cloned()
+        .collect();
+    Some(if fresh.is_empty() { hosts } else { fresh })
 }
 
 fn dispatch(dir: &Path, id: &str) -> Result<()> {
@@ -242,7 +287,19 @@ fn dispatch(dir: &Path, id: &str) -> Result<()> {
     if dir.join("paused").exists() || queue::paused(&queue::root()) {
         return Ok(());
     }
-    let hosts = eligible(target)?;
+    let failures = read(dir, "start_handbacks");
+    let failed: Vec<&str> = failures
+        .lines()
+        .filter_map(|l| l.split(' ').next())
+        .collect();
+    let Some(hosts) = untried(eligible(target)?, &failed) else {
+        let error = read(dir, "start_error");
+        queue::conclude(dir, &format!("failed to start ({error})"))?;
+        crate::roots::release(dir)?;
+        fs::remove_file(dir.join("route"))?;
+        File::open(dir)?.sync_all()?;
+        return Ok(());
+    };
     let data = fs::read(dir.join("command"))?;
     let mut job = queue::decode(&data)?;
     job.meta.priority = read(dir, "priority");
@@ -455,4 +512,19 @@ pub fn control(id: &str, key: &str, args: Vec<std::ffi::OsString>) -> Result<()>
         return Err("missing or mismatched delivery receipt".into());
     }
     crate::client::manage(args, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_starts_move_to_other_workers_then_give_up() {
+        let hosts = || vec!["a".to_owned(), "b".to_owned()];
+        assert_eq!(untried(hosts(), &[]), Some(hosts()));
+        assert_eq!(untried(hosts(), &["a"]), Some(vec!["b".to_owned()]));
+        // Every worker has failed once, so any may try again.
+        assert_eq!(untried(hosts(), &["a", "b"]), Some(hosts()));
+        assert_eq!(untried(hosts(), &["a", "b", "a"]), None);
+    }
 }

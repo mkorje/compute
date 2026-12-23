@@ -388,6 +388,8 @@ enum Outcome {
     Finished(String),
     // Stopped after a checkpoint. The job stays pending and resumes later.
     Paused,
+    // Compute failed before the job could run in this attempt.
+    NotStarted(String),
 }
 
 fn finished(status: ExitStatus) -> Outcome {
@@ -431,15 +433,62 @@ fn begun(dir: &Path) -> bool {
     dir.join("started").exists() || dir.join("retries").exists()
 }
 
-/// Remove an unstarted delivery from a draining worker's queue, so that its
-/// scheduler can place it elsewhere. The pending lock orders this against
-/// claims and cancellation. A paused job stays until it is resumed.
+/// Record that compute could not start a job. The worker tries again after
+/// 2 and 10 seconds. A third failure hands a delivered job back to its
+/// scheduler, or fails a job that has never run. A job that has run keeps
+/// trying less often, since giving up would discard its checkpoint.
+fn start_failed(root: &Path, id: &str, error: &str) -> Result<()> {
+    let dir = root.join(id);
+    let pending = File::open(root.join("pending"))?;
+    pending.lock()?;
+    // Keep the reason to one short line for status and the scheduler.
+    let error: String = error
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(200)
+        .collect();
+    note(&dir, &format!("could not start: {error}"));
+    let attempts = crate::jobs::read(&dir, "start_failures")
+        .parse::<u32>()
+        .unwrap_or(0)
+        + 1;
+    // The count comes last, since tests and readers take it as the signal.
+    publish(&dir, "start_error", error.as_bytes())?;
+    publish(&dir, "start_failures", attempts.to_string().as_bytes())?;
+    let delay = match attempts {
+        1 => 2,
+        2 => 10,
+        _ if begun(&dir) => 300,
+        _ if dir.join("delivery").exists() => {
+            return Ok(publish(&dir, "unstartable", b"")?);
+        }
+        _ => return finish(root, id, &format!("failed to start ({error})")),
+    };
+    let after = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + delay;
+    publish(&dir, "not_before", after.to_string().as_bytes())?;
+    Ok(())
+}
+
+// Whether a job is waiting out the delay after a failed start.
+fn deferred(dir: &Path) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |t| t.as_secs());
+    crate::jobs::read(dir, "not_before")
+        .parse::<u64>()
+        .is_ok_and(|after| after > now)
+}
+
+/// Remove an unstarted delivery from the queue, so that its scheduler can
+/// place it elsewhere: while this worker drains, or once it has failed to
+/// start the job. The pending lock orders this against claims and
+/// cancellation. A paused job stays until it is resumed.
 pub fn withdraw(id: &str) -> Result<bool> {
     let root = root();
-    if !draining(&root) {
+    let dir = root.join(id);
+    if !draining(&root) && !dir.join("unstartable").exists() {
         return Ok(false);
     }
-    let dir = root.join(id);
     let pending = File::open(root.join("pending"))?;
     pending.lock()?;
     if !root.join("pending").join(id).exists()
@@ -520,7 +569,75 @@ fn confine(dir: &Path, checkpointed: bool) -> io::Result<crate::landlock::Sandbo
     crate::landlock::Sandbox::new(&writable, &readable)
 }
 
+// Everything needed to run a claimed job that has been marked started.
+struct Launch {
+    command: Command,
+    budget: Option<crate::resources::Budget>,
+    log: File,
+    interval: u32,
+    criu: bool,
+    limit: u64,
+    restoring: bool,
+}
+
 fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
+    let Launch {
+        mut command,
+        budget,
+        log,
+        interval,
+        criu,
+        limit,
+        restoring,
+    } = match prepare(root, dir, cores) {
+        Ok(Ok(launch)) => launch,
+        Ok(Err(outcome)) => return Ok(outcome),
+        Err(err) => return Ok(Outcome::NotStarted(err.to_string())),
+    };
+    let cwd = if restoring {
+        dir.to_owned()
+    } else {
+        dir.join("work")
+    };
+    // The confined job cannot write to /proc, so choose its PID range here.
+    if criu && !restoring {
+        crate::criu::pick_high_pid();
+    }
+    let mut child = command
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()?;
+    let mut usage = crate::jobs::Usage::new(dir, budget.as_ref(), limit, restoring);
+    let outcome = watch(root, dir, &mut child, interval, criu, &mut usage);
+    if outcome.is_err() {
+        let _ = supervise::kill_all(&mut child);
+    }
+    // A killed job cannot remove its coordinator port itself.
+    crate::shutdown::unregister();
+    supervise::reap();
+    let Some(cause) = budget.as_ref().and_then(|b| b.out_of_memory()) else {
+        return outcome;
+    };
+    note(dir, &format!("killed: {cause}"));
+    publish(dir, "oom", cause.record().as_bytes())?;
+    match outcome? {
+        Outcome::Finished(result) if result.starts_with("failed") => {
+            Ok(Outcome::Finished(format!("failed ({cause})")))
+        }
+        other => Ok(other),
+    }
+}
+
+/// Set up a claimed job and mark it started. An error means that compute
+/// could not start it, so the job never ran in this attempt. Some jobs
+/// finish here instead, without running.
+fn prepare(
+    root: &Path,
+    dir: &Path,
+    cores: &[usize],
+) -> Result<std::result::Result<Launch, Outcome>> {
     let Submission {
         interval,
         request,
@@ -535,16 +652,16 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     let state = dir.join("compute/jobs/task");
     let mut command = if interval == 0 {
         if dir.join("started").exists() {
-            return Ok(Outcome::Finished(
+            return Ok(Err(Outcome::Finished(
                 "interrupted (checkpointing disabled)".into(),
-            ));
+            )));
         }
         let mut cmd = Command::new("nice");
         cmd.args(["-n", "19"]).args(args);
         cmd
     } else {
         if state.join("finished").exists() {
-            return Ok(Outcome::Finished("completed".into()));
+            return Ok(Err(Outcome::Finished("completed".into())));
         }
         let mut cmd = Command::new(env::current_exe()?);
         cmd.env("XDG_STATE_HOME", dir);
@@ -580,48 +697,22 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         let lock = File::open(root.join("pending"))?;
         lock.lock()?;
         if dir.join("cancel").exists() {
-            return Ok(Outcome::Finished("cancelled".into()));
+            return Ok(Err(Outcome::Finished("cancelled".into())));
         }
         if !dir.join("started_at").exists() {
             publish(dir, "started_at", timestamp().as_bytes())?;
         }
         publish(dir, "started", b"")?;
     }
-    let cwd = if state.exists() {
-        dir.to_owned()
-    } else {
-        dir.join("work")
-    };
-    let restoring = state.exists();
-    // The confined job cannot write to /proc, so choose its PID range here.
-    if criu && !restoring {
-        crate::criu::pick_high_pid();
-    }
-    let mut child = command
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()?;
-    let mut usage = crate::jobs::Usage::new(dir, budget.as_ref(), meta.limit, restoring);
-    let outcome = watch(root, dir, &mut child, interval, criu, &mut usage);
-    if outcome.is_err() {
-        let _ = supervise::kill_all(&mut child);
-    }
-    // A killed job cannot remove its coordinator port itself.
-    crate::shutdown::unregister();
-    supervise::reap();
-    let Some(cause) = budget.as_ref().and_then(|b| b.out_of_memory()) else {
-        return outcome;
-    };
-    note(dir, &format!("killed: {cause}"));
-    publish(dir, "oom", cause.record().as_bytes())?;
-    match outcome? {
-        Outcome::Finished(result) if result.starts_with("failed") => {
-            Ok(Outcome::Finished(format!("failed ({cause})")))
-        }
-        other => Ok(other),
-    }
+    Ok(Ok(Launch {
+        command,
+        budget,
+        log,
+        interval,
+        criu,
+        limit: meta.limit,
+        restoring: state.exists(),
+    }))
 }
 
 fn watch(
@@ -839,6 +930,8 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
                 } else if slot.is_none_or(|s| (s == "gpu") == r.gpu)
                     && !dir.join("paused").exists()
                     && (!draining || begun(&dir))
+                    && !dir.join("unstartable").exists()
+                    && !deferred(&dir)
                 {
                     waiting.push((id, r, needed));
                 }
@@ -937,6 +1030,10 @@ pub fn drain() -> Result<()> {
         let dir = root.join(&claim.id);
         let result = match execute(&root, &dir, &claim.cores) {
             Ok(Outcome::Paused) => continue,
+            Ok(Outcome::NotStarted(error)) => {
+                start_failed(&root, &claim.id, &error)?;
+                continue;
+            }
             Ok(Outcome::Finished(result)) => result,
             Err(err) => format!("failed ({err})"),
         };

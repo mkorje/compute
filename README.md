@@ -335,7 +335,17 @@ Priority orders eligible pending work (high, normal, low), with FIFO ties.
 It never preempts running jobs or raises OS priority. A job pause is
 independent of queue-wide holds. Manual checkpoints are asynchronous.
 Check the log for completion. Wait returns the job exit code, 124 for
-a time limit, 130 for cancellation or 1 for a worker failure.
+a time limit, 125 when compute could not start it, 130 for cancellation
+or 1 for a worker failure.
+
+A failure before the job runs, such as a cgroup or sandbox error, does not
+use a retry. The worker tries again after 2 and 10 seconds, and status
+shows why it is waiting. After a third failure it hands the job back, and
+the scheduler places it on a worker that has not failed to start it. After
+three such handbacks the job fails to start. A job that has run before,
+and would resume from its checkpoint, keeps trying every five minutes on
+its worker instead. A job submitted straight to a worker fails to start
+after its third failure.
 
 Time limits count elapsed execution time across restores and attempts,
 including suspension in memory. Enforcement occurs in the supervisor loop
@@ -354,11 +364,12 @@ the JSON form also has these fields:
 
 | Field | Meaning |
 |---|---|
-| `state` | `waiting` or `assigned` on the scheduler, then `queued`, `running`, `paused`, `waiting_for_disk` or `cancelling`. Finally `completed`, `failed`, `timed_out`, `interrupted` or `cancelled` |
+| `state` | `waiting` or `assigned` on the scheduler, then `queued`, `running`, `paused`, `waiting_for_disk` or `cancelling`. Finally `completed`, `failed`, `failed_to_start`, `timed_out`, `interrupted` or `cancelled` |
 | `exit_code`, `signal` | The command's exit status and any signal that ended it, or null |
 | `oom` | `{"scope":"limit","limit_bytes":N}` or `{"scope":"host"}` after an out-of-memory kill, or null |
 | `started`, `host` | Whether the job ever started, and the worker it was assigned to |
-| `submitted_at`, `started_at`, `finished_at` | Unix times in seconds, or null | Standalone drains without delegated cgroups
+| `submitted_at`, `started_at`, `finished_at` | Unix times in seconds, or null |
+| `start_error` | Why compute last failed to start the job, or null | Standalone drains without delegated cgroups
 report zero for cgroup metrics. Cleaning deletes terminal jobs with their
 records, logs and outputs. `compute clean ID` removes one job once its
 worker has acknowledged collection, and asks that worker to remove its

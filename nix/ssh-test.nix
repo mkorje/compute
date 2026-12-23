@@ -307,6 +307,24 @@ pkgs.testers.runNixOSTest {
         t.assertEqual("back", alice(f"compute logs {back}").strip())
         alice("compute resume --host worker1")
 
+    with subtest("a job one worker cannot start runs on another"):
+        alice("compute pause --host worker1")
+        first = alice(f"compute submit --cpus 2 --memory 32M --no-checkpoint -- {hold}").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=45)
+        stuck = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- echo ran").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/pending/{stuck}", timeout=45)
+        # A directory where the log belongs stops worker2 starting the job.
+        worker2.succeed(f"mkdir {queue}/{stuck}/log")
+        alice("compute resume --host worker1")
+        worker2.succeed(f"touch {queue}/{first}/work/finish")
+        worker1.wait_until_succeeds(f"grep -q ^worker1 {central}/{stuck}/assigned", timeout=90)
+        worker1.succeed("journalctl -u compute-dispatch.service | grep -F 'worker2 could not start it'")
+        alice(f"compute wait {stuck}")
+        record = alice(f"compute inspect --json {stuck}")
+        t.assertIn('"state":"completed"', record)
+        t.assertIn('"start_error":"Is a directory (os error 21)","host":"worker1"', record)
+        alice(f"compute wait {first}")
+
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute submit --host worker1 --no-checkpoint -- sleep 600").strip()
         worker1.wait_until_succeeds(f"test -e {queue}/{busy}/started", timeout=60)
