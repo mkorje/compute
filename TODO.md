@@ -26,19 +26,18 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Extend interruption tests to pinned, paused, retried and checkpointed handoffs and to a full disk during collection | §5, §8.1 |
-| 2 | Check whether CRIU jobs hang after a reboot, like DMTCP jobs did | §7 |
-| 3 | Restore multi-process DMTCP jobs | §7 |
-| 4 | Return a worker that compute woke to sleep, unless someone used it | §6 |
-| 5 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 6 | Arrays and dependencies | §4 |
-| 7 | Avoid repeated input transfers | §5, storage step 9 |
-| 8 | Preflight checkpoints and keep several generations | §7 |
+| 1 | Check whether CRIU jobs hang after a reboot, like DMTCP jobs did | §7 |
+| 2 | Restore multi-process DMTCP jobs | §7 |
+| 3 | Return a worker that compute woke to sleep, unless someone used it | §6 |
+| 4 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
+| 5 | Arrays and dependencies | §4 |
+| 6 | Avoid repeated input transfers | §5, storage step 9 |
+| 7 | Preflight checkpoints and keep several generations | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
 between them. The scheduler withdraws unstarted jobs and the worker now
-evicts jobs for memory on its own, so step 1 guards both against duplicate
-or lost jobs. Add regression tests with each change. Notifications, power policies, migration and
+evicts jobs for memory on its own, and the interruption tests guard both
+against duplicate or lost jobs. Add regression tests with each change. Notifications, power policies, migration and
 workload-specific helpers remain on the broader roadmap below.
 
 ## 1. Resource-aware scheduling · very high
@@ -251,8 +250,13 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   after a scheduler or worker restart mid-handoff. A worker now discards a
   delivery that never reached its queue when its staged input or a partial
   copy proves it came, so the scheduler can place the job again.
-- [ ] Cover pinned, paused, retrying and checkpointed jobs across the same
-  interruptions.
+- [x] Cover pinned, paused, retrying and checkpointed jobs across the same
+  interruptions. The SSH VM test loses a pinned job's withdrawal answer
+  during a drain, drains workers holding a paused job and a checkpointed
+  job that has run, and holds a job between retries while another worker
+  is free. Each runs once on its own worker. A job between retries had
+  reported itself queued, so the scheduler asked for a withdrawal the
+  worker refused on every pass. It now reports retrying.
 - [x] Exercise maintenance on a real worker. On 2026-12-23 laima drained,
   checkpointed its DMTCP job when it rebooted into a new build and resumed
   the job after boot. The job then waited in a sleep it had begun before
@@ -401,8 +405,9 @@ including when both roles share a filesystem.
   recorded as failed, and the drain exited on the quota error. The job now
   resumes from the surviving pair once there is room, as `nix/vm-test.nix`
   and `tests/recovery.py` check.
-- [ ] Inject exhaustion during collection. Verify collection can retry
-  after cleanup without rerunning a job.
+- [x] Inject exhaustion during collection. The SSH VM test fills the
+  scheduler's disk before and then during a copy. Collection resumes once
+  there is room, without rerunning the job.
 - [ ] Reclaim abandoned partial checkpoint generations after a crash. Never
   delete the published pair or use age alone to classify in-flight writes.
 - [x] Make room on auseklis before large runs. The queue shares the root

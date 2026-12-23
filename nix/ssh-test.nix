@@ -23,8 +23,23 @@ let
         : > $fault
         ${package}/bin/compute ssh-gate worker > /dev/null
         exit 1 ;;
+      lose-poll:*" queue-poll "*)
+        : > $fault
+        ${package}/bin/compute ssh-gate worker > /dev/null
+        exit 1 ;;
     esac
     exec ${package}/bin/compute ssh-gate worker
+  '';
+  python = pkgs.lib.getExe pkgs.python3;
+  # A single process that DMTCP can checkpoint. It records each fresh start.
+  beats = pkgs.writeText "beats.py" ''
+    import os, time
+    with open("ran", "a") as output:
+        print("ran", file=output)
+    while not os.path.exists("finish"):
+        with open("beats", "a") as output:
+            print("beat", file=output)
+        time.sleep(0.2)
   '';
   worker = {
     nix.extraOptions = "!include /etc/compute-test-signing.conf";
@@ -81,6 +96,14 @@ pkgs.testers.runNixOSTest {
       # Test VMs panic on any out-of-memory kill, even one inside a job's limit.
       boot.kernel.sysctl."vm.panic_on_oom" = 0;
       virtualisation.cores = 1;
+      virtualisation.additionalPaths = [ beats ];
+      # A filesystem of its own lets the scheduler run out of space.
+      virtualisation.emptyDiskImages = [ 512 ];
+      virtualisation.fileSystems."/var/lib/compute-scheduler" = {
+        device = "/dev/vdb";
+        fsType = "ext4";
+        autoFormat = true;
+      };
     };
     worker2 = pkgs.lib.recursiveUpdate worker {
       services.compute.worker.maxJobs = 2;
@@ -89,6 +112,7 @@ pkgs.testers.runNixOSTest {
       virtualisation.additionalPaths = [
         refuseClean
         faulty
+        beats
       ];
     };
     client = {
@@ -543,6 +567,156 @@ pkgs.testers.runNixOSTest {
         alice(f"compute wait {late}")
         worker1.succeed(f"test $(grep -c ran {central}/{late}/work/count) -eq 1")
         worker2.succeed(f"cp /root/keys {keys}")
+
+    with subtest("a pinned job returned during a drain waits for its own worker"):
+        worker2.succeed(
+            f"cp -L {keys} /root/keys && rm {keys}",
+            f"sed 's|command=\"[^\"]*\"|command=\"${faulty}\"|' /root/keys > {keys}",
+            "install -m 666 /dev/null /tmp/compute-fault",
+            f"systemctl stop {drains}",
+        )
+        pinned = alice(
+            f"compute submit --host worker2 --cpus 1 --memory 32M --no-checkpoint -- {count}"
+        ).strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/pending/{pinned}", timeout=45)
+        # The worker hands it back, but the scheduler never hears the answer.
+        worker2.succeed("echo lose-poll > /tmp/compute-fault")
+        alice("compute drain worker2")
+        worker2.wait_until_succeeds("test ! -s /tmp/compute-fault", timeout=45)
+        worker1.wait_until_succeeds(f"test ! -e {central}/{pinned}/assigned", timeout=45)
+        worker1.succeed(tick, tick, f"test ! -e {central}/{pinned}/assigned")
+        t.assertIn("waiting for worker2", alice(f"compute status {pinned}"))
+        alice("compute resume --host worker2")
+        worker2.succeed(f"systemctl start {paths}", f"cp /root/keys {keys}")
+        alice(f"compute wait {pinned}")
+        worker1.succeed(f"grep -q ^worker2 {central}/{pinned}/assigned")
+        worker1.succeed(f"test $(grep -c ran {central}/{pinned}/work/count) -eq 1")
+        worker1.fail(f"test -e {queue}/{pinned}")
+
+    with subtest("a paused job stays on a draining worker until it is resumed"):
+        alice("compute pause --host worker1")
+        worker2.succeed(f"systemctl stop {drains}")
+        parked = alice(f"compute submit --cpus 1 --memory 32M --no-checkpoint -- {count}").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/pending/{parked}", timeout=45)
+        alice(f"compute pause {parked}")
+        worker2.succeed(f"test -e {queue}/{parked}/paused")
+        alice("compute resume --host worker1")
+        alice("compute drain worker2")
+        # As if it had waited unstarted for several minutes.
+        worker1.succeed(f"touch -d '-5 min' {central}/{parked}/assigned", tick, tick)
+        worker1.succeed(f"grep -q ^worker2 {central}/{parked}/assigned")
+        worker2.succeed(f"test -e {queue}/pending/{parked}", f"test ! -e {queue}/{parked}/result")
+        alice(f"compute resume {parked}")
+        worker1.wait_until_succeeds(f"grep -q ^worker1 {central}/{parked}/assigned", timeout=45)
+        alice(f"compute wait {parked}")
+        worker1.succeed(f"test $(grep -c ran {central}/{parked}/work/count) -eq 1")
+        alice("compute resume --host worker2")
+        worker2.succeed(f"systemctl start {paths}")
+
+    with subtest("a checkpointed job that has run resumes only on its own worker"):
+        alice("compute pause --host worker1")
+        saved = alice(
+            "compute submit --interval 60 -- ${python} ${beats}"
+        ).strip()
+        worker2.wait_until_succeeds(f"test -s {queue}/{saved}/work/beats", timeout=60)
+        alice(f"compute pause {saved}")
+        worker2.wait_until_succeeds(
+            f"grep -q 'paused after a checkpoint' {queue}/{saved}/log", timeout=90
+        )
+        alice("compute resume --host worker1")
+        alice("compute drain worker2")
+        worker1.succeed(f"touch -d '-5 min' {central}/{saved}/assigned", tick, tick)
+        worker1.succeed(f"grep -q ^worker2 {central}/{saved}/assigned")
+        worker2.succeed(f"test -e {queue}/pending/{saved}", f"test ! -e {queue}/{saved}/result")
+        beats_before = int(worker2.succeed(f"wc -l < {queue}/{saved}/work/beats"))
+        alice(f"compute resume {saved}")
+        worker2.wait_until_succeeds(
+            f"test $(wc -l < {queue}/{saved}/work/beats) -gt {beats_before + 5}", timeout=60
+        )
+        worker2.succeed(f"touch {queue}/{saved}/work/finish")
+        alice(f"compute wait {saved}")
+        worker1.succeed(
+            f"test $(grep -c ran {central}/{saved}/work/ran) -eq 1",
+            f"test $(cat {central}/{saved}/restores) -ge 1",
+        )
+        worker1.fail(f"test -e {queue}/{saved}")
+        alice("compute resume --host worker2")
+
+    with subtest("collection that runs out of space resumes without rerunning the job"):
+        worker1.succeed(
+            "systemctl stop compute-dispatch.timer compute-dispatch.service",
+            "systemctl reset-failed compute-dispatch.service",
+        )
+        big = alice(
+            "compute submit --host worker2 --cpus 1 --memory 32M --no-checkpoint"
+            " -- sh -c 'echo ran >> count; head -c 100M /dev/zero > out'"
+        ).strip()
+        worker1.succeed(tick)
+        worker2.wait_until_succeeds(f"test -e {queue}/{big}/result", timeout=60)
+        filler = f"{central}/filler"
+        free = f"$(( $(stat -f -c '%a*%S' {central}) ))"
+        # Too little room is refused before anything is copied. The
+        # scheduler holds 64 MiB back, so 50 MiB remain for the job's 100 MiB.
+        worker1.succeed(f"fallocate -l $(( {free} - (114 << 20) )) {filler}", tick)
+        worker1.succeed(
+            f"test ! -e {central}/{big}/result",
+            f"test ! -e {central}/{big}/received-result",
+            f"grep -q 'insufficient disk space' {central}/{big}/progress",
+        )
+        # Then the space runs out while the work tree is copied. Hold the
+        # sender until the rest of the filesystem is taken.
+        worker1.succeed(f"rm {filler}")
+        sender = f"[r]sync --server --sender.*{big}/work"
+        worker2.succeed(
+            f"systemd-run --unit=hold-sender -E PATH=/run/current-system/sw/bin sh -c \"until pkill -STOP -f '{sender}'; do :; done\""
+        )
+        worker1.succeed("systemctl start --no-block compute-dispatch.service")
+        worker2.wait_until_succeeds("test $(systemctl show -P ActiveState hold-sender) = inactive", timeout=60)
+        # ext4 keeps some free blocks for its own metadata.
+        worker1.succeed(f"fallocate -l $(( {free} - (1 << 20) )) {filler}")
+        worker2.succeed(f"pkill -CONT -f '{sender}'")
+        worker1.wait_until_succeeds(
+            "systemctl show -P ActiveState compute-dispatch.service | grep -Eqx 'inactive|failed'",
+            timeout=60,
+        )
+        worker1.succeed(f"test ! -e {central}/{big}/result", f"test -e {central}/{big}/received-result")
+        worker2.succeed(f"test ! -e {queue}/{big}/collected")
+        worker1.succeed(f"rm {filler}", tick)
+        worker1.succeed(
+            f"grep -qx completed {central}/{big}/result",
+            f"test $(grep -c ran {central}/{big}/work/count) -eq 1",
+            f"test $(stat -c %s {central}/{big}/work/out) -eq {100 << 20}",
+        )
+        worker2.succeed(f"test -e {queue}/{big}/collected")
+        worker1.succeed("systemctl start compute-dispatch.timer")
+
+    with subtest("a job between retries stays with the worker that ran it"):
+        alice("compute pause --host worker1")
+        # With one drain, worker2 runs one job at a time.
+        worker2.succeed("systemctl stop compute-slot-2.path compute-slot-2.service")
+        flaky = "sh -c 'echo ran >> count; while ! test -e fail; do sleep 1; done; test $(wc -l < count) -ge 2'"
+        retried = alice(
+            f"compute submit --retries 1 --cpus 1 --memory 32M --no-checkpoint -- {flaky}"
+        ).strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/{retried}/started", timeout=45)
+        hold = "sh -c 'while ! test -e finish; do sleep 1; done'"
+        urgent = alice(
+            f"compute submit --host worker2 --priority high --cpus 1 --memory 32M --no-checkpoint -- {hold}"
+        ).strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/pending/{urgent}", timeout=45)
+        # The failed attempt frees the drain, which starts the urgent job first.
+        worker2.succeed(f"touch {queue}/{retried}/work/fail")
+        worker2.wait_until_succeeds(f"test -e {queue}/{urgent}/started", timeout=45)
+        worker2.succeed(f"test -e {queue}/{retried}/retries", f"test ! -e {queue}/{retried}/started")
+        alice("compute resume --host worker1")
+        worker1.succeed(f"touch -d '-5 min' {central}/{retried}/assigned", tick, tick)
+        worker1.succeed(f"grep -q ^worker2 {central}/{retried}/assigned")
+        worker1.fail(f"journalctl -u compute-dispatch.service | grep -F '{retried}: still waiting'")
+        t.assertIn("retrying", alice(f"compute status {retried}"))
+        worker2.succeed(f"touch {queue}/{urgent}/work/finish")
+        alice(f"compute wait {retried} {urgent}")
+        worker1.succeed(f"test $(grep -c ran {central}/{retried}/work/count) -eq 2")
+        worker2.succeed("systemctl start compute-slot-2.path")
 
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute submit --host worker1 --no-checkpoint -- sleep 600").strip()
