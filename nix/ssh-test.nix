@@ -169,6 +169,21 @@ pkgs.testers.runNixOSTest {
         alice(f"compute clean {job}")
         t.assertIn("needs --input", client.fail("su -l alice -c 'compute submit --release-input -- true' 2>&1"))
 
+    with subtest("a running job's working tree can be fetched from a snapshot"):
+        steps = "echo half > partial; while ! test -e finish; do sleep 1; done; echo whole > partial"
+        job = alice(f"compute submit --host worker2 --no-checkpoint -- sh -c '{steps}'").strip()
+        worker2.wait_until_succeeds(f"grep -qx half {queue}/{job}/work/partial", timeout=60)
+        alice(f"compute fetch --snapshot {job} early")
+        t.assertEqual(alice("cat early/partial"), "half\n")
+        worker1.succeed(f"grep -qx half {central}/{job}/snapshot/partial")
+        worker2.succeed(f"test ! -e {queue}/.snapshot-{job}")
+        worker2.succeed(f"touch {queue}/{job}/work/finish")
+        alice(f"compute wait {job}")
+        worker1.succeed(f"test ! -e {central}/{job}/snapshot")
+        alice(f"compute fetch --snapshot {job} late")
+        t.assertEqual(alice("cat late/partial"), "whole\n")
+        alice(f"compute clean {job}")
+
     with subtest("an out-of-memory kill is named and the next job still starts"):
         # tail buffers the newline-free stream until the limit kills it.
         hungry = alice(

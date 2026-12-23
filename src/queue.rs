@@ -53,14 +53,14 @@ pub fn is_id(name: &str) -> bool {
     target_arch = "powerpc",
     target_arch = "powerpc64"
 ))]
-const O_NOFOLLOW: i32 = 0o100_000;
+pub const O_NOFOLLOW: i32 = 0o100_000;
 #[cfg(not(any(
     target_arch = "aarch64",
     target_arch = "arm",
     target_arch = "powerpc",
     target_arch = "powerpc64"
 )))]
-const O_NOFOLLOW: i32 = 0o400_000;
+pub const O_NOFOLLOW: i32 = 0o400_000;
 
 /// The file where a job reports one line of progress, as $COMPUTE_PROGRESS.
 pub const PROGRESS: &str = "report";

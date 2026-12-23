@@ -614,6 +614,17 @@ collected working tree, including inputs. `compute fetch --clean ID DIR`
 then runs `compute clean ID`. The files are synced first, so a failed
 cleanup only prints a warning.
 
+`compute fetch --snapshot ID DIR` also copies an unfinished job's working
+tree as it is now. The worker takes a read-only copy beside its queue,
+where jobs cannot write. On a native Btrfs workspace this is an atomic
+snapshot. Other backends copy file by file, so a file the job is writing
+may be torn. The worker opens the tree without following a symlink, so a
+job cannot redirect the copy. The scheduler pulls the copy into the job's
+`snapshot` directory, the worker removes its own copy, and the client
+fetches from the scheduler. A later snapshot replaces the earlier one, and
+collecting the result removes it. A worker reclaims a copy left behind for
+an hour. For a finished job, the option fetches the result.
+
 ### GPU jobs and CRIU
 
 DMTCP cannot restore CUDA state, but CRIU can when it holds two

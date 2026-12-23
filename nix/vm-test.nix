@@ -185,6 +185,15 @@ pkgs.testers.runNixOSTest {
             root_id = worker.succeed(f"btrfs inspect-internal rootid {path}").strip()
             worker.succeed(f"btrfs qgroup show -p {queue} | grep -E '^0/{root_id} +.*1/42'")
         count = wait_for_lines(20)
+        # A running job's tree can be copied from an atomic read-only snapshot.
+        frozen = f"{queue}/.snapshot-{job_id}"
+        as_tester(f"compute worker snapshot {job_id}")
+        worker.succeed(f"test $(stat -c %i {frozen}) = 256")
+        worker.fail(f"runuser -u tester -- touch {frozen}/forged")
+        as_tester(f"compute worker snapshot {job_id} --remove")
+        worker.succeed(f"test ! -e {frozen}")
+        as_tester(f"compute worker fetch --snapshot {job_id} /tmp/early")
+        worker.succeed("test -s /tmp/early/numbers", f"test ! -e {frozen}")
         environment = worker.succeed("tr '\\0' '\\n' < /proc/$(pgrep -nf '[q]ueued.py')/environ")
         t.assertIn(f"HOME={job}/home\n", environment)
         t.assertNotIn("XDG_STATE_HOME", environment)

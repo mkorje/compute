@@ -44,7 +44,7 @@ const HELP: &str = "Usage:
   compute priority ID high|normal|low
   compute clean ID | --older-than 30d
   compute wake WORKER
-  compute fetch [--clean] ID NEW_DIR
+  compute fetch [--clean|--snapshot] ID NEW_DIR
   compute pause [--gpu] [--host WORKER] | resume [--host WORKER]
   compute drain WORKER
   compute mode [--host WORKER] [background|quiet|idle-only|disabled|unlimited|default]

@@ -224,7 +224,63 @@ fn collect(dir: &Path, id: &str, host: &str, key: &str, verb: &str) -> Result<()
     let result = fs::read(dir.join("received-result"))?;
     publish(dir, "result", &result)?;
     crate::roots::release(dir)?;
+    // The result supersedes any snapshot of the running job.
+    for name in ["snapshot", "snapshot-new"] {
+        if dir.join(name).symlink_metadata().is_ok() {
+            crate::btrfs::remove(&dir.join(name))?;
+        }
+    }
     Ok(())
+}
+
+/// Collect a stable copy of an unfinished job's working tree from its
+/// worker. Returns the part of the job to fetch: its collected result once
+/// there is one, or the new snapshot.
+pub fn snapshot(id: &str) -> Result<&'static str> {
+    let dir = queue::root().join(id);
+    if !dir.join("command").is_file() {
+        return Err("unknown job".into());
+    }
+    // Dispatch skips the job meanwhile, and snapshots take turns.
+    let lock = File::open(&dir)?;
+    lock.lock()?;
+    if dir.join("result").exists() {
+        return Ok("work");
+    }
+    let assigned = read(&dir, "assigned");
+    let Some((host, key)) = assigned.split_once(' ') else {
+        return Err("the job has not reached a worker yet".into());
+    };
+    token(key)?;
+    let control = |args: &[&str]| {
+        ssh(host)
+            .args(["worker-control", id, key])
+            .args(args)
+            .stdout(Stdio::null())
+            .status()
+    };
+    if !control(&["snapshot", id])?.success() {
+        return Err(format!("{host} could not take a snapshot").into());
+    }
+    let partial = dir.join("snapshot-new");
+    if partial.symlink_metadata().is_ok() {
+        crate::btrfs::remove(&partial)?;
+    }
+    let copied = transfer::pull(host, &format!(".snapshot-{id}/"), &partial, &dir);
+    let _ = control(&["snapshot", id, "--remove"]);
+    if let Err(err) = copied {
+        if partial.symlink_metadata().is_ok() {
+            crate::btrfs::remove(&partial)?;
+        }
+        return Err(err);
+    }
+    let current = dir.join("snapshot");
+    if current.symlink_metadata().is_ok() {
+        crate::btrfs::remove(&current)?;
+    }
+    fs::rename(&partial, &current)?;
+    File::open(&dir)?.sync_all()?;
+    Ok("snapshot")
 }
 
 /// Handbacks after failed starts before the scheduler gives up on a job.
@@ -502,7 +558,7 @@ pub fn clean(id: &str) -> Result<()> {
     Ok(())
 }
 
-const SSH_CONFIG: &str = "/etc/compute/ssh_config";
+pub const SSH_CONFIG: &str = "/etc/compute/ssh_config";
 
 // Only fixed verbs and previously validated arguments cross the SSH shell.
 // Wait and retry use the collected copy, so wait also guarantees fetch is ready.
@@ -564,7 +620,7 @@ pub fn route(
     let id = name
         .filter(|s| queue::is_id(s))
         .ok_or("expected scheduler job ID")?;
-    if matches!(action, "retry" | "ready") {
+    if matches!(action, "retry" | "ready" | "snapshot") {
         return Ok(false);
     }
     let dir = queue::root().join(id);

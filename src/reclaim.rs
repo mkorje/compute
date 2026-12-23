@@ -11,6 +11,13 @@ fn stale_upload(name: &str, changed: i64, now: i64) -> bool {
         && now.saturating_sub(changed) > 86400
 }
 
+// A scheduler removes a worker's snapshot copy once it has pulled it.
+fn stale_snapshot(name: &str, changed: i64, now: i64) -> bool {
+    name.strip_prefix(".snapshot-")
+        .is_some_and(crate::queue::is_id)
+        && now.saturating_sub(changed) > 3600
+}
+
 pub fn upload_lock(root: &Path) -> io::Result<File> {
     crate::queue::open_job_file(
         &root.join(".uploads.lock"),
@@ -31,14 +38,15 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
             .as_secs() as i64;
         for entry in fs::read_dir(root)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && stale_upload(
-                    &entry.file_name().to_string_lossy(),
-                    entry.metadata()?.ctime(),
-                    now,
-                )
-            {
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let (name, changed) = (entry.file_name(), entry.metadata()?.ctime());
+            let name = name.to_string_lossy();
+            if stale_upload(&name, changed, now) {
                 crate::btrfs::remove(&entry.path())?;
+            } else if !scheduler && stale_snapshot(&name, changed, now) {
+                crate::transfer::discard(&entry.path())?;
             }
         }
     }
@@ -84,6 +92,14 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snapshot_copies_expire_after_an_hour() {
+        let name = "q-01797914845536547937";
+        assert!(stale_snapshot(&format!(".snapshot-{name}"), 0, 3601));
+        assert!(!stale_snapshot(&format!(".snapshot-{name}"), 1, 3601));
+        assert!(!stale_snapshot(".snapshot-other", 0, 3601));
+    }
+
     #[test]
     fn upload_age_uses_local_change_time_and_exact_token() {
         let name = format!(".upload-{}", "a".repeat(32));

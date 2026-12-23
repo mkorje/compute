@@ -20,6 +20,8 @@ practical and ordinary commands such as `compute status` over SSH.
 - src/gate.rs is the forced command for client and dispatch keys. It runs
   only the compute verbs, rsync server paths and nix-daemon --stdio that
   the peer uses, without a shell. Extend it with any new remote command.
+  A running job can swap its tree for a symlink, so never rsync from a
+  live job tree. Snapshots copy through an O_NOFOLLOW handle instead.
 - src/client.rs and transfer.rs handle client SSH and rsync.
   Preserve argument boundaries. Submission uses a length-prefixed payload.
   Clients use COMPUTE_SCHEDULER only. src/select.rs probes the scheduler inventory.

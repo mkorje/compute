@@ -49,8 +49,13 @@ fn rsync_target<'a>(args: &[&'a str], root: &str) -> Option<(bool, &'a str)> {
     }
     let relative = path.strip_prefix(root)?.strip_prefix('/')?;
     let valid = if sender {
+        // A job, its working tree or snapshot, or a worker's snapshot copy.
         let id = relative.strip_suffix('/').unwrap_or_default();
-        queue::is_id(id.strip_suffix("/work").unwrap_or(id))
+        let id = (id.strip_suffix("/work"))
+            .or_else(|| id.strip_suffix("/snapshot"))
+            .or_else(|| id.strip_prefix(".snapshot-"))
+            .unwrap_or(id);
+        queue::is_id(id)
     } else {
         relative.strip_prefix(".upload-").is_some_and(hex32)
     };
@@ -147,6 +152,19 @@ mod tests {
         )));
         assert!(allowed(&format!(
             "--sender -ltpre.iLsfxCIvu --safe-links . {root}/{ID}/work/"
+        )));
+        // A scheduler's snapshot of a running job, and a worker's copy.
+        assert!(allowed(&format!(
+            "--sender -ltpre.iLsfxCIvu --safe-links . {root}/{ID}/snapshot/"
+        )));
+        assert!(allowed(&format!(
+            "--sender -ltpre.iLsfxCIvu --safe-links . {root}/.snapshot-{ID}/"
+        )));
+        assert!(!allowed(&format!(
+            "--sender -ltpre.iLsfxCIvu . {root}/.snapshot-{ID}/../"
+        )));
+        assert!(!allowed(&format!(
+            "--sender -ltpre.iLsfxCIvu . {root}/.snapshot-x/"
         )));
         // Writing anywhere but a fresh upload, or keeping unsafe symlinks.
         assert!(!allowed(&format!(

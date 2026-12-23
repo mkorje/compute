@@ -767,3 +767,32 @@ fn only_collected_redundant_data_is_reclaimed_under_pressure() {
     assert!(job.join("delivery").exists());
     assert!(job.join("result").exists());
 }
+
+#[test]
+fn a_running_job_can_be_fetched_from_a_stable_copy() {
+    let q = Queue::new("snapshot");
+    let script =
+        "echo half > partial; while ! test -f finish; do sleep 0.05; done; echo whole > partial";
+    let (id, dir) = q.submit(&["--no-checkpoint", "--", "sh", "-c", script]);
+    let drain = q.drain();
+    wait_for("the job", || read(&dir.join("work/partial")) == "half\n");
+    let early = q.0.with_extension("early");
+    q.run(&["fetch", "--snapshot", &id, early.to_str().unwrap()]);
+    assert_eq!(read(&early.join("partial")), "half\n");
+    // The copy beside the queue is gone once fetched.
+    assert!(!q.0.join(format!(".snapshot-{id}")).exists());
+    fs::write(dir.join("work/finish"), "").unwrap();
+    exits(drain);
+    let late = q.0.with_extension("late");
+    q.run(&["fetch", "--snapshot", &id, late.to_str().unwrap()]);
+    assert_eq!(read(&late.join("partial")), "whole\n");
+    for copy in [early, late] {
+        fs::remove_dir_all(copy).unwrap();
+    }
+    // A working tree replaced by a symlink is never followed.
+    let (other, odir) = q.submit(&["--no-checkpoint", "--", "true"]);
+    fs::remove_dir_all(odir.join("work")).unwrap();
+    std::os::unix::fs::symlink(dir.join("work"), odir.join("work")).unwrap();
+    assert!(!q.compute(&["snapshot", &other]).status().unwrap().success());
+    assert!(!q.0.join(format!(".snapshot-{other}")).exists());
+}

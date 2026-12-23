@@ -1,7 +1,11 @@
 //! Prefer native snapshots where supported. Keep supporting old, ordinary work directories.
 use std::{
-    fs, io,
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    fs::{self, File},
+    io,
+    os::{
+        fd::AsRawFd,
+        unix::{fs::MetadataExt, process::CommandExt},
+    },
     path::Path,
     process::Command,
 };
@@ -164,16 +168,22 @@ pub fn use_native(root: &Path) -> io::Result<bool> {
 }
 
 pub fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+    copy_tree_in(None, source, target)
+}
+
+// Copy SOURCE, relative to the directory INSIDE if given, to TARGET.
+fn copy_tree_in(inside: Option<&str>, source: &Path, target: &Path) -> io::Result<()> {
     let policy = if crate::queue::scheduling() {
         None
     } else {
         crate::resources::policy("diskBackend")
     };
     let copy = |mode: &str| {
-        run(Command::new("cp")
-            .args(["-a", mode, "--"])
-            .arg(source)
-            .arg(target))
+        let mut cp = Command::new("cp");
+        if let Some(dir) = inside {
+            cp.current_dir(dir);
+        }
+        run(cp.args(["-a", mode, "--"]).arg(source).arg(target))
     };
     if policy.as_deref() != Some("copy") {
         match copy("--reflink=always") {
@@ -186,8 +196,38 @@ pub fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
             }
         }
     }
-    crate::storage::check(target.parent().unwrap(), crate::jobs::size(source))?;
+    let size = match inside {
+        Some(dir) => crate::jobs::size(&Path::new(dir).join(source)),
+        None => crate::jobs::size(source),
+    };
+    crate::storage::check(target.parent().unwrap(), size)?;
     copy("--reflink=never")
+}
+
+/// Copy the open directory SOURCE to TARGET without looking up its path
+/// again, since a job may have replaced that path with a symlink since.
+/// A Btrfs subvolume becomes an atomic read-only snapshot. Other trees are
+/// copied file by file.
+pub fn freeze(source: &File, target: &Path) -> io::Result<()> {
+    let meta = source.metadata()?;
+    if !meta.is_dir() {
+        return Err(io::Error::other("not a directory"));
+    }
+    // Each helper starts inside the directory through its inherited handle.
+    let inside = format!("/proc/self/fd/{}", source.as_raw_fd());
+    let mut stat = Command::new("stat");
+    stat.current_dir(&inside).args(["-f", "-c", "%T", "."]);
+    // SAFETY: only syscalls before exec.
+    unsafe {
+        stat.pre_exec(crate::caps::drop_all);
+    }
+    let native = meta.ino() == 256 && stat.output()?.stdout.trim_ascii() == b"btrfs";
+    if native {
+        let mut cmd = subvolume();
+        cmd.current_dir(&inside).args(["snapshot", "-r"]);
+        return run(inherit(&mut cmd).arg(".").arg(target));
+    }
+    copy_tree_in(Some(&inside), Path::new("./."), target)
 }
 
 #[cfg(test)]

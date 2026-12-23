@@ -539,6 +539,13 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
     }
     match action {
         "inspect" => return inspect(id, extra == Some("--json")),
+        "snapshot" if queue::scheduling() && extra.is_none() => {
+            println!("{}", crate::scheduler::snapshot(id)?);
+            return Ok(());
+        }
+        "snapshot" if !queue::scheduling() => {
+            return crate::transfer::freeze(id, extra == Some("--remove"));
+        }
         "follow" => {
             let mut file = None;
             loop {

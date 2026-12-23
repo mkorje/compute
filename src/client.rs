@@ -39,10 +39,15 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         .ok_or(HELP)?
         .to_owned();
     let action = action.as_str();
-    let clean = action == "fetch" && args.get(1).is_some_and(|a| a == "--clean");
-    if action == "fetch" && args.len() == 3 + clean as usize {
-        let id = args[1 + clean as usize].to_str().ok_or(HELP)?;
-        transfer::fetch(remote.as_deref(), id, args[2 + clean as usize].as_ref())?;
+    let option = args
+        .get(1)
+        .filter(|a| action == "fetch" && (*a == "--clean" || *a == "--snapshot"));
+    let clean = option.is_some_and(|a| a == "--clean");
+    let skip = option.is_some() as usize;
+    if action == "fetch" && args.len() == 3 + skip {
+        let id = args[1 + skip].to_str().ok_or(HELP)?;
+        let snapshot = option.is_some_and(|a| a == "--snapshot");
+        transfer::fetch(remote.as_deref(), id, args[2 + skip].as_ref(), snapshot)?;
         if clean {
             // The fetched files are already synced, so a failed cleanup only warns.
             let removed = match &remote {
@@ -152,6 +157,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         ("priority", _, Some("high" | "normal" | "low")) => queued,
         ("inspect", _, None | Some("--json")) => queued,
         ("ready" | "follow" | "checkpoint" | "retry" | "logs" | "cancel", _, None) => queued,
+        ("snapshot", _, None | Some("--remove")) => queued,
         (
             "mode",
             None

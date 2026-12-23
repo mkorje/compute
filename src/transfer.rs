@@ -2,9 +2,9 @@ use crate::queue;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::Read;
-use std::path::Path;
-use std::process::Command;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -45,11 +45,16 @@ pub fn receive(cmd: &mut Command, dir: &Path) -> Result<()> {
     }
 }
 
-fn copy(source: &OsStr, destination: &OsStr, local: Option<&Path>) -> Result<()> {
+fn rsync(source: &OsStr, destination: &OsStr) -> Command {
     let mut cmd = Command::new("rsync");
     cmd.args(["-rltp", "--safe-links", "--chmod=Du+rwx", "--fsync", "--"])
         .arg(source)
         .arg(destination);
+    cmd
+}
+
+fn copy(source: &OsStr, destination: &OsStr, local: Option<&Path>) -> Result<()> {
+    let mut cmd = rsync(source, destination);
     if let Some(dir) = local {
         return receive(&mut cmd, dir);
     }
@@ -108,29 +113,127 @@ pub fn stage(root: &str, host: Option<&OsStr>, input: &Path) -> Result<String> {
     Ok(token)
 }
 
-pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path) -> Result<()> {
+/// A worker's read-only copy of a job's working tree, kept beside the
+/// queue where jobs cannot write, until its scheduler collects it.
+fn frozen(id: &str) -> PathBuf {
+    queue::root().join(format!(".snapshot-{id}"))
+}
+
+/// Take a stable copy of a job's working tree on this worker, or REMOVE it.
+pub fn freeze(id: &str, remove: bool) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     if !queue::is_id(id) {
         return Err("expected a queue job ID".into());
     }
-    if let Some(alias) = host
-        && !Command::new("ssh")
-            .arg("--")
-            .arg(alias)
-            .args(["compute", "scheduler", "ready", id])
-            .status()?
-            .success()
-    {
-        return Err("result unavailable, run compute wait before fetching".into());
+    let target = frozen(id);
+    if target.symlink_metadata().is_ok() {
+        discard(&target)?;
     }
-    let source = location(queue::SCHEDULER_ROOT, host, &format!("{id}/work/"))?;
+    if remove {
+        return Ok(());
+    }
+    // The job may have replaced its working tree with a symlink by now.
+    let work = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(queue::O_NOFOLLOW)
+        .open(queue::root().join(id).join("work"))?;
+    crate::btrfs::freeze(&work, &target)?;
+    Ok(())
+}
+
+/// Remove a worker's snapshot copy.
+pub fn discard(target: &Path) -> io::Result<()> {
+    // A copied tree keeps the job's permissions, which may forbid removal.
+    if !crate::btrfs::native(target)? {
+        Command::new("chmod")
+            .args(["-R", "u+w", "--"])
+            .arg(target)
+            .status()?;
+    }
+    crate::btrfs::remove(target)
+}
+
+/// Copy PART of a job from worker HOST into DEST, below DIR. Client sessions
+/// pull outside the dispatch service, so name the scheduler's SSH settings.
+pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path) -> Result<()> {
+    let source = location(queue::DEFAULT_ROOT, Some(host.as_ref()), part)?;
+    fs::create_dir(dest)?;
+    let mut cmd = rsync(&source, dest.as_os_str());
+    let config = crate::scheduler::SSH_CONFIG;
+    if Path::new(config).is_file() {
+        cmd.env("RSYNC_RSH", format!("ssh -F {config}"));
+    }
+    receive(&mut cmd, dir)
+}
+
+/// Copy a job's collected working tree to DESTINATION. With SNAPSHOT, an
+/// unfinished job's tree comes from a stable copy taken now.
+pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path, snapshot: bool) -> Result<()> {
+    if !queue::is_id(id) {
+        return Err("expected a queue job ID".into());
+    }
+    let mut part = "work".to_owned();
+    let mut local = false;
+    match host {
+        Some(alias) if snapshot => {
+            let reply = Command::new("ssh")
+                .arg("--")
+                .arg(alias)
+                .args(["compute", "scheduler", "snapshot", id])
+                .stderr(Stdio::inherit())
+                .output()?;
+            if !reply.status.success() {
+                return Err("snapshot unavailable".into());
+            }
+            part = match reply.stdout.trim_ascii() {
+                b"work" => "work".into(),
+                b"snapshot" => "snapshot".into(),
+                _ => return Err("unexpected snapshot reply".into()),
+            };
+        }
+        Some(alias) => {
+            if !Command::new("ssh")
+                .arg("--")
+                .arg(alias)
+                .args(["compute", "scheduler", "ready", id])
+                .status()?
+                .success()
+            {
+                return Err("result unavailable, run compute wait before fetching".into());
+            }
+        }
+        None if snapshot && queue::scheduling() => part = crate::scheduler::snapshot(id)?.into(),
+        None if snapshot && !queue::root().join(id).join("result").exists() => {
+            freeze(id, false)?;
+            (part, local) = (format!(".snapshot-{id}"), true);
+        }
+        None => {}
+    }
+    let relative = if local {
+        format!("{part}/")
+    } else {
+        format!("{id}/{part}/")
+    };
+    let copied = copy_out(host, id, &relative, destination);
+    if local {
+        let removed = freeze(id, true);
+        return copied.and(removed);
+    }
+    copied
+}
+
+fn copy_out(host: Option<&OsStr>, id: &str, relative: &str, destination: &Path) -> Result<()> {
+    let source = location(queue::SCHEDULER_ROOT, host, relative)?;
     fs::create_dir(destination)?;
     let dest = destination.canonicalize()?;
-    if host.is_none() && dest.starts_with(queue::root().join(id).join("work")) {
+    if host.is_none() && dest.starts_with(queue::root().join(relative.trim_end_matches('/'))) {
         fs::remove_dir(&dest)?;
         return Err("destination is inside the source directory".into());
     }
     let copied = (|| {
         let bytes = match host {
+            // A snapshot is checked while it arrives.
+            Some(_) if !relative.ends_with("/work/") => 0,
             Some(alias) => {
                 crate::storage::remote(alias.to_str().ok_or("invalid alias")?, false, id)?
             }
