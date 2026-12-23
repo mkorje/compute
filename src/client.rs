@@ -24,11 +24,14 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         args.remove(1);
         args[0] = "follow".into();
     }
-    if args.first().is_some_and(|a| a == "inspect" || a == "wait")
+    if args.first().is_some_and(|a| a == "inspect")
         && args.get(1).is_some_and(|a| a == "--json")
         && args.len() == 3
     {
         args.swap(1, 2);
+    }
+    if args.first().is_some_and(|a| a == "wait") {
+        return wait(&args[1..], remote);
     }
     let action = args
         .first()
@@ -145,7 +148,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         }
         ("clean", _, None) => queued,
         ("priority", _, Some("high" | "normal" | "low")) => queued,
-        ("inspect" | "wait", _, None | Some("--json")) => queued,
+        ("inspect", _, None | Some("--json")) => queued,
         ("ready" | "follow" | "checkpoint" | "retry" | "logs" | "cancel", _, None) => queued,
         (
             "mode",
@@ -235,4 +238,36 @@ fn remove(id: &str) -> Result<(), Box<dyn Error>> {
     } else {
         crate::jobs::remove(id)
     }
+}
+
+// One connection waits for every job, so a driver need not hold one per job.
+fn wait(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error>> {
+    let (mut any, mut json, mut ids) = (false, false, Vec::new());
+    for arg in args {
+        match arg.to_str().ok_or(HELP)? {
+            "--any" => any = true,
+            "--json" => json = true,
+            id if queue::is_id(id) => {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            _ => return Err(HELP.into()),
+        }
+    }
+    if ids.is_empty() {
+        return Err(HELP.into());
+    }
+    if let Some(host) = remote {
+        return Err(Command::new("ssh")
+            .arg("--")
+            .arg(host)
+            .args(["compute", "scheduler", "wait"])
+            .args(any.then_some("--any"))
+            .args(json.then_some("--json"))
+            .args(&ids)
+            .exec()
+            .into());
+    }
+    std::process::exit(crate::jobs::wait(&ids, any, json)?)
 }

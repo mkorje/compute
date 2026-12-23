@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -313,6 +313,47 @@ fn management() {
     assert_ne!(retry.trim(), a);
     q.run(&["clean", "--older-than", "1s"]);
     assert!(!da.exists());
+}
+
+#[test]
+fn one_wait_follows_several_jobs() {
+    let q = Queue::new("waits");
+    let (ok, _) = q.submit(&["--no-checkpoint", "--", "true"]);
+    let (bad, _) = q.submit(&["--no-checkpoint", "--", "sh", "-c", "exit 3"]);
+    let gate = "while ! test -f release; do sleep 0.05; done; exit 4";
+    let (held, held_dir) = q.submit(&["--no-checkpoint", "--", "sh", "-c", gate]);
+    let drain = q.drain();
+    let first = q.compute(&["wait", "--any", &held, &ok]).output().unwrap();
+    assert_eq!(first.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(first.stdout).unwrap(),
+        format!("{ok} completed\n")
+    );
+    let mut all = q
+        .compute(&["wait", "--json", &held, &bad, &ok, &bad])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sleep(Duration::from_millis(500));
+    assert!(all.try_wait().unwrap().is_none());
+    fs::write(held_dir.join("work/release"), "").unwrap();
+    let all = all.wait_with_output().unwrap();
+    exits(drain);
+    // The first failure in the order given decides the status, not the
+    // first to finish.
+    assert_eq!(all.status.code(), Some(4));
+    let records = String::from_utf8(all.stdout).unwrap();
+    assert_eq!(records.lines().count(), 3, "{records}");
+    for id in [&ok, &bad, &held] {
+        let start = format!(r#"{{"id":"{id}""#);
+        assert!(records.lines().any(|l| l.starts_with(&start)), "{records}");
+    }
+    let unknown = q
+        .compute(&["wait", &ok, "q-00000000000000000000"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown job: q-0"));
+    assert!(!q.compute(&["wait", "--any"]).status().unwrap().success());
 }
 
 #[test]

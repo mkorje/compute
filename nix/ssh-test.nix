@@ -153,8 +153,13 @@ pkgs.testers.runNixOSTest {
             " -- sh -c 'head -c 512M /dev/zero | tail'"
         ).strip()
         after = alice("compute submit --host worker1 --no-checkpoint -- true").strip()
-        t.assertEqual("137", alice(f"compute wait {hungry}; echo $?").strip())
-        alice(f"compute wait {after}")
+        # One connection waits for both and returns the failure's status.
+        waited = alice(f"compute wait {after} {hungry}; echo $?").splitlines()
+        t.assertEqual(sorted(waited[:2]), sorted([
+            f"{after} completed",
+            f"{hungry} failed (out of memory at the 64 MiB limit)",
+        ]))
+        t.assertEqual(waited[2:], ["137"])
         t.assertIn("failed (out of memory at the 64 MiB limit)", alice(f"compute status {hungry}"))
         t.assertIn("compute: killed: out of memory at the 64 MiB limit", alice(f"compute logs {hungry}"))
         record = alice(f"compute wait --json {hungry}; true")

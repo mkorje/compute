@@ -444,6 +444,63 @@ pub fn remove(id: &str) -> Result<()> {
     Ok(())
 }
 
+// The exit status that waiting on a finished job reports.
+fn exit_code(dir: &Path) -> i32 {
+    match read(dir, "result").as_str() {
+        "completed" => 0,
+        "cancelled" => 130,
+        "timed out" => 124,
+        result if result.starts_with("failed to start") => 125,
+        _ => read(dir, "exit")
+            .parse::<i32>()
+            .ok()
+            .filter(|n| *n != 0)
+            .unwrap_or(1),
+    }
+}
+
+/// Wait until every job, or with ANY the first of them, has finished. With
+/// several jobs or ANY, report each finished job on its own line, as a JSON
+/// record with JSON. A single job prints only its JSON record, if asked.
+/// Returns the first nonzero exit status of the reported jobs, in the order
+/// given, or zero.
+pub fn wait(ids: &[&str], any: bool, json: bool) -> Result<i32> {
+    let root = queue::root();
+    for id in ids {
+        if !root.join(id).join("command").is_file() {
+            return Err(format!("unknown job: {id}").into());
+        }
+    }
+    let mut waiting = ids.to_vec();
+    let mut reported = Vec::new();
+    loop {
+        for id in waiting.clone() {
+            let dir = root.join(id);
+            if dir.join("result").exists() {
+                if json {
+                    inspect(id, true)?;
+                } else if ids.len() > 1 || any {
+                    println!("{id} {}", read(&dir, "result"));
+                }
+                waiting.retain(|other| *other != id);
+                reported.push(id);
+            } else if !dir.exists() {
+                return Err(format!("job removed: {id}").into());
+            }
+        }
+        if waiting.is_empty() || (any && !reported.is_empty()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Ok(ids
+        .iter()
+        .filter(|id| reported.contains(id))
+        .map(|id| exit_code(&root.join(id)))
+        .find(|code| *code != 0)
+        .unwrap_or(0))
+}
+
 pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
     let d = queue::root().join(id);
     if !d.join("command").is_file() {
@@ -451,30 +508,6 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
     }
     match action {
         "inspect" => return inspect(id, extra == Some("--json")),
-        "wait" => {
-            while !d.join("result").exists() {
-                if !d.exists() {
-                    return Err("job removed".into());
-                }
-                thread::sleep(Duration::from_millis(250));
-            }
-            let result = read(&d, "result");
-            let code = match result.as_str() {
-                "completed" => 0,
-                "cancelled" => 130,
-                "timed out" => 124,
-                result if result.starts_with("failed to start") => 125,
-                _ => read(&d, "exit")
-                    .parse::<i32>()
-                    .ok()
-                    .filter(|n| *n != 0)
-                    .unwrap_or(1),
-            };
-            if extra == Some("--json") {
-                inspect(id, true)?;
-            }
-            std::process::exit(code);
-        }
         "follow" => {
             let mut file = None;
             loop {

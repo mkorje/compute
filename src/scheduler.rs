@@ -460,7 +460,7 @@ pub fn route(
     let id = name
         .filter(|s| queue::is_id(s))
         .ok_or("expected scheduler job ID")?;
-    if matches!(action, "wait" | "retry" | "ready") {
+    if matches!(action, "retry" | "ready") {
         return Ok(false);
     }
     let dir = queue::root().join(id);
@@ -506,6 +506,7 @@ pub fn route(
 pub fn control(id: &str, key: &str, args: Vec<std::ffi::OsString>) -> Result<()> {
     token(key)?;
     if !queue::is_id(id)
+        || args.len() > 3
         || args.get(1).is_none_or(|s| s != id)
         || read(&queue::root().join(id), "delivery") != key
     {

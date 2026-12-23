@@ -160,7 +160,7 @@ compute clean --older-than 30d
 - [x] Requeue a job that fails before it starts without using a retry.
   Hand it back to the scheduler after repeated failures, and finally
   report `failed to start` with exit code 125.
-- [ ] Wait for several jobs over one connection with `compute wait ID...`,
+- [x] Wait for several jobs over one connection with `compute wait ID...`,
   or for the first of them with `--any`.
 - [ ] Show one line of job-reported progress, written to
   `$COMPUTE_PROGRESS`, in `compute status`.

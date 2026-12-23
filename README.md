@@ -330,6 +330,7 @@ compute pause "$id"
 compute resume "$id"
 compute priority "$id" high
 compute wait "$id"
+compute wait --any --json "$a" "$b" "$c"
 compute retry "$id"
 compute clean "$id"
 compute clean --older-than 30d
@@ -341,6 +342,12 @@ independent of queue-wide holds. Manual checkpoints are asynchronous.
 Check the log for completion. Wait returns the job exit code, 124 for
 a time limit, 125 when compute could not start it, 130 for cancellation
 or 1 for a worker failure.
+
+One `compute wait` can follow several jobs over a single connection. It
+prints `ID RESULT` as each job finishes, or with `--json` one record per
+line, and returns once all have finished. `--any` returns after the first,
+reporting every job finished by then. Either way the status is the first
+nonzero exit code among the reported jobs, in the order given, or 0.
 
 A failure before the job runs, such as a cgroup or sandbox error, does not
 use a retry. The worker tries again after 2 and 10 seconds, and status

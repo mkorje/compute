@@ -38,7 +38,8 @@ const HELP: &str = "Usage:
   compute nodes
   compute status [ID]
   compute checkpoint|retry|pause|resume|cancel ID
-  compute inspect|wait ID [--json]
+  compute inspect ID [--json]
+  compute wait [--any] [--json] ID...
   compute logs [-f] ID
   compute priority ID high|normal|low
   compute clean ID | --older-than 30d
