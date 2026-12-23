@@ -26,18 +26,23 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Verify worker draining during maintenance and interrupted handoffs | §5 |
-| 2 | Budget host RAM for GPU parking and checkpoints | §8.2 |
-| 3 | Wait for VRAM on restore and retry transient failures | §7 |
-| 4 | Evict only enough jobs to relieve memory pressure | §8.3 |
-| 5 | Measure desktop responsiveness and server workloads under contention | §8.6 |
-| 6 | Adjust CPU quotas gradually | §8.4 |
-| 7 | Improve GPU contention detection using hardware measurements | §8.5 |
-| 8 | Restore multi-process DMTCP jobs | §7 |
+| 1 | Deploy, then verify auseklis storage, signed closures, a wake cycle and a drain during an update on real hosts | §2, §5, §6, §8.1 |
+| 2 | Test interrupted handoffs, disk exhaustion mid-dump and the DMTCP hang seen on auseklis | §5, §7, §8.1 |
+| 3 | Explain why a job is waiting | §1 |
+| 4 | Budget host RAM for GPU parking and checkpoints | §8.2 |
+| 5 | Wait for VRAM on restore and retry transient failures | §7 |
+| 6 | Evict only enough jobs to relieve memory pressure | §8.3 |
+| 7 | Keep small jobs from starving large ones and rank workers by fit | §1 |
+| 8 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
+| 9 | Arrays and dependencies | §4 |
+| 10 | Avoid repeated input transfers | §5, storage step 9 |
+| 11 | Preflight checkpoints, keep several generations and restore multi-process DMTCP jobs | §7 |
 
-Protecting filesystems from exhaustion (§8.1), including disk requests in
-placement, proceeds in parallel. Add regression tests with each change. Arrays, migration, power policies and
-application-specific recovery remain on the broader roadmap below.
+Real-host steps need someone at the machines, so code work can continue
+between them. The scheduler now withdraws unstarted jobs on its own, so step 2
+guards against duplicate or lost jobs before the memory work. Add regression
+tests with each change. Notifications, power policies, migration and
+workload-specific helpers remain on the broader roadmap below.
 
 ## 1. Resource-aware scheduling · very high
 
@@ -49,7 +54,7 @@ compute nodes
 ```
 
 - [x] Probe workers, skip paused and unreachable hosts, prefer shorter queues and lower load per CPU.
-- [x] Support a single CPU slot by default per worker under shared idle scheduling and memory limits.
+- [x] Run each job in its own service under shared idle scheduling and memory limits.
 - [x] Carry explicit CPU, RAM, GPU and VRAM requests through submission.
 - [x] Advertise available CPU, memory, GPU policy, free VRAM and checkpoint support.
 - [x] Filter workers before ranking by load. Check CPU count, available RAM, GPU eligibility, VRAM and CRIU support.
@@ -265,7 +270,7 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [ ] Retain multiple selectable generations and fall back on corruption.
 - [ ] Verify integrity and record kernel, driver and environment compatibility.
 - [ ] Adapt intervals to cost and potential lost work.
-- [ ] Explore incremental images, compression for CRIU and storage quotas.
+- [ ] Explore incremental images and CRIU compression (§8.1 phase 6).
 - [x] Pair DMTCP images with optional working-tree reflinks.
 - [x] Detect a DMTCP checkpoint with more than one process, refuse checkpoint
   requests without waiting and explain the failure in the job log.
@@ -279,7 +284,8 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   without failing. Consider stopping periodic checkpoints once a job is
   known to be unrestorable. DMTCP 4.1.1 acknowledges `dmtcp_command
   --interval` but keeps the old interval.
-- [ ] Extend filesystem consistency to CRIU.
+- [x] Pair CRIU images with the working tree, captured after each dump
+  before tasks resume.
 - [ ] Keep a parked job suspended when VRAM is insufficient. Show the
   reason in `compute status`, retry transient allocation failures with
   backoff and surface permanent restore errors. Test cancellation while
