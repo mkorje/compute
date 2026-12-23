@@ -205,6 +205,29 @@ pkgs.testers.runNixOSTest {
         worker1.succeed(f"test ! -e {central}/{job}", f"test ! -e {queue}/{job}")
         client.fail(f"su -l alice -c 'compute status {job}'")
 
+    with subtest("named dependencies gate a distributed array and join"):
+        first = alice(
+            "compute submit --name generate --host worker1 --no-checkpoint"
+            " -- sh -c 'while ! test -e release; do sleep 1; done'"
+        ).strip()
+        members = alice(
+            "compute submit --name samples --array 3-5 --after generate --input project"
+            " --no-checkpoint -- sh -c 'echo $COMPUTE_ARRAY_INDEX > index; cat input'"
+        ).splitlines()
+        t.assertEqual(len(members), 3)
+        last = alice("compute submit --after-all samples --no-checkpoint -- true").strip()
+        worker1.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=60)
+        worker1.succeed(tick)
+        for element in members + [last]:
+            worker1.succeed(f"test ! -e {central}/{element}/assigned")
+        t.assertEqual(json.loads(alice(f"compute inspect --json {last}"))["dependencies"], members)
+        worker1.succeed(f"touch {queue}/{first}/work/release")
+        alice(f"timeout 150 compute wait {last}")
+        for index, element in enumerate(members, 3):
+            alice(f"compute fetch {element} sample{index}")
+            t.assertEqual(alice(f"cat sample{index}/index").strip(), str(index))
+            t.assertIn("data", alice(f"compute logs {element}"))
+
     with subtest("the scheduler can release its input copy once a job starts"):
         held = "sh -c 'cp input copied; while ! test -e finish; do sleep 1; done'"
         job = alice(

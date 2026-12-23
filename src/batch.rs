@@ -60,6 +60,14 @@ pub fn submit(
     let mut job = queue::decode(data)?;
     let array = job.meta.array.take();
     let count = array.map_or(1, |(lo, hi)| hi - lo + 1);
+    if !job.meta.dependencies.is_empty() {
+        return Err("expected unresolved dependencies".into());
+    }
+    job.meta.dependencies = resolve(&root, &job.meta.after)?;
+    job.meta.after.clear();
+    if job.meta.dependencies.len().saturating_mul(count as usize) > 1_000_000 {
+        return Err("too many dependency edges in one submission".into());
+    }
     let start = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let ids: Vec<_> = (0..count)
         .map(|i| format!("q-{:020}", start + u128::from(i)))
@@ -94,6 +102,13 @@ pub fn submit(
                 Some((target, wake, id)),
                 None,
             )?;
+            if !job.meta.dependencies.is_empty() {
+                queue::publish(
+                    &root.join(id),
+                    NEEDS,
+                    job.meta.dependencies.join("\n").as_bytes(),
+                )?;
+            }
             if release && input.is_some() {
                 queue::publish(&root.join(id), scheduler::RELEASE, b"")?;
             }
@@ -107,4 +122,114 @@ pub fn submit(
     fs::remove_file(root.join(JOURNAL))?;
     File::open(root)?.sync_all()?;
     Ok(list)
+}
+
+// Resolve once against older, fully submitted jobs. Forward references
+// cannot enter the graph, so neither can cycles.
+fn resolve(root: &Path, refs: &[(bool, String)]) -> Result<Vec<String>> {
+    if refs.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut jobs = std::collections::BTreeMap::new();
+    for id in queue::ids(root)? {
+        let dir = root.join(&id);
+        if !dir.join("route").try_exists()? && !dir.join("result").try_exists()? {
+            continue;
+        }
+        let meta = queue::decode(&queue::read_job_file(&dir.join("command"))?)?.meta;
+        jobs.insert(id, meta);
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for (all, name) in refs {
+        let mut matches = jobs.iter().filter(|(id, m)| {
+            if queue::is_id(name) {
+                *id == name
+            } else {
+                m.name == *name
+            }
+        });
+        let (id, first) = matches
+            .next()
+            .ok_or_else(|| format!("unknown dependency: {name}"))?;
+        if *all && !first.group.is_empty() {
+            if matches.any(|(_, m)| m.group != first.group) {
+                return Err(format!("ambiguous array name: {name}, use an element ID").into());
+            }
+            let group: Vec<_> = jobs
+                .iter()
+                .filter(|(_, m)| m.group == first.group)
+                .map(|(id, _)| id.clone())
+                .collect();
+            if group.len() != first.count as usize {
+                return Err(format!("incomplete array: {name}, some elements were removed").into());
+            }
+            ids.extend(group);
+        } else {
+            if matches.next().is_some() || (!queue::is_id(name) && first.count > 1) {
+                return Err(
+                    format!("ambiguous dependency: {name}, use an ID or --after-all").into(),
+                );
+            }
+            ids.insert(id.clone());
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+pub const NEEDS: &str = "needs";
+
+// The separate marker is removed durably once all predecessors succeed.
+// This permits cleaning old results without invalidating later handoffs.
+pub fn ready(dir: &Path) -> Result<bool> {
+    let marker = dir.join(NEEDS);
+    if !marker.try_exists()? {
+        return Ok(true);
+    }
+    let needs = fs::read_to_string(&marker)?;
+    if needs.is_empty() {
+        return Err("empty dependency record".into());
+    }
+    let mut waiting = false;
+    for id in needs.lines() {
+        if !queue::is_id(id) {
+            return Err("invalid dependency record".into());
+        }
+        let parent = queue::root().join(id);
+        if parent.join("result").try_exists()? {
+            if queue::read_job_file(&parent.join("result"))? == b"completed" {
+                continue;
+            }
+        } else if parent.join("command").try_exists()? {
+            waiting = true;
+            continue;
+        }
+        queue::conclude(dir, &format!("dependency failed ({id})"))?;
+        crate::roots::release(dir)?;
+        fs::remove_file(dir.join("route"))?;
+        File::open(dir)?.sync_all()?;
+        return Ok(false);
+    }
+    if waiting {
+        return Ok(false);
+    }
+    fs::remove_file(marker)?;
+    File::open(dir)?.sync_all()?;
+    Ok(true)
+}
+
+// Called under the same lock as submit, before deleting terminal jobs.
+pub fn pinned(root: &Path) -> Result<std::collections::HashSet<String>> {
+    let mut ids = std::collections::HashSet::new();
+    for id in queue::ids(root)? {
+        let dir = root.join(id);
+        if !dir.join("route").try_exists()? {
+            continue;
+        }
+        match fs::read_to_string(dir.join(NEEDS)) {
+            Ok(list) => ids.extend(list.lines().map(str::to_owned)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(ids)
 }

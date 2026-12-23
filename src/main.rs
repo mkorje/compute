@@ -39,7 +39,7 @@ const HELP: &str = "Usage:
   compute submit [--host WORKER] [--wake] [--input DIR|--input-from ID [--release-input]] [--criu] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
     [--cpus N] [--memory SIZE] [--disk SIZE] [--threads N] [--gpu] [--vram SIZE] (before --)
     [--devshell FLAKE | --package INSTALLABLE | --flake INSTALLABLE]
-    [--array FIRST-LAST]
+    [--array FIRST-LAST] [--after ID|NAME] [--after-all ID|NAME]
     [--name TEXT] [--description TEXT] [--time-limit 2h] [--retries N] [--priority high|normal|low]
   compute nodes
   compute status [ID]

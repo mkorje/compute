@@ -26,6 +26,11 @@ practical and ordinary commands such as `compute status` over SSH.
   Preserve argument boundaries. Submission uses a length-prefixed payload.
   Clients use COMPUTE_SCHEDULER only. src/select.rs probes the scheduler inventory.
   All submissions print a scheduler ID. --host is a placement constraint.
+- src/batch.rs expands arrays and resolves dependencies on the scheduler.
+  Hold its lock while listing jobs for dispatch, staging a submission or
+  removing results. A journal protects against dispatching a partial batch.
+  The needs marker pins prerequisite results until the scheduler accepts
+  them. Array elements are ordinary independent jobs after submission.
 - src/queue.rs owns a persistent queue per host. A systemd path unit
   watches pending links. Publish results before unlinking. Keep uncheckpointed
   jobs from replaying after an interruption. The queue runs trusted commands

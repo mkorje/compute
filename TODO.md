@@ -29,9 +29,8 @@ Checked items track implementation. Hardware validation is tracked separately.
 | 1 | Run CUDA jobs through the deployed keeper on auseklis, then restore one after a real reboot | §8.6 |
 | 2 | Return a worker that compute woke to sleep, unless someone used it | §6 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 4 | Arrays and dependencies | §4 |
-| 5 | Avoid repeated input transfers | §5, storage step 9 |
-| 6 | Preflight checkpoints and keep several generations | §7 |
+| 4 | Avoid repeated input transfers | §5, storage step 9 |
+| 5 | Preflight checkpoints and keep several generations | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
 between them. The scheduler withdraws unstarted jobs and the worker now
@@ -196,7 +195,7 @@ Input size      340 MiB
 Output size     1.8 GiB
 ```
 
-## 4. Arrays and dependencies · high
+## 4. Arrays and dependencies · implemented
 
 ```sh
 compute submit --array 1-100 -- ./simulation
@@ -207,8 +206,13 @@ compute submit --after-all process -- ./aggregate
 
 - [x] Pass each array element its own `COMPUTE_ARRAY_INDEX`.
 - [x] Distribute independent elements as workers become available.
-- [ ] Implement named dependencies and joins across arrays.
-- [ ] Specify failure, retry, cancellation and input handoff semantics.
+- [x] Implement named dependencies and joins across arrays.
+- [x] Specify failure, retry, cancellation and input handoff semantics.
+
+See README.md for success-only joins, per-element IDs and explicit data
+handoff. tests/control.rs exercises submission recovery, worker execution,
+cleanup, retries and failure propagation. nix/ssh-test.nix follows a named
+dependency through an array and a join over SSH.
 
 ## 5. Single central scheduling and offline workers · high
 

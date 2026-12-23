@@ -403,6 +403,42 @@ each ID or pass several to `compute wait`. Inspect reports `array_index` and
 `array_id` (the ID of the first element). Retrying one element preserves
 its index and creates an independent job.
 
+### Dependencies and array joins
+
+```sh
+compute submit --name generate -- ./generate
+compute submit --after generate --name samples --array 1-50 -- ./simulate
+compute submit --after-all samples -- ./summarise
+```
+
+Use `--after ID` for one job or one array element. Use `--after-all ID`
+with any element ID for the entire array. Both options also accept a unique
+job or array name. Repeat them to require multiple successes. The scheduler
+resolves names to existing IDs once at submission. It rejects unknown names,
+ambiguous names and joins over partially cleaned arrays. Use IDs when
+repeating an experiment with the same names. A submission can specify at
+most one million dependency edges across all its elements.
+
+Each job waits on the scheduler until every prerequisite has completed
+successfully and its result has been collected. This consumes no worker slot.
+`compute status` reports which job is blocking placement. `compute inspect --json ID`
+includes the resolved `dependencies`. Cleanup preserves results
+needed by waiting jobs until the scheduler has processed them.
+
+Automatic retries count as part of the original job. A terminal failure,
+timeout or cancellation makes dependent jobs finish with state
+`dependency_failed` and a nonzero wait status. Sibling jobs continue.
+Cancelling a dependent leaves its prerequisites alone. Manual retry creates
+a new ID and cannot change an existing dependency. Resubmit a blocked or
+skipped job with the replacement ID. A job that already passed its
+dependencies can be retried even after its prerequisites have been cleaned.
+
+Dependencies control execution order only. Each command starts in its own
+workspace. Use `--input-from ID` to share the original inputs. To process
+outputs from another job, wait for it, fetch its results and submit those
+files with `--input`. In the example the summary command must already have
+access to the data it needs.
+
 ### Managing jobs
 
 Use the ID printed by submit.

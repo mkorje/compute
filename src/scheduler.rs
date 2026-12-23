@@ -490,6 +490,9 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet) -> Result<()> {
         File::open(dir)?.sync_all()?;
         return Ok(());
     }
+    if !crate::batch::ready(dir)? {
+        return Ok(());
+    }
     if dir.join("paused").exists() || queue::paused(&queue::root()) {
         return Ok(());
     }
@@ -610,6 +613,10 @@ pub fn tick() -> Result<()> {
 pub fn clean(id: &str) -> Result<()> {
     let dir = queue::root().join(id);
     let _lock = crate::jobs::finished(&dir)?;
+    let _guard = crate::batch::lock(&queue::root())?;
+    if crate::batch::pinned(&queue::root())?.contains(id) {
+        return Err("another job is waiting on this result".into());
+    }
     if dir.join("route").exists() {
         return Err("collection acknowledgement pending, try again later".into());
     }

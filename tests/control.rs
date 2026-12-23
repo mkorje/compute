@@ -1092,3 +1092,124 @@ fn abandoned_batch_rolls_back_before_new_submissions() {
     assert!(!hub.0.join(id).exists());
     assert!(hub.0.join(new).join("route").exists());
 }
+
+impl Queue {
+    // Hold placement fleet-wide to exercise dependency decisions without
+    // contacting any worker. Each tick is a fresh scheduler process.
+    fn dispatch_held(&self) {
+        fs::write(self.0.join("paused"), "").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_compute"))
+            .arg("dispatch")
+            .env("COMPUTE_QUEUE_DIR", &self.0)
+            .env("COMPUTE_WORKERS", "desktop server")
+            .env("COMPUTE_CAPACITY", "")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    fn complete(&self, id: &str, result: &str) {
+        let dir = self.0.join(id);
+        fs::write(dir.join("result"), result).unwrap();
+        fs::remove_file(dir.join("route")).unwrap();
+    }
+}
+
+#[test]
+fn dependencies_bind_once_and_join_every_index() {
+    let q = Queue::new("dependencies");
+    let first = q.hub(&["submit", "--name", "one job", "--", "true"]);
+    let group = q.hub(&[
+        "submit", "--after", "one job", "--name", "samples", "--array", "1-3", "--", "true",
+    ]);
+    let ids: Vec<_> = group.lines().collect();
+    let join = q.hub(&[
+        "submit",
+        "--after-all",
+        "samples",
+        "--after",
+        &first,
+        "--after",
+        ids[1],
+        "--",
+        "true",
+    ]);
+    let another = q.hub(&["submit", "--after-all", ids[2], "--", "true"]);
+    let element = q.hub(&["submit", "--after", ids[0], "--", "true"]);
+    let needs = |id: &str| read(&q.0.join(id).join("needs"));
+    assert_eq!(needs(&join), format!("{first}\n{group}"));
+    assert_eq!(needs(&another), group);
+    assert_eq!(needs(&element), ids[0]);
+    q.hub(&["submit", "--name", "one job", "--", "true"]);
+    for (flag, value) in [
+        ("--after", "one job"),
+        ("--after", "samples"),
+        ("--after-all", "missing"),
+    ] {
+        assert!(
+            !q.central(&["submit", flag, value, "--", "true"])
+                .status
+                .success()
+        );
+    }
+    assert!(q.hub(&["status", ids[0]]).contains(&first));
+    q.dispatch_held();
+    for id in &ids {
+        assert_eq!(needs(id), first);
+    }
+    q.complete(&first, "completed");
+    assert!(!q.central(&["clean", &first]).status.success());
+    q.dispatch_held();
+    for id in &ids {
+        assert!(needs(id).is_empty());
+    }
+    q.complete(ids[0], "completed");
+    q.dispatch_held();
+    assert!(needs(&element).is_empty());
+    assert!(!needs(&join).is_empty());
+    q.complete(ids[1], "completed");
+    q.dispatch_held();
+    assert!(!needs(&join).is_empty());
+    q.complete(ids[2], "completed");
+    q.dispatch_held();
+    assert!(needs(&join).is_empty() && needs(&another).is_empty());
+    q.hub(&["clean", ids[1]]);
+    assert!(
+        !q.central(&["submit", "--after-all", "samples", "--", "true"])
+            .status
+            .success()
+    );
+    q.dispatch_held();
+    assert!(q.0.join(join).join("route").exists());
+}
+
+#[test]
+fn cancellation_and_failure_propagate_without_placement() {
+    let q = Queue::new("dependency-failure");
+    let group = q.hub(&[
+        "submit", "--name", "parents", "--array", "1-2", "--", "true",
+    ]);
+    let first = group.lines().next().unwrap();
+    let join = q.hub(&["submit", "--after-all", "parents", "--", "true"]);
+    let next = q.hub(&["submit", "--after", &join, "--", "true"]);
+    q.hub(&["cancel", first]);
+    q.dispatch_held();
+    q.dispatch_held();
+    for id in [&join, &next] {
+        let dir = q.0.join(id);
+        assert!(!dir.join("assigned").exists() && !dir.join("route").exists());
+        assert!(
+            q.hub(&["inspect", id, "--json"])
+                .contains("\"state\":\"dependency_failed\"")
+        );
+        assert!(!q.central(&["wait", id]).status.success());
+        assert!(!q.central(&["retry", id]).status.success());
+    }
+    let bad = q.hub(&["submit", "--retries", "2", "--", "false"]);
+    let child = q.hub(&["submit", "--after", &bad, "--", "true"]);
+    fs::write(q.0.join(&bad).join("retries"), "1").unwrap();
+    q.dispatch_held();
+    assert!(q.0.join(&child).join("needs").exists());
+    q.complete(&bad, "failed (exit status: 1)");
+    q.dispatch_held();
+    assert!(read(&q.0.join(child).join("result")).contains(&bad));
+}

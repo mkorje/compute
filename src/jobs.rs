@@ -12,6 +12,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Default)]
 pub struct Metadata {
     pub name: String,
+    pub after: Vec<(bool, String)>,
+    pub dependencies: Vec<String>,
     pub array: Option<(u32, u32)>,
     pub index: Option<u32>,
     pub group: String,
@@ -54,6 +56,9 @@ fn unhex(s: &str) -> Result<String> {
 impl Metadata {
     pub fn set(&mut self, key: &str, val: &str) -> Result<()> {
         match key {
+            "after" | "after-all" if !val.is_empty() => {
+                self.after.push((key == "after-all", val.into()))
+            }
             "array" if self.array.is_none() => self.array = Some(crate::batch::range(val)?),
             "name" => self.name = val.into(),
             "description" => self.description = val.into(),
@@ -75,6 +80,13 @@ impl Metadata {
                 out.push_str(&format!(" {key}={}", hex(s)));
             }
         }
+        for (all, name) in &self.after {
+            let key = if *all { "after-all" } else { "after" };
+            out.push_str(&format!(" {key}={}", hex(name)));
+        }
+        if !self.dependencies.is_empty() {
+            out.push_str(&format!(" depends={}", self.dependencies.join(",")));
+        }
         if let Some((lo, hi)) = self.array {
             out.push_str(&format!(" array={lo}-{hi}"));
         }
@@ -94,6 +106,10 @@ impl Metadata {
     }
     pub fn decode(&mut self, key: &str, val: &str) -> Result<()> {
         match key {
+            "depends" if val.split(',').all(queue::is_id) => {
+                self.dependencies = val.split(',').map(str::to_owned).collect();
+                return Ok(());
+            }
             "index" => {
                 self.index = Some(val.parse()?);
                 return Ok(());
@@ -108,7 +124,10 @@ impl Metadata {
             }
             _ => {}
         }
-        if matches!(key, "name" | "description" | "priority") {
+        if matches!(
+            key,
+            "after" | "after-all" | "name" | "description" | "priority"
+        ) {
             self.set(key, &unhex(val)?)
         } else {
             self.set(key, val)
@@ -258,6 +277,7 @@ pub fn phase(dir: &Path, gpu: bool) -> &'static str {
     if dir.join("result").exists() {
         return match read(dir, "result").as_str() {
             "completed" => "completed",
+            result if result.starts_with("dependency failed") => "dependency_failed",
             "cancelled" => "cancelled",
             "timed out" => "timed_out",
             queue::WITHDRAWN => "withdrawn",
@@ -340,6 +360,21 @@ pub fn waiting(dir: &Path) -> Vec<(String, bool, String)> {
 }
 
 fn held(dir: &Path) -> String {
+    let needs = read(dir, crate::batch::NEEDS);
+    if !needs.is_empty() {
+        let mut ids = needs
+            .lines()
+            .filter(|id| !queue::root().join(id).join("result").exists());
+        if let Some(first) = ids.next() {
+            let n = ids.count();
+            return if n == 0 {
+                format!("waiting for {first}")
+            } else {
+                format!("waiting for {first} and {n} more")
+            };
+        }
+        return "checking dependencies".into();
+    }
     let target = read(dir, "route");
     let target = target.split_whitespace().next().unwrap_or("worker");
     let reasons = waiting(dir);
@@ -494,6 +529,17 @@ pub fn inspect(id: &str, json: bool) -> Result<()> {
             meta.index.map_or_else(|| "null".into(), |i| i.to_string()),
         ),
         ("array_id", json_text(meta.group.clone())),
+        (
+            "dependencies",
+            format!(
+                "[{}]",
+                meta.dependencies
+                    .iter()
+                    .map(|id| quote(id))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ),
         ("description", quote(&meta.description)),
         ("state", quote(phase(&d, job.request.gpu))),
         ("status", quote(&state(&d, job.request.gpu))),
@@ -572,10 +618,19 @@ pub fn inspect(id: &str, json: bool) -> Result<()> {
 
 pub fn clean(age: &str) -> Result<()> {
     let age = Duration::from_secs(seconds(age)?);
+    let _guard = queue::scheduling()
+        .then(|| crate::batch::lock(&queue::root()))
+        .transpose()?;
+    let pinned = if queue::scheduling() {
+        crate::batch::pinned(&queue::root())?
+    } else {
+        Default::default()
+    };
     let root = queue::root();
     for id in queue::ids(&root)? {
         let d = root.join(&id);
-        if let Ok(result) = d.join("result").metadata()
+        if !pinned.contains(&id)
+            && let Ok(result) = d.join("result").metadata()
             && result.modified()?.elapsed().is_ok_and(|t| t >= age)
             && !root.join("pending").join(&id).exists()
             && !d.join("route").exists()
@@ -758,6 +813,11 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             if !d.join("result").exists() {
                 return Err("job has not finished".into());
             }
+            if d.join(crate::batch::NEEDS).exists() {
+                return Err(
+                    "unsatisfied dependencies, resubmit with successful prerequisites".into(),
+                );
+            }
             // Its scheduler places it again. A redelivery replaces this copy.
             if read(&d, "result") == queue::WITHDRAWN {
                 return Err("this job was handed back to its scheduler".into());
@@ -770,7 +830,10 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             } else {
                 crate::transfer::stage(queue::DEFAULT_ROOT, None, &d.join("work"))?
             };
-            let command = queue::read_job_file(&d.join("command"))?;
+            let mut original = queue::decode(&queue::read_job_file(&d.join("command"))?)?;
+            // A command which ran already passed its dependency barrier.
+            original.meta.dependencies.clear();
+            let command = original.encode();
             let id = if queue::scheduling() {
                 let target = read(&d, "target");
                 let (host, wake) = target.split_once(' ').ok_or("missing original target")?;

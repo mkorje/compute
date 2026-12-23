@@ -179,7 +179,10 @@ pub fn decode(data: &[u8]) -> Result<Submission> {
                     environment = Some(field.to_owned());
                 } else if matches!(
                     key,
-                    "array"
+                    "after"
+                        | "after-all"
+                        | "depends"
+                        | "array"
                         | "index"
                         | "group"
                         | "count"
@@ -249,8 +252,8 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
         let mut value = || args.next().ok_or(crate::HELP);
         match flag {
             "--" => break,
-            "--array" | "--name" | "--description" | "--priority" | "--retries"
-            | "--time-limit" => job
+            "--after" | "--after-all" | "--array" | "--name" | "--description" | "--priority"
+            | "--retries" | "--time-limit" => job
                 .meta
                 .set(&flag[2..], value()?.to_str().ok_or(crate::HELP)?)?,
             "--criu" => job.criu = true,
@@ -353,8 +356,8 @@ pub fn store(
 ) -> Result<String> {
     let job = decode(data)?;
     if route.is_none() {
-        if job.meta.array.is_some() {
-            return Err("arrays need a scheduler".into());
+        if job.meta.array.is_some() || !job.meta.after.is_empty() {
+            return Err("arrays and dependencies need a scheduler".into());
         }
         crate::select::admit(&job, delivery.is_some())?;
     }
