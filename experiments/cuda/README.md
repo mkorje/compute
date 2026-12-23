@@ -115,6 +115,12 @@ would. The drain was then killed and restarted, and compute restored the
 job from its last CRIU checkpoint. The job completed and printed every
 step exactly once.
 
+On 2026-12-24 the criu, pause and compute arms passed again on auseklis
+with the command above. compute-keeper held the capabilities, and the
+warden in the job's Landlock domain ran the CUDA helper and the restore.
+The queue stopped the counter after 32 steps, and the restored job
+continued its clocks in a time namespace and printed all 100 steps once.
+
 Integrating it found more constraints:
 
 - CRIU dumps whole sessions, so the job leads its own.

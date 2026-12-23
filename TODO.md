@@ -509,7 +509,9 @@ including when both roles share a filesystem.
   Record peak RAM, VRAM, disk usage and any failed allocations.
 - [ ] Repeat the CUDA experiment's compute arm and `pause --gpu` on
   auseklis with the deployed worker, now that compute-keeper's warden runs
-  the CUDA helper and restores into a time namespace.
+  the CUDA helper and restores into a time namespace. On 2026-12-24 the
+  arms passed in a transient unit after jobs regained write access to
+  their own `/proc` entries, which libcuda needs to name its threads.
 - [ ] Run the actual worker service with its device restrictions through
   a real GPU reboot and restore. Check for lost or repeated output.
   Keep these results separate from simulated-driver VM coverage.

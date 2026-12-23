@@ -890,9 +890,12 @@ Run it alone with `nix build -L .#checks.x86_64-linux.vm`.
 
 ### GPU verification
 
-- `nix run .#cuda-experiment -- 100 pause` exercises a real CUDA counter
-  locally, checks release of NVIDIA descriptors and mappings and verifies
-  all 100 steps after resuming. This arm runs without elevated capabilities.
+- The CUDA experiment's `pause` arm exercises a real CUDA counter locally,
+  checks release of NVIDIA descriptors and mappings and verifies all 100
+  steps after resuming. It needs no capabilities, but jobs can name their
+  threads, as the driver requires, only where `/proc` hides other
+  processes. Run it in a transient unit with `ProtectProc=invisible`, as
+  [experiments/cuda](experiments/cuda/README.md) shows.
 - `nix build -L .#checks.x86_64-linux.gpu` runs a KVM guest with the
   device-restricted queue, real CRIU and a test double for the CUDA driver.
   It verifies automatic pause and resume, manual overrides, a shutdown while

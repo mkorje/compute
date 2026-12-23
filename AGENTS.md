@@ -242,14 +242,18 @@ sibling dotfiles input.
   accepted this route if it stays safely scoped, and src/criu.rs follows
   it. The experiment's compute arm passed on auseklis: the real queue
   stopped, killed and restored the CUDA counter, which printed every step
-  once. That ran in a transient unit within one boot, not in the worker
-  service, so a GPU restore after a real reboot is untested.
+  once. On 2026-12-24 it passed again through compute-keeper, its warden,
+  the warden's CUDA helper and a time namespace, as did the pause arm.
+  Those runs used a transient unit with ProtectProc=invisible within one
+  boot, not the worker service, so a GPU restore after a real reboot is
+  untested.
 - `compute pause --gpu` parks CUDA state for CRIU and plain jobs. The
   CRIU supervisor serializes this with periodic and shutdown dumps. Keep
   the pause marker independent of the monitor in src/pressure.rs. The
   optional worker.automatic policy samples PSI and foreground task names.
-- `nix run .#cuda-experiment -- 100 pause` passed on the desktop with
-  zero job capabilities and no disk image. `nix/gpu-test.nix` exercises
+- The pause arm passed on the desktop with zero job capabilities and no
+  disk image. It needs ProtectProc=invisible, so run it as experiments/cuda
+  describes. `nix/gpu-test.nix` exercises
   the real queue service across guest reboot. Flake checks inject a test
   driver, while `nix run .#gpu-vm -- PCI_ADDRESS` needs a spare NVIDIA
   GPU already bound to vfio-pci. The desktop's only GPU is its boot
