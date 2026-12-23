@@ -154,7 +154,15 @@ impl Monitor {
                 if self.recent.len() == WINDOW {
                     self.recent.pop_front();
                 }
-                self.recent.push_back((p.sm, p.video));
+                // Each process's sample can cover a different moment, so
+                // their sum can exceed what the whole device did. The
+                // desktop then looked busy while the GPU was nearly idle.
+                let sm = load.map_or(p.sm, |load| p.sm.min(load));
+                let video = match (enc, dec) {
+                    (Some(enc), Some(dec)) => p.video.min(enc + dec),
+                    _ => p.video,
+                };
+                self.recent.push_back((sm, video));
                 let n = self.recent.len() as f64;
                 let (sm, video) = self
                     .recent
@@ -277,7 +285,7 @@ mod tests {
         let mut sample = |sm| {
             monitor
                 .evaluate(
-                    "4000,50,100,60,0,0",
+                    "4000,100,100,60,0,0",
                     Some(Processes {
                         external: 1,
                         sm,
@@ -304,6 +312,48 @@ mod tests {
         // Sustained use, such as a game, parks within a few seconds.
         assert_eq!(sample(80.), Level::Run);
         assert_eq!(sample(80.), Level::Park);
+    }
+    #[test]
+    fn external_use_cannot_exceed_the_device() {
+        let mut monitor = Monitor::default();
+        let mut sample = |csv| {
+            monitor
+                .evaluate(
+                    csv,
+                    Some(Processes {
+                        external: 9,
+                        sm: 46.,
+                        video: 30.,
+                        ..Default::default()
+                    }),
+                    true,
+                    "background",
+                    Limits {
+                        sm: Some(30.),
+                        video: Some(20.),
+                        ..Default::default()
+                    },
+                )
+                .response
+        };
+        // Desktop processes reported 46% while the device did 2%, as on auseklis.
+        for _ in 0..2 * WINDOW {
+            assert_eq!(sample("6500,2,24,50,0,5").0, Level::Run);
+        }
+        for _ in 0..WINDOW {
+            sample("6500,60,24,50,0,5");
+        }
+        assert_eq!(
+            sample("6500,60,24,50,0,5"),
+            Response(Level::Park, "external-gpu")
+        );
+        for _ in 0..WINDOW {
+            sample("6500,0,24,50,25,10");
+        }
+        assert_eq!(
+            sample("6500,0,24,50,25,10"),
+            Response(Level::Park, "external-video")
+        );
     }
     #[test]
     fn parked_vram_does_not_count_as_foreground_headroom() {

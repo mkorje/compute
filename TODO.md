@@ -431,7 +431,7 @@ including when both roles share a filesystem.
   Avoid pausing a job solely because of its own utilization. On auseklis,
   104 of 138 external-GPU parks in one day logged a device utilization
   below the summed SM of desktop processes, for example 2% against 46%.
-  Consider capping the external estimate at the device's utilization.
+  The external estimate is now capped at the device's utilization.
 - [ ] Validate CUDA parking and video workloads separately. Measure
   service latency before adding optional health signals or coordinating
   Ollama model loading. Start with the existing resident model.

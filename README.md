@@ -642,7 +642,9 @@ driver support. A dash in pmon counts as zero for that engine.
 
 External SM and video percentages are averaged over five samples, so a
 brief spike from the desktop does not park a job, while a game does within
-seconds. Set a threshold to null to disable it. `reserveMiB` reduces advertised VRAM and
+seconds. Each process's sample can cover a different moment, so the sum
+never counts for more than the device's own utilization or its encoder
+and decoder load. Set a threshold to null to disable it. `reserveMiB` reduces advertised VRAM and
 parks GPU work if free memory falls below the reserve. The monitor tracks
 the job's last measured footprint when parking to avoid immediately
 reclaiming released memory. This estimate cannot enforce a hardware quota.
