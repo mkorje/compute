@@ -129,6 +129,27 @@ fn oom_cause(events: &str, limit: u64) -> Option<Oom> {
 }
 
 impl Budget {
+    /// Freeze or thaw every process of the job. Freezing returns once the
+    /// kernel reports the whole group frozen.
+    pub fn freeze(&self, frozen: bool) -> io::Result<()> {
+        let control = self.path.join("cgroup.freeze");
+        fs::write(&control, if frozen { "1" } else { "0" })?;
+        if !frozen {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let events = fs::read_to_string(self.path.join("cgroup.events"))?;
+            if events.lines().any(|line| line == "frozen 1") {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = fs::write(&control, "0");
+                return Err(io::Error::other("the job's processes did not freeze"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     pub fn refresh(&self) -> io::Result<()> {
         let percent = crate::pressure::quota().clamp(1, 100);
         if self.applied.get() == percent {

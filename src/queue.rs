@@ -75,6 +75,15 @@ pub const GPU_WAIT: &str = "gpu_wait";
 /// Marks a running job chosen to free memory. It reads "suspended" once
 /// the job waits in memory, which frees nothing.
 pub const EVICT: &str = "evict";
+/// A copy of a running job's tree asks the job's drain to freeze it by
+/// locking this file, which holds the request's token.
+pub const FREEZE: &str = "freeze";
+/// The drain answers a freeze request with its token here, or with the
+/// token after REFUSED, and removes the answer once the job runs again.
+pub const FROZEN: &str = "frozen";
+const REFUSED: &[u8] = b"refused ";
+/// The longest a copy may keep a job frozen.
+const LONGEST_FREEZE: Duration = Duration::from_secs(600);
 /// When a chosen job last freed its memory, in milliseconds.
 const EVICTED: &str = "evicted";
 /// How long the worker waits after freeing memory before it chooses more
@@ -813,6 +822,142 @@ pub fn withdraw(id: &str, requested: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// The token of the freeze request pending for the job in DIR, if a copy
+/// holds its lock and has written it in full.
+fn freeze_request(dir: &Path) -> Option<Vec<u8>> {
+    let mut file = open_job_file(&dir.join(FREEZE), OpenOptions::new().read(true)).ok()?;
+    if !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        return None;
+    }
+    let mut token = Vec::new();
+    file.read_to_end(&mut token).ok()?;
+    token.ends_with(b"\n").then_some(token)
+}
+
+/// The drain's side of the copies that freeze its running job.
+#[derive(Default)]
+struct Freezer {
+    /// The request the job is frozen for, and since when.
+    frozen: Option<(Vec<u8>, Instant)>,
+    /// The last request the drain gave up on.
+    refused: Option<Vec<u8>>,
+}
+
+impl Freezer {
+    /// Follow the job's freeze requests, and return whether it is frozen.
+    /// A stop or a cancellation thaws it, as does a copy that takes too long.
+    fn follow(&mut self, dir: &Path, group: Option<&crate::resources::Budget>) -> bool {
+        let request = freeze_request(dir);
+        let release = crate::shutdown::stopping() || dir.join("cancel").exists();
+        if let Some((token, since)) = &self.frozen {
+            if request.as_ref() == Some(token) && !release && since.elapsed() < LONGEST_FREEZE {
+                return true;
+            }
+            if let Some(Err(err)) = group.map(|g| g.freeze(false)) {
+                note(dir, &format!("cannot thaw the job: {err}"));
+                return true;
+            }
+            let _ = fs::remove_file(dir.join(FROZEN));
+            if request.as_ref() == Some(token) {
+                self.refused = request;
+            }
+            self.frozen = None;
+            return false;
+        }
+        let Some(token) = request.filter(|token| self.refused.as_ref() != Some(token)) else {
+            return false;
+        };
+        let frozen = match group {
+            _ if release => Err("the job is stopping".to_string()),
+            None => Err("the worker delegates no cgroup".to_string()),
+            Some(group) => group.freeze(true).map_err(|err| err.to_string()),
+        };
+        let answer = match &frozen {
+            Ok(()) => publish(dir, FROZEN, &token),
+            Err(err) => {
+                note(dir, &format!("cannot freeze the job for a copy: {err}"));
+                publish(dir, FROZEN, &[REFUSED, &token].concat())
+            }
+        };
+        if frozen.is_ok() && answer.is_ok() {
+            self.frozen = Some((token, Instant::now()));
+            return true;
+        }
+        if frozen.is_ok()
+            && let Some(group) = group
+        {
+            let _ = group.freeze(false);
+        }
+        self.refused = Some(token);
+        false
+    }
+}
+
+/// Holds a job still while a copy of its tree is taken.
+pub enum Still {
+    /// The job is not running, and cannot start while this holds its lock.
+    Idle { _lock: File },
+    /// The job's drain froze it, until this drops its request.
+    Frozen { request: File, token: Vec<u8> },
+    /// The job keeps running, for this reason.
+    Running(&'static str),
+}
+
+/// Keep the job in DIR from changing its tree until the result is released.
+pub fn hold_still(dir: &Path) -> Result<Still> {
+    let lock = File::open(dir)?;
+    if lock.try_lock().is_ok() {
+        return Ok(Still::Idle { _lock: lock });
+    }
+    let mut request = open_job_file(
+        &dir.join(FREEZE),
+        OpenOptions::new().create(true).write(true),
+    )?;
+    // One copy at a time. The drain reads a token only once it ends a line.
+    request.lock()?;
+    request.set_len(0)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |t| t.as_nanos());
+    let token = format!("{} {nanos}\n", std::process::id()).into_bytes();
+    request.write_all(&token)?;
+    let refused = [REFUSED, &token].concat();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match read_job_file(&dir.join(FROZEN)) {
+            Ok(answer) if answer == token => return Ok(Still::Frozen { request, token }),
+            Ok(answer) if answer == refused => {
+                return Ok(Still::Running("its drain could not freeze it"));
+            }
+            _ => {}
+        }
+        // The job may have stopped meanwhile.
+        if lock.try_lock().is_ok() {
+            return Ok(Still::Idle { _lock: lock });
+        }
+        if Instant::now() >= deadline {
+            return Ok(Still::Running("its drain did not answer"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+impl Still {
+    /// Let the job run again. Returns why it may have changed its tree
+    /// since hold_still, if it may have.
+    pub fn release(self, dir: &Path) -> Option<&'static str> {
+        match self {
+            Still::Idle { .. } => None,
+            Still::Frozen { request, token } => {
+                let thawed = read_job_file(&dir.join(FROZEN)).ok() != Some(token);
+                drop(request);
+                thawed.then_some("its drain let it run before the copy finished")
+            }
+            Still::Running(reason) => Some(reason),
+        }
+    }
+}
+
 // Record queue actions alongside the job's own output.
 fn note(dir: &Path, message: &str) {
     if let Ok(mut log) = open_job_file(
@@ -1177,9 +1322,16 @@ fn watch(
     let delay = Duration::from_secs(interval as u64);
     let mut due = Instant::now() + delay;
     let mut mirrored = None;
-    // Left behind if an earlier drain stopped while choosing.
+    // Left behind if an earlier drain stopped while choosing or copying.
     let _ = fs::remove_file(dir.join(EVICT));
+    let _ = fs::remove_file(dir.join(FROZEN));
+    let mut freezer = Freezer::default();
     loop {
+        // Nothing else happens to a job while a copy holds it frozen.
+        if freezer.follow(dir, usage.group()) {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         if criu {
             mirror_pause(root, &mut mirrored)?;
         }
@@ -2288,6 +2440,33 @@ mod tests {
         assert_eq!(kept, "kept");
         assert_eq!(result, "done");
         assert!(!followed);
+    }
+
+    #[test]
+    fn a_copy_holds_a_job_still_or_says_why_not() {
+        let dir = env::temp_dir().join(format!("compute-still-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // Nothing runs the job, so the copy holds its lock instead.
+        let idle = hold_still(&dir).unwrap();
+        assert!(matches!(idle, Still::Idle { .. }));
+        assert_eq!(idle.release(&dir), None);
+        // A drain without a cgroup refuses at once.
+        let drain = File::open(&dir).unwrap();
+        drain.lock().unwrap();
+        let copy = {
+            let dir = dir.clone();
+            std::thread::spawn(move || hold_still(&dir).unwrap().release(&dir))
+        };
+        let mut freezer = Freezer::default();
+        while !dir.join(FROZEN).exists() {
+            assert!(!freezer.follow(&dir, None));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reason = copy.join().unwrap();
+        let log = fs::read_to_string(dir.join("log")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(reason, Some("its drain could not freeze it"));
+        assert!(log.contains("cannot freeze the job for a copy"));
     }
 
     #[test]

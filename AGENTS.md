@@ -22,6 +22,8 @@ practical and ordinary commands such as `compute status` over SSH.
   the peer uses, without a shell. Extend it with any new remote command.
   A running job can swap its tree for a symlink, so never rsync from a
   live job tree. Snapshots copy through an O_NOFOLLOW handle instead.
+  Without a native Btrfs snapshot, the copy locks the job's freeze file,
+  and its drain freezes the job's cgroup until the lock is released.
 - src/client.rs and transfer.rs handle client SSH and rsync.
   Preserve argument boundaries. Submission uses a length-prefixed payload.
   Clients use COMPUTE_SCHEDULER only. src/select.rs probes the scheduler inventory.

@@ -132,12 +132,25 @@ pub fn freeze(id: &str, remove: bool) -> Result<()> {
     if remove {
         return Ok(());
     }
+    let dir = queue::root().join(id);
     // The job may have replaced its working tree with a symlink by now.
     let work = fs::OpenOptions::new()
         .read(true)
         .custom_flags(queue::O_NOFOLLOW)
-        .open(queue::root().join(id).join("work"))?;
-    crate::btrfs::freeze(&work, &target)?;
+        .open(dir.join("work"))?;
+    if crate::btrfs::native_dir(&work)? {
+        crate::btrfs::freeze(&work, &target)?;
+        return Ok(());
+    }
+    // Copied file by file, the tree must not change meanwhile.
+    let still = queue::hold_still(&dir)?;
+    let copied = crate::btrfs::freeze(&work, &target);
+    if let Some(reason) = still.release(&dir) {
+        eprintln!(
+            "compute: the job kept running during the copy, as {reason}, so files it changed meanwhile may be torn"
+        );
+    }
+    copied?;
     Ok(())
 }
 

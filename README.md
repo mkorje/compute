@@ -764,8 +764,12 @@ cleanup only prints a warning.
 `compute fetch --snapshot ID DIR` also copies an unfinished job's working
 tree as it is now. The worker takes a read-only copy beside its queue,
 where jobs cannot write. On a native Btrfs workspace this is an atomic
-snapshot. Other backends copy file by file, so a file the job is writing
-may be torn. The worker opens the tree without following a symlink, so a
+snapshot. Other backends copy file by file, so the job's drain freezes the
+job's cgroup until the copy is done, and the job pauses meanwhile. A
+cancellation or a planned stop thaws it, as does a copy that takes ten
+minutes. A drain that started under an older compute, or one without a
+delegated cgroup, cannot freeze the job, and the copy then warns that files
+the job wrote meanwhile may be torn. The worker opens the tree without following a symlink, so a
 job cannot redirect the copy. The scheduler pulls the copy into the job's
 `snapshot` directory, the worker removes its own copy, and the client
 fetches from the scheduler. A later snapshot replaces the earlier one, and

@@ -279,6 +279,26 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(alice("cat late/partial"), "whole\n")
         alice(f"compute clean {job}")
 
+    with subtest("a copied snapshot freezes the job, so its files agree"):
+        # Each pass writes its number to f0 to f49 in turn.
+        steps = (
+            "i=0; while ! test -e finish; do i=$((i+1)); n=0;"
+            " while [ $n -lt 50 ]; do echo $i > f$n; n=$((n+1)); done; done"
+        )
+        job = alice(f"compute submit --host worker2 --no-checkpoint -- sh -c '{steps}'").strip()
+        worker2.wait_until_succeeds(f"test -s {queue}/{job}/work/f49", timeout=60)
+        alice(f"compute fetch --snapshot {job} still")
+        values = alice('cd still && for n in $(seq 0 49); do echo "$(cat f$n)"; done').split("\n")[:50]
+        # The file being written when the job froze may be empty.
+        t.assertLessEqual(values.count(""), 1)
+        numbers = [int(value) for value in values if value]
+        t.assertEqual(numbers, sorted(numbers, reverse=True))
+        t.assertLessEqual(numbers[0] - numbers[-1], 1)
+        worker2.wait_until_succeeds(f"test ! -e {queue}/{job}/frozen", timeout=10)
+        worker2.succeed(f"touch {queue}/{job}/work/finish")
+        alice(f"compute wait {job}")
+        alice(f"compute clean {job}")
+
     with subtest("an out-of-memory kill is named and the next job still starts"):
         # tail buffers the newline-free stream until the limit kills it.
         hungry = alice(

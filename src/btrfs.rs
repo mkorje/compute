@@ -193,21 +193,30 @@ fn copy_tree_in(inside: Option<&str>, source: &Path, target: &Path) -> io::Resul
     copy("--reflink=never")
 }
 
-/// Copy the open directory SOURCE to TARGET without looking up its path
-/// again, since a job may have replaced that path with a symlink since.
-/// A Btrfs subvolume becomes an atomic read-only snapshot. Other trees are
-/// copied file by file.
-pub fn freeze(source: &File, target: &Path) -> io::Result<()> {
+/// Whether the open directory SOURCE is a Btrfs subvolume, which freeze
+/// snapshots atomically.
+pub fn native_dir(source: &File) -> io::Result<bool> {
     let meta = source.metadata()?;
     if !meta.is_dir() {
         return Err(io::Error::other("not a directory"));
     }
+    if meta.ino() != 256 {
+        return Ok(false);
+    }
+    let mut stat = Command::new("stat");
+    stat.current_dir(format!("/proc/self/fd/{}", source.as_raw_fd()))
+        .args(["-f", "-c", "%T", "."]);
+    Ok(stat.output()?.stdout.trim_ascii() == b"btrfs")
+}
+
+/// Copy the open directory SOURCE to TARGET without looking up its path
+/// again, since a job may have replaced that path with a symlink since.
+/// A Btrfs subvolume becomes an atomic read-only snapshot. Other trees are
+/// copied file by file, so hold the job still first.
+pub fn freeze(source: &File, target: &Path) -> io::Result<()> {
     // Each helper starts inside the directory through its inherited handle.
     let inside = format!("/proc/self/fd/{}", source.as_raw_fd());
-    let mut stat = Command::new("stat");
-    stat.current_dir(&inside).args(["-f", "-c", "%T", "."]);
-    let native = meta.ino() == 256 && stat.output()?.stdout.trim_ascii() == b"btrfs";
-    if native {
+    if native_dir(source)? {
         let mut cmd = subvolume();
         cmd.current_dir(&inside).args(["snapshot", "-r"]);
         return run(inherit(&mut cmd).arg(".").arg(target));

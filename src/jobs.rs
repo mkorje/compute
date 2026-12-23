@@ -199,6 +199,10 @@ impl<'a> Usage<'a> {
             gpu: gpu.then_some(0),
         }
     }
+    /// The job's cgroup, where the worker delegates one.
+    pub fn group(&self) -> Option<&'a crate::resources::Budget> {
+        self.group
+    }
     pub fn tick(&mut self, force: bool) -> bool {
         let ms = self.start.elapsed().as_millis() as u64;
         let runtime = ms + self.previous;
