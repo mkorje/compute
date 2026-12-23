@@ -242,7 +242,8 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [x] Target `pause`, `resume` and `mode` with `--host WORKER`.
 - [x] Use `compute drain WORKER` to finish started work and return unstarted
   jobs. Clear an assignment only after the worker confirms withdrawal.
-  Show `draining` and `drained` in `compute nodes`. Resume ends the drain.
+  Show `draining` in `compute nodes`. A finished drain becomes a manual
+  pause, which resume ends.
 - [x] Say why a worker or job is paused in `compute status` and
   `compute nodes`: manually, for GPU jobs only, or by the monitor.
 - [x] Drop the scheduler's copy of a job's input once the worker reports

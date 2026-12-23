@@ -425,7 +425,9 @@ pkgs.testers.runNixOSTest {
         alice("compute mode --host worker2 default")
         worker2.succeed(f"touch {queue}/{first}/work/finish")
         alice(f"compute wait {first}")
-        t.assertIn("worker2 drained", nodes())
+        # Once its jobs have gone, the drain becomes a manual pause.
+        t.assertIn("worker2 paused (manual)", nodes())
+        worker2.succeed(f"test -e {queue}/paused", f"test ! -e {queue}/draining")
         alice("compute resume --host worker2")
         t.assertIn("worker2 online", nodes())
         worker2.succeed(f"systemctl start {paths}")

@@ -659,6 +659,29 @@ pub fn draining(root: &Path) -> bool {
     root.join("draining").exists()
 }
 
+/// A drain that has no jobs left becomes a manual pause, which lasts until
+/// someone resumes the worker. The caller holds the pending lock. Returns
+/// whether the drain ended.
+fn end_drain(root: &Path) -> Result<bool> {
+    if !draining(root) || !ids(&root.join("pending"))?.is_empty() {
+        return Ok(false);
+    }
+    publish(root, "paused", b"")?;
+    fs::remove_file(root.join("draining"))?;
+    File::open(root)?.sync_all()?;
+    Ok(true)
+}
+
+/// End a drain that has no jobs left, under the pending lock.
+fn settle_drain(root: &Path) -> Result<bool> {
+    if !draining(root) {
+        return Ok(false);
+    }
+    let pending = File::open(root.join("pending"))?;
+    pending.lock()?;
+    end_drain(root)
+}
+
 /// Whether a job has run here. A retry reruns in the job's own working
 /// tree, so it stays with its worker.
 pub fn begun(dir: &Path) -> bool {
@@ -771,6 +794,7 @@ pub fn withdraw(id: &str, requested: bool) -> Result<bool> {
         return Ok(false);
     }
     finish(&root, id, WITHDRAWN)?;
+    end_drain(&root)?;
     Ok(true)
 }
 
@@ -1694,6 +1718,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         }
         drop(lock);
     }
+    end_drain(root)?;
     if paused(root) || crate::shutdown::stopping() {
         return Ok(None);
     }
@@ -1768,7 +1793,8 @@ pub fn drain() -> Result<()> {
         with_room(&dir, || {
             let pending = File::open(root.join("pending"))?;
             pending.lock()?;
-            settle(&root, &claim.id, &result)
+            settle(&root, &claim.id, &result)?;
+            end_drain(&root)
         })?;
     }
     Ok(())
@@ -1835,6 +1861,7 @@ pub fn cancel(id: &str) -> Result<()> {
         // An unstarted job, or any job without a running worker, ends here.
         if worker.try_lock().is_ok() {
             finish(&root, id, "cancelled")?;
+            end_drain(&root)?;
         }
     }
     // Otherwise the worker stops the running job.
@@ -1857,6 +1884,9 @@ pub fn pause(mode: Option<&str>) -> Result<()> {
     if !available() {
         return Err(UNAVAILABLE.into());
     }
+    // A drain could otherwise end just after a resume and pause the queue.
+    let pending = File::open(root.join("pending"))?;
+    pending.lock()?;
     if let Some(mode) = mode {
         publish(&root, "paused", mode.as_bytes())?;
         if mode == "--gpu" {
@@ -1886,13 +1916,22 @@ pub fn drain_worker() -> Result<()> {
     if !available() {
         return Err(UNAVAILABLE.into());
     }
+    let pending = File::open(root.join("pending"))?;
+    pending.lock()?;
     publish(&root, "draining", b"")?;
-    println!("Draining. Started jobs finish here, and the scheduler moves queued jobs.");
+    if end_drain(&root)? {
+        println!("Queue paused, since it had no jobs to drain.");
+    } else {
+        println!(
+            "Draining. Started jobs finish here, and the scheduler moves queued jobs. The queue then stays paused until resumed."
+        );
+    }
     Ok(())
 }
 
 pub fn status(name: Option<&str>) -> Result<()> {
     let root = root();
+    settle_drain(&root)?;
     let paused = paused(&root);
     if draining(&root) && name.is_none() {
         println!("Queue draining");
@@ -1948,9 +1987,11 @@ pub fn logs(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Pending jobs and whether the worker is paused or draining, for host selection.
+/// Pending jobs and whether the worker is paused or draining, for host
+/// selection. A drain with no jobs left ends first.
 pub fn backlog() -> Result<(usize, bool, bool)> {
     let root = root();
+    settle_drain(&root)?;
     Ok((
         ids(&root.join("pending"))?.len(),
         paused(&root),

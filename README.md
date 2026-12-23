@@ -253,9 +253,10 @@ worker would start next leave, by the same calculation a worker uses before
 starting a job: unclaimed cores, and RAM after the unused part of running
 jobs' requests. A job without `--cpus` or `--memory` leaves nothing free.
 RUNNING counts started jobs and QUEUED the rest. Workers recheck at launch,
-since a probe can go stale. A paused worker's STATE says why: `manual`,
-`manual, GPU jobs only` or the monitor's reason, such as `monitor: io
-pressure`. Workers running an older compute show no reason.
+since a probe can go stale. STATE is online, draining, paused or
+unreachable, and a paused worker says why: `manual`, `manual, GPU jobs
+only` or the monitor's reason, such as `monitor: io pressure`. Workers
+running an older compute show no reason.
 `compute nodes --json` prints one record per worker, with `host`, `state`,
 `reason`, which is null unless the worker is paused, `cpus`, `free_cpus`, `load`, `memory_bytes`, `free_memory_bytes`,
 `vram_bytes`, `gpu_running`, `criu`, `running`, `queued`, `arch`,
@@ -507,7 +508,9 @@ including ones resuming from a checkpoint or retrying, and start no others.
 The scheduler takes back its unstarted jobs within a few seconds and places
 them elsewhere. A job constrained to that worker waits on the scheduler,
 and a paused job stays on the worker until you resume it. `compute nodes`
-shows the worker as draining, then drained once nothing remains.
+shows the worker as draining. Once nothing remains, the drain becomes a
+manual pause, shown as `paused (manual)`, so the worker starts nothing new
+until you resume it. Draining a worker without jobs pauses it at once.
 `compute resume --host WORKER` ends a pause or a drain, and a fleet
 `compute resume` ends both everywhere.
 

@@ -151,11 +151,12 @@ impl Load {
         Some(Reason { text, lasting })
     }
 
-    /// The worker's state, and why it is paused.
+    /// The worker's state, and why it is paused. A drain that has no jobs
+    /// left is a manual pause, although older workers still report it.
     fn state(&self) -> (&'static str, Option<String>) {
         if self.draining {
             if self.queued == 0 {
-                ("drained", None)
+                ("paused", Some(crate::queue::describe_pause("manual")))
             } else {
                 ("draining", None)
             }
@@ -641,9 +642,10 @@ mod tests {
             label("queued=2 paused=1 draining=1 cpus=1 load=0"),
             "draining"
         );
+        // Older workers report a drain that has finished.
         assert_eq!(
             label("queued=0 paused=1 draining=1 cpus=1 load=0"),
-            "drained"
+            "paused (manual)"
         );
     }
 

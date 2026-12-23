@@ -30,7 +30,8 @@ practical and ordinary commands such as `compute status` over SSH.
   watches pending links. Publish results before unlinking. Keep uncheckpointed
   jobs from replaying after an interruption. The queue runs trusted commands
   as the configured login user. Pause and cancel are marker files, so they
-  need no systemd privileges. src/supervise.rs makes the drain a child
+  need no systemd privileges. A drain becomes a manual pause under the
+  pending lock once its last job leaves. src/supervise.rs makes the drain a child
   subreaper so that they reach daemonized processes such as DMTCP's
   coordinator. The drain collects orphans that exit while the job runs,
   such as DMTCP's image compressors. Jobs can plant symlinks in their own directory, so open

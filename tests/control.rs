@@ -663,6 +663,14 @@ fn a_draining_worker_finishes_started_jobs_and_returns_the_rest() {
     assert_eq!(poll(&held), "withdrawn normal\n");
     exits(drain);
     assert!(!md.join("work/ran").exists() && !hd.join("work/ran").exists());
+    // With no jobs left, the drain becomes a manual pause.
+    assert!(!q.0.join("draining").exists());
+    assert_eq!(read(&q.0.join("paused")), "");
+    let status = String::from_utf8(q.run(&["status"]).stdout).unwrap();
+    assert!(status.starts_with("Queue paused (manual)\n"), "{status}");
+    let load = String::from_utf8(q.run(&["load"]).stdout).unwrap();
+    assert!(load.contains("paused=1 draining=0"), "{load}");
+    assert!(load.trim_end().ends_with(" pause=manual"), "{load}");
 
     q.run(&["queue-ack", &moved, &key]);
     q.run(&["clean", &moved]);
@@ -682,10 +690,14 @@ fn a_draining_worker_finishes_started_jobs_and_returns_the_rest() {
     drop(stdin);
     assert!(deliver.wait().unwrap().success());
     q.run(&["resume"]);
-    assert!(!q.0.join("draining").exists());
+    assert!(!q.0.join("paused").exists());
     exits(q.drain());
     assert_eq!(read(&hd.join("result")), "completed");
     assert!(hd.join("work/ran").exists());
+    // A worker with nothing to drain pauses at once.
+    let drained = String::from_utf8(q.run(&["drain"]).stdout).unwrap();
+    assert!(drained.starts_with("Queue paused"), "{drained}");
+    assert!(q.0.join("paused").exists() && !q.0.join("draining").exists());
 }
 
 #[test]
