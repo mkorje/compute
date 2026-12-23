@@ -76,6 +76,23 @@ pub fn single_image(dir: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Images DMTCP began in DIR but never completed. DMTCP ends a job whose
+/// image it cannot finish writing, for example on a full disk.
+pub fn partial_images(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut partial = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".dmtcp.temp"))
+        {
+            partial.push(path);
+        }
+    }
+    Ok(partial)
+}
+
 /// Whether the DMTCP job checkpointing into DIR has saved more than one process.
 /// The first time, record it and explain the consequences in the job's log.
 /// Image names persist across checkpoints, so the answer never reverts.
@@ -242,11 +259,16 @@ mod tests {
         File::create(dir.join("ckpt_sleep_2.dmtcp.temp")).unwrap();
         assert!(!several_processes(&dir));
         assert!(single_image(&dir).is_ok());
+        assert_eq!(
+            partial_images(&dir).unwrap(),
+            [dir.join("ckpt_sleep_2.dmtcp.temp")]
+        );
         fs::rename(
             dir.join("ckpt_sleep_2.dmtcp.temp"),
             dir.join("ckpt_sleep_2.dmtcp"),
         )
         .unwrap();
+        assert!(partial_images(&dir).unwrap().is_empty());
         assert!(several_processes(&dir));
         assert!(dir.join(MULTIPROCESS).exists());
         assert!(single_image(&dir).is_err());

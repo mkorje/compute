@@ -290,6 +290,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             } else {
                 // The drain decides from a file the job can edit.
                 caps::clear()?;
+                // Discard what a failed dump left, so that the drain cannot
+                // mistake a later failure of the job itself for another.
+                for partial in snapshot::partial_images(&dir)? {
+                    fs::remove_file(partial)?;
+                }
                 let paired = dir.join("paired").exists();
                 // A paired job can still roll back to its last single-process pair.
                 if dir.join(snapshot::MULTIPROCESS).exists()

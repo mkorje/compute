@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -394,31 +394,31 @@ fn json_oom(dir: &Path) -> String {
         _ => "null".into(),
     }
 }
-pub fn checkpoint(dir: &Path) -> (u64, Option<u64>) {
+/// The size of a job's last complete checkpoint and when it was written.
+pub fn checkpoint(dir: &Path) -> (u64, Option<SystemTime>) {
     let task = dir.join("compute/jobs/task");
     let current = task.join("current");
     let images = if current.exists() { current } else { task };
     let mut bytes = 0;
-    let mut age = None;
+    let mut newest = None;
     for file in fs::read_dir(images).into_iter().flatten().flatten() {
         let path = file.path();
         if path.extension().is_some_and(|e| e == "dmtcp" || e == "img") {
             bytes = u64::saturating_add(bytes, size(&path));
-            if let Ok(m) = file.metadata().and_then(|m| m.modified())
-                && let Ok(t) = m.elapsed()
-            {
-                age = Some(age.map_or(t.as_secs(), |old: u64| old.min(t.as_secs())));
+            if let Ok(m) = file.metadata().and_then(|m| m.modified()) {
+                newest = newest.max(Some(m));
             }
         }
     }
-    (bytes, age)
+    (bytes, newest)
 }
 
 pub fn inspect(id: &str, json: bool) -> Result<()> {
     let d = queue::root().join(id);
     let job = queue::decode(&queue::read_job_file(&d.join("command"))?)?;
     let meta = job.meta;
-    let (bytes, age) = checkpoint(&d);
+    let (bytes, written) = checkpoint(&d);
+    let age = written.and_then(|t| t.elapsed().ok()).map(|t| t.as_secs());
     // Job IDs record their submission time in nanoseconds.
     let submitted = id[2..].parse::<u128>().map_or(0, |n| n / 1_000_000_000);
     let mut fields = vec![

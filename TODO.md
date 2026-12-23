@@ -27,7 +27,7 @@ Checked items track implementation. Hardware validation is tracked separately.
 | Order | Next milestone | Where |
 |---:|---|---|
 | 1 | Deploy, then verify auseklis storage, signed closures, a wake cycle and a drain during an update on real hosts | §2, §5, §6, §8.1 |
-| 2 | Test interrupted handoffs, disk exhaustion mid-dump and the DMTCP hang seen on auseklis | §5, §7, §8.1 |
+| 2 | Extend interruption tests to pinned, paused, retried and checkpointed handoffs and to a full disk during collection | §5, §8.1 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
 | 4 | Arrays and dependencies | §4 |
 | 5 | Avoid repeated input transfers | §5, storage step 9 |
@@ -370,8 +370,12 @@ including when both roles share a filesystem.
   independently. Estimate only missing Nix paths instead of the full closure.
 - [ ] Refine estimates for unspecified requests, changed reflink extents and
   actual checkpoint growth. Consider per-job quotas alongside the worker cap.
-- [ ] Inject exhaustion mid-dump and during collection. Verify the last pair
-  survives and collection can retry after cleanup without rerunning a job.
+- [x] Inject exhaustion mid-dump. DMTCP ended the job, which compute then
+  recorded as failed, and the drain exited on the quota error. The job now
+  resumes from the surviving pair once there is room, as `nix/vm-test.nix`
+  and `tests/recovery.py` check.
+- [ ] Inject exhaustion during collection. Verify collection can retry
+  after cleanup without rerunning a job.
 - [ ] Reclaim abandoned partial checkpoint generations after a crash. Never
   delete the published pair or use age alone to classify in-flight writes.
 - [ ] Verify storage capacity on auseklis before large runs. The queue

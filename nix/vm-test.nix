@@ -237,6 +237,45 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"test ! -e {job}/work/blocker")
         count = wait_for_lines(count + 20)
 
+    with subtest("a dump that runs out of space resumes from the last complete pair"):
+        group = "/run/compute-quota/group"
+        filler = f"{queue}/filler"
+        # The dump must still be writing when the quota fills, so try again
+        # if it finished first.
+        for attempt in range(3):
+            worker.succeed(f"btrfs filesystem sync {queue}")
+            limit = int(worker.succeed(f"cat {group}/max_referenced"))
+            used = int(worker.succeed(f"cat {group}/referenced"))
+            image = int(worker.succeed(f"stat -L -c %s {task}/current/image.dmtcp"))
+            reserve = min(limit // 20, 64 << 20)
+            # Leave room for the checkpoint's own disk check, then use up the
+            # rest of the quota once the next periodic dump has begun.
+            worker.succeed(
+                f"fallocate -l {limit - used - reserve - image - (2 << 20)} {filler}",
+                f"btrfs filesystem sync {queue}",
+                f"timeout 30 sh -c 'until ls {task}/*.temp; do :; done' > /dev/null 2>&1"
+                f" && dd if=/dev/zero of={filler}2 bs=64k 2> /dev/null || true",
+            )
+            try:
+                # A job that finished its dump stays suspended in memory instead.
+                worker.wait_until_fails("pgrep -u tester -f ${queued}", timeout=15)
+                break
+            except Exception:
+                worker.succeed(f"rm -f {filler} {filler}2", f"btrfs filesystem sync {queue}")
+        else:
+            print(worker.execute(f"tail -n 20 {job}/log; ls -la {task}")[1])
+            raise Exception("every dump finished before the quota filled")
+        count = lines()
+        # The job waits for room, and its drain neither exits nor fails it.
+        worker.sleep(3)
+        worker.fail("pgrep -u tester -f ${queued}")
+        worker.succeed("systemctl is-active compute-queue.service", f"test ! -e {job}/result")
+        worker.succeed(f"rm -f {filler} {filler}2", f"btrfs filesystem sync {queue}")
+        worker.wait_until_succeeds(
+            f"grep -q 'ended while writing a checkpoint' {job}/log", timeout=30
+        )
+        count = wait_for_lines(count + 20)
+
     with subtest("a planned shutdown checkpoints the running job"):
         worker.shutdown()
         worker.start()
@@ -271,6 +310,7 @@ pkgs.testers.runNixOSTest {
         t.assertGreaterEqual(len(output), count)
         t.assertEqual(output, [str(i) for i in range(len(output))])
         worker.fail(f"find {job}/work -name 'extra*' -o -name blocker | grep .")
+        worker.fail(f"ls {task}/*.temp")
         t.assertIn(f"{job_id}  completed", worker.succeed("runuser -u tester -- compute worker status"))
         worker.succeed(f"test ! -e {job}/roots", f"test ! -e {task}/roots")
         worker.fail(f"grep -q 'not protected' {job}/log")

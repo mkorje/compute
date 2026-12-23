@@ -1002,13 +1002,24 @@ fn watch(
             mirror_pause(root, &mut mirrored)?;
         }
         if let Some(status) = child.try_wait()? {
+            if checkpointed
+                && !criu
+                && !status.success()
+                && crate::snapshot::partial_images(&dir.join("compute/jobs/task"))
+                    .is_ok_and(|partial| !partial.is_empty())
+            {
+                return Ok(failed_dump(dir, status));
+            }
             let code = status
                 .code()
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-            publish(dir, "exit", code.to_string().as_bytes())?;
-            if let Some(signal) = status.signal() {
-                publish(dir, "signal", signal.to_string().as_bytes())?;
-            }
+            with_room(dir, || {
+                publish(dir, "exit", code.to_string().as_bytes())?;
+                if let Some(signal) = status.signal() {
+                    publish(dir, "signal", signal.to_string().as_bytes())?;
+                }
+                Ok(())
+            })?;
             return Ok(finished(status));
         }
         if usage.tick(false) {
@@ -1073,6 +1084,77 @@ fn watch(
     }
 }
 
+/// Consecutive failed dumps, with the time of the image the job resumed from.
+const DUMP_FAILURES: &str = "dump_failures";
+
+// DMTCP ends a job when it cannot finish writing an image, for example on a
+// full disk. Its last complete image survives, so resume from that once the
+// disk has room again, unless dumps keep failing without a newer image.
+fn failed_dump(dir: &Path, status: ExitStatus) -> Outcome {
+    let Some(written) = crate::jobs::checkpoint(dir).1 else {
+        return Outcome::Finished(format!(
+            "failed (its first checkpoint could not be written, {status})"
+        ));
+    };
+    let written = written
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |t| t.as_nanos())
+        .to_string();
+    let previous = crate::jobs::read(dir, DUMP_FAILURES);
+    let failures = match previous.split_once(' ') {
+        Some((count, image)) if image == written => count.parse::<u32>().unwrap_or(0) + 1,
+        _ => 1,
+    };
+    if failures >= 3 {
+        return Outcome::Finished(format!(
+            "failed (no checkpoint could be written in {failures} attempts, {status})"
+        ));
+    }
+    // Without this record, the disk check before the job resumes still
+    // prevents a busy loop.
+    let _ = with_room(dir, || {
+        Ok(publish(
+            dir,
+            DUMP_FAILURES,
+            format!("{failures} {written}").as_bytes(),
+        )?)
+    });
+    note(
+        dir,
+        &format!("the job ended while writing a checkpoint ({status}), resuming from the last one"),
+    );
+    Outcome::Paused
+}
+
+// A job may have used up compute's disk reserve since the last probe, and
+// quota counters lag behind writes. Retry records of how a job ended until
+// there is room, rather than lose them or exit.
+fn with_room<T>(dir: &Path, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut waiting = false;
+    loop {
+        match attempt() {
+            Err(err)
+                if err.downcast_ref::<io::Error>().is_some_and(|err| {
+                    matches!(
+                        err.kind(),
+                        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                    )
+                }) && !crate::shutdown::stopping() =>
+            {
+                if !waiting {
+                    eprintln!(
+                        "compute: waiting for disk space to record {}",
+                        dir.display()
+                    );
+                    waiting = true;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            other => return other,
+        }
+    }
+}
+
 fn cancel_running(dir: &Path, child: &mut Child) -> Result<Outcome> {
     let status = supervise::kill_all(child)?;
     // The job may have ended on its own before the signal arrived.
@@ -1117,6 +1199,8 @@ fn pause_running(
                 note(dir, "paused after a checkpoint");
                 return Ok(Some(Outcome::Paused));
             }
+            // The watch loop handles a job that the attempt ended.
+            Err(_) if child.try_wait()?.is_some() => return Ok(None),
             Err(err) => note(
                 dir,
                 &format!("cannot checkpoint for pause ({err}), suspending in memory"),
@@ -1591,33 +1675,43 @@ pub fn drain() -> Result<()> {
             Ok(Outcome::Finished(result)) => result,
             Err(err) => format!("failed ({err})"),
         };
-        let pending = File::open(root.join("pending"))?;
-        pending.lock()?;
-        if result.starts_with("failed") && !dir.join("cancel").exists() {
-            let retries = crate::jobs::read(&dir, "retries")
-                .parse::<u32>()
-                .unwrap_or(0);
-            let job = decode(&read_job_file(&dir.join("command"))?)?;
-            if retries < job.meta.retries {
-                publish(&dir, "retries", (retries + 1).to_string().as_bytes())?;
-                let state = dir.join("compute");
-                if state.exists() {
-                    crate::roots::release(&state.join("jobs/task"))?;
-                    fs::rename(&state, dir.join(format!("failed-{retries}")))?;
-                }
-                for name in ["started", "exit", "signal", "oom", "checkpoint", PROGRESS] {
-                    let _ = fs::remove_file(dir.join(name));
-                }
-                note(
-                    &dir,
-                    &format!("{result}, retrying in the existing working directory"),
-                );
-                continue;
-            }
-        }
-        finish(&root, &claim.id, &result)?;
+        // Hold the pending lock only while attempting.
+        with_room(&dir, || {
+            let pending = File::open(root.join("pending"))?;
+            pending.lock()?;
+            settle(&root, &claim.id, &result)
+        })?;
     }
     Ok(())
+}
+
+// Retry a failed job that has retries left, or else finish it. The caller
+// holds the pending lock.
+fn settle(root: &Path, id: &str, result: &str) -> Result<()> {
+    let dir = root.join(id);
+    if result.starts_with("failed") && !dir.join("cancel").exists() {
+        let retries = crate::jobs::read(&dir, "retries")
+            .parse::<u32>()
+            .unwrap_or(0);
+        let job = decode(&read_job_file(&dir.join("command"))?)?;
+        if retries < job.meta.retries {
+            publish(&dir, "retries", (retries + 1).to_string().as_bytes())?;
+            let state = dir.join("compute");
+            if state.exists() {
+                crate::roots::release(&state.join("jobs/task"))?;
+                fs::rename(&state, dir.join(format!("failed-{retries}")))?;
+            }
+            for name in ["started", "exit", "signal", "oom", "checkpoint", PROGRESS] {
+                let _ = fs::remove_file(dir.join(name));
+            }
+            note(
+                &dir,
+                &format!("{result}, retrying in the existing working directory"),
+            );
+            return Ok(());
+        }
+    }
+    finish(root, id, result)
 }
 
 pub fn cancel(id: &str) -> Result<()> {

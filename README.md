@@ -319,6 +319,13 @@ checks cannot prevent bursts, other writers or an in-flight transfer
 from consuming the remaining space. Use a dedicated volume or quota
 where a full filesystem would affect other services.
 
+DMTCP ends a job whose image it cannot finish writing. The worker then
+discards the partial image and resumes the job from its last complete
+checkpoint once the disk has room, so work since then repeats. The job
+fails instead if its first checkpoint fails, or after three failed dumps
+without a newer image. The drain also waits for disk space before
+recording how a job ended, rather than exiting.
+
 Every five minutes the scheduler and worker check for abandoned uploads
 older than 24 hours, skipping active receivers. Under disk pressure they
 also discard redundant collection metadata on the scheduler and acknowledged

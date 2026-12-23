@@ -47,7 +47,9 @@ practical and ordinary commands such as `compute status` over SSH.
   marks the first checkpoint with several images, after which requests fail
   at once and a resume fails unless a paired rollback exists. DMTCP syncs
   compressed images, but compute must sync its own job metadata before
-  launch. src/shutdown.rs requests a fresh image before planned stops.
+  launch. DMTCP ends a job whose image it cannot finish, as on a full
+  disk, so a partial image at exit resumes the job from the last one.
+  src/shutdown.rs requests a fresh image before planned stops.
   DMTCP can acknowledge a checkpoint before the writer finishes. Wait for
   publication. It refuses requests during a periodic checkpoint, so retry.
 - src/criu.rs checkpoints queued jobs submitted with --criu, and src/cuda.c

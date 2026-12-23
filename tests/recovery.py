@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import resource
 import signal
 import subprocess
 import sys
@@ -115,6 +116,57 @@ def wait(what, condition, timeout=30):
         time.sleep(0.1)
 
 
+def is_workload(proc, marker):
+    try:
+        argv = (proc / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return argv[0] == os.fsencode(sys.executable) and any(marker in arg for arg in argv)
+
+
+def test_failed_dump(executable, root):
+    """A job that DMTCP ends mid-dump resumes from its last complete pair."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    workload = WORKLOAD.replace("STEPS", "60") + "# failed-dump-test\n"
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", workload], text=True
+    ).strip()
+    job, task = root / job_id, root / job_id / "compute/jobs/task"
+    log = lambda: (job / "log").read_text()
+    runtime = root / "runtime"
+    runtime.mkdir()
+    env = dict(os.environ, COMPUTE_RUNTIME=str(runtime))
+    drain = subprocess.Popen([executable, "queue-drain"], env=env, start_new_session=True)
+    try:
+        wait("the job", lambda: (runtime / "port").exists())
+        checkpoint = [executable, "worker", "checkpoint", job_id]
+        subprocess.run(checkpoint, check=True)
+        wait("the first pair", lambda: "manual checkpoint complete" in log())
+        # Writing beyond this size fails, like a full disk, but only for the
+        # job's process and the compressor it starts for the next dump.
+        (pid,) = [
+            int(proc.name)
+            for proc in Path("/proc").glob("[0-9]*")
+            if is_workload(proc, b"failed-dump-test")
+        ]
+        resource.prlimit(pid, resource.RLIMIT_FSIZE, (4096, 4096))
+        subprocess.run(checkpoint, check=True)
+        wait("the failed dump", lambda: "ended while writing a checkpoint" in log())
+        drain.wait(timeout=60)
+    finally:
+        if drain.poll() is None:
+            os.killpg(drain.pid, signal.SIGKILL)
+        drain.wait()
+    assert drain.returncode == 0, log()
+    assert (job / "result").read_text() == "completed", log()
+    assert (job / "work/numbers").read_text().splitlines() == list(map(str, range(60))), log()
+    assert log().count("ended while writing a checkpoint") == 1, log()
+    assert log().count("manual checkpoint complete") == 1, log()
+    assert "manual checkpoint failed: the job ended while writing" in log(), log()
+    assert not list(task.glob("*.temp")), log()
+
+
 def test_memory_eviction(executable, root):
     """A pause for memory alone checkpoints only the job chosen to free it."""
     monitor = root / "monitor"
@@ -199,5 +251,7 @@ if __name__ == "__main__":
         test_recovery(sys.argv[1], Path(tmp), *sys.argv[2:])
     with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
         test_several_processes(sys.argv[1], Path(tmp))
+    with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
+        test_failed_dump(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
         test_memory_eviction(sys.argv[1], Path(tmp))

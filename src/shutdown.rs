@@ -155,6 +155,10 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    // DMTCP ends a job whose image it cannot finish writing.
+    if crate::snapshot::partial_images(&images).is_ok_and(|partial| !partial.is_empty()) {
+        return Err("the job ended while writing its checkpoint".into());
+    }
     Ok(())
 }
 
