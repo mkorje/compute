@@ -306,7 +306,8 @@ pkgs.testers.runNixOSTest {
         worker2.wait_until_succeeds(f"grep -qx completed {queue}/{selected}/result", timeout=30)
         # The scheduler holds a job no worker can run and says why.
         huge = alice("compute submit --cpus 64 --memory 64M --no-checkpoint -- true").strip()
-        worker1.succeed(tick)
+        # A start request joins a pass that may have begun before the submission.
+        worker1.wait_until_succeeds(f"test -s {central}/{huge}/waiting", timeout=30)
         status = alice(f"compute status {huge}")
         t.assertIn("waiting for auto: no worker can run it", status)
         t.assertIn("worker2: only 4 CPUs", status)
