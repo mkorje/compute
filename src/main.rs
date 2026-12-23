@@ -321,8 +321,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 };
                 use std::os::unix::ffi::OsStringExt;
                 let cwd = OsString::from_vec(fs::read(dir.join("cwd"))?);
+                // The restored job takes this working directory, and the
+                // coordinator writes its restart script into the variable's.
                 command
                     .current_dir(cwd)
+                    .env("DMTCP_CHECKPOINT_DIR", &dir)
                     .args(["dmtcp_restart", "--new-coordinator", "--coord-port", "0"])
                     .args(shutdown::register(&dir)?)
                     .arg("--interval")

@@ -39,6 +39,9 @@ def interrupt(executable, job, runtime):
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
         process.wait()
+    # A restored job's coordinator writes its restart script beside the images.
+    scripts = list((job / "work").glob("dmtcp_restart_script*"))
+    assert not scripts, scripts
 
     # A later writer must not affect the committed checkpoint.
     (job / "work/numbers").write_text("stale")
