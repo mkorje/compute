@@ -1213,3 +1213,33 @@ fn cancellation_and_failure_propagate_without_placement() {
     q.dispatch_held();
     assert!(read(&q.0.join(child).join("result")).contains(&bad));
 }
+
+#[test]
+fn rejected_array_discards_only_its_staged_inputs() {
+    let q = Queue::new("array-reject");
+    let source = q.hub(&["submit", "--", "true"]);
+    fs::write(q.0.join(&source).join("work/input"), "keep").unwrap();
+    let other = q.0.join(format!(".upload-{}", "a".repeat(32)));
+    fs::create_dir(&other).unwrap();
+    let failed = q.central(&[
+        "submit",
+        "--after",
+        "unknown",
+        "--input-from",
+        &source,
+        "--array",
+        "1-3",
+        "--",
+        "true",
+    ]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("unknown dependency"));
+    let uploads: Vec<_> = fs::read_dir(&q.0)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".upload-"))
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(uploads, [other]);
+    assert_eq!(read(&q.0.join(source).join("work/input")), "keep");
+}

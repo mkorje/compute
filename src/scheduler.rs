@@ -78,10 +78,14 @@ pub fn clone_input(dir: &Path) -> Result<String> {
     lock.lock_shared()?;
     let token = crate::transfer::upload_token()?;
     let dest = root.join(format!(".upload-{token}"));
-    if crate::btrfs::native(&source)? {
-        crate::btrfs::snapshot(&source, &dest, true)?;
+    let result = if crate::btrfs::native(&source)? {
+        crate::btrfs::snapshot(&source, &dest, true)
     } else {
-        crate::btrfs::copy_tree(&source, &dest)?;
+        crate::btrfs::copy_tree(&source, &dest)
+    };
+    if let Err(err) = result {
+        discard_upload(&token);
+        return Err(err.into());
     }
     Ok(token)
 }
@@ -106,8 +110,28 @@ pub fn hold(
     wake: bool,
     release: bool,
 ) -> Result<String> {
-    eligible(target)?;
-    crate::batch::submit(data, input, target, wake, release)
+    let result =
+        eligible(target).and_then(|_| crate::batch::submit(data, input, target, wake, release));
+    if result.is_err()
+        && let Some(key) = input
+    {
+        discard_upload(key);
+    }
+    result
+}
+
+// Invalid dependency references can reject a submission after the input
+// transfer. Only remove unused upload directories with valid tokens.
+pub fn discard_upload(key: &str) {
+    if token(key).is_err() {
+        return;
+    }
+    let path = queue::root().join(format!(".upload-{key}"));
+    if path.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && let Err(e) = crate::btrfs::remove(&path)
+    {
+        eprintln!("compute: could not reclaim unused upload: {e}");
+    }
 }
 
 // With --release-input, drop the scheduler's copy of the inputs once the
@@ -613,14 +637,20 @@ pub fn tick() -> Result<()> {
 pub fn clean(id: &str) -> Result<()> {
     let dir = queue::root().join(id);
     let _lock = crate::jobs::finished(&dir)?;
-    let _guard = crate::batch::lock(&queue::root())?;
-    if crate::batch::pinned(&queue::root())?.contains(id) {
-        return Err("another job is waiting on this result".into());
-    }
+    let unpinned = || -> Result<File> {
+        let root = queue::root();
+        let guard = crate::batch::lock(&root)?;
+        if crate::batch::pinned(&root)?.contains(id) {
+            return Err("another job is waiting on this result".into());
+        }
+        Ok(guard)
+    };
     if dir.join("route").exists() {
         return Err("collection acknowledgement pending, try again later".into());
     }
     if let Some((host, key)) = read(&dir, "assigned").split_once(' ') {
+        // Never block all submissions and dispatch on a disconnected worker.
+        drop(unpinned()?);
         token(key)?;
         if !ssh(host)
             .args(["worker-control", id, key, "clean", id])
@@ -631,6 +661,8 @@ pub fn clean(id: &str) -> Result<()> {
             eprintln!("{id}: the copy on {host} remains until its retention removes it");
         }
     }
+    // New dependents could have appeared during the SSH call.
+    let _guard = unpinned()?;
     crate::btrfs::remove(&dir)?;
     Ok(())
 }

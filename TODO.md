@@ -212,7 +212,9 @@ compute submit --after-all process -- ./aggregate
 See README.md for success-only joins, per-element IDs and explicit data
 handoff. tests/control.rs exercises submission recovery, worker execution,
 cleanup, retries and failure propagation. nix/ssh-test.nix follows a named
-dependency through an array and a join over SSH.
+dependency through an array and a join over SSH. The named three-element
+SSH scenario passed. A local stress check resolved four concurrent arrays
+of 100 elements each into one 400-job join.
 
 ## 5. Single central scheduling and offline workers · high
 

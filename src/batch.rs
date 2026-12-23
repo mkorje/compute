@@ -96,12 +96,19 @@ pub fn submit(
             } else {
                 input.map(str::to_owned)
             };
-            queue::store(
+            if let Err(err) = queue::store(
                 &job.encode(),
                 token.as_deref(),
                 Some((target, wake, id)),
                 None,
-            )?;
+            ) {
+                if offset > 0
+                    && let Some(key) = token
+                {
+                    scheduler::discard_upload(&key);
+                }
+                return Err(err);
+            }
             if !job.meta.dependencies.is_empty() {
                 queue::publish(
                     &root.join(id),
