@@ -119,29 +119,40 @@ impl Snapshots {
         })
     }
 
-    fn save(&self) -> io::Result<()> {
-        let current = self.dir.join("current");
+    fn save(dir: &Path, work: &Path) -> io::Result<()> {
+        let current = dir.join("current");
         let next = if current.read_link().ok().as_deref() == Some(Path::new("a")) {
             "b"
         } else {
             "a"
         };
-        let slot = self.dir.join(next);
+        let slot = dir.join(next);
         if slot.try_exists()? {
             crate::btrfs::remove(&slot)?;
         }
         fs::create_dir(&slot)?;
-        let image = single_image(&self.dir)?;
+        let image = single_image(dir)?;
         fs::hard_link(&image, slot.join("image.dmtcp"))?;
-        clone_tree(&self.work, &slot.join("work"), true)?;
-        sync_tree(&slot)?;
-        let link = self.dir.join("next");
+        if let Err(err) = clone_tree(work, &slot.join("work"), true).and_then(|_| sync_tree(&slot))
+        {
+            let _ = crate::btrfs::remove(&slot);
+            return Err(err);
+        }
+        let link = dir.join("next");
         if link.is_symlink() {
             fs::remove_file(&link)?;
         }
         symlink(next, &link)?;
         fs::rename(link, current)?;
-        File::open(&self.dir)?.sync_all()
+        File::open(dir)?.sync_all()?;
+        // Only retire the previous pair after the pointer is durable.
+        let old = dir.join(if next == "a" { "b" } else { "a" });
+        if old.exists()
+            && let Err(err) = crate::btrfs::remove(&old)
+        {
+            eprintln!("compute: could not retire old checkpoint: {err}");
+        }
+        Ok(())
     }
 
     pub fn restore(&self) -> io::Result<PathBuf> {
@@ -171,7 +182,7 @@ pub fn run(
                     // The hook connects after every process has written its image.
                     several = several || several_processes(dir);
                     if !several {
-                        match snapshots.save() {
+                        match Snapshots::save(&snapshots.dir, &snapshots.work) {
                             Ok(()) => {
                                 let _ = stream.write_all(b"1");
                             }
@@ -202,6 +213,23 @@ impl Drop for Snapshots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_preserves_current_even_on_failure() {
+        let dir = std::env::temp_dir().join(format!("compute-rotate-{}", std::process::id()));
+        fs::create_dir_all(dir.join("work")).unwrap();
+        let save = || Snapshots::save(&dir, &dir.join("work"));
+        File::create(dir.join("test.dmtcp")).unwrap();
+        save().unwrap();
+        save().unwrap();
+        assert!(!dir.join("a").exists());
+        fs::remove_dir(dir.join("work")).unwrap();
+        assert!(save().is_err());
+        assert!(!dir.join("a").exists());
+        assert!(dir.join("current/work").exists());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_second_process_image_is_recorded_for_good() {

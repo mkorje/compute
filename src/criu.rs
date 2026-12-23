@@ -76,6 +76,9 @@ pub fn resume(dir: &Path) -> Result<ExitStatus> {
     if !image.exists() {
         return Err("no checkpoint to resume from".into());
     }
+    if let Err(err) = retire(dir) {
+        eprintln!("compute: could not remove interrupted dump: {err}");
+    }
     supervise::adopt_orphans()?;
     let mut restore = criu("restore", &image);
     restore
@@ -306,6 +309,34 @@ fn generations(images: &Path) -> io::Result<Vec<u64>> {
     Ok(found)
 }
 
+// Only the supervisor calls this, between dumps. Never guess the active
+// generation if a damaged or legacy pointer is encountered.
+fn retire(dir: &Path) -> io::Result<()> {
+    let images = dir.join("images");
+    if !images.is_dir() {
+        return Ok(());
+    }
+    let current = dir.join("current").read_link()?;
+    if !generations(&images)?
+        .iter()
+        .any(|n| current == PathBuf::from("images").join(n.to_string()))
+    {
+        return Err(io::Error::other("invalid CRIU checkpoint pointer"));
+    }
+    for item in fs::read_dir(&images)? {
+        let item = item?;
+        let name = item.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if s.strip_prefix('.').unwrap_or(s).parse::<u64>().is_ok()
+            && Path::new("images").join(&name) != current
+            && item.file_type()?.is_dir()
+        {
+            crate::btrfs::remove(&item.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn sync_dir(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         File::open(entry?.path())?.sync_all()?;
@@ -383,10 +414,8 @@ fn checkpoint(dir: &Path, pid: u32, keep_running: bool, parked: Option<Vec<u32>>
     symlink(PathBuf::from("images").join(number.to_string()), &link)?;
     fs::rename(&link, dir.join("current"))?;
     File::open(dir)?.sync_all()?;
-    for old in generations(&images)? {
-        if old != number {
-            crate::btrfs::remove(&images.join(old.to_string()))?;
-        }
+    if let Err(err) = retire(dir) {
+        eprintln!("compute: could not retire old CRIU checkpoint: {err}");
     }
     Ok(Saved::Yes)
 }
@@ -510,6 +539,11 @@ mod tests {
         fs::write(work.join("numbers"), "1").unwrap();
         crate::snapshot::save_work(&work, &slot.join("work")).unwrap();
         symlink("images/1", task.join("current")).unwrap();
+        fs::create_dir(task.join("images/.2")).unwrap();
+        fs::create_dir(task.join("images/0")).unwrap();
+        retire(&task).unwrap();
+        assert!(!task.join("images/.2").exists());
+        assert!(!task.join("images/0").exists());
         fs::write(work.join("numbers"), "12").unwrap();
         crate::snapshot::restore_work(&task, &work).unwrap();
         assert_eq!(fs::read(work.join("numbers")).unwrap(), b"1");

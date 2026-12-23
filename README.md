@@ -666,7 +666,7 @@ DMTCP jobs and CRIU jobs, including CUDA. Ordinary foreground commands and jobs 
 
 A DMTCP plugin pauses the application while the worker pairs its new image
 with a copy-on-write clone of `work`. The worker alternates between two
-slots and publishes a pair only after the copy succeeds. On recovery it
+slots and publishes a pair only after the copy succeeds. Both engines retire the previous generation after the new pointer is durable. On recovery it
 restores the paired files before resuming the process. The displaced tree
 is retained in `compute/jobs/task/interrupted` inside the job directory
 until the next restore. Allow space for the images and changed file data.
