@@ -329,22 +329,27 @@ fn held(dir: &Path) -> String {
     }
 }
 
-/// Why the worker's monitor pauses jobs, unless someone paused this one.
-fn monitor_pause(dir: &Path) -> Option<String> {
-    if queue::scheduling() || dir.join("paused").exists() || queue::root().join("paused").exists() {
-        return None;
+/// Why the job in DIR is paused: by someone, or by the worker's monitor.
+fn pause_cause(dir: &Path, gpu: bool) -> Option<String> {
+    if dir.join("paused").exists() {
+        return Some("manual".into());
     }
-    crate::pressure::reason()
+    // The monitor parks GPU jobs alone without pausing the queue.
+    queue::pause_cause(&queue::root()).or_else(|| {
+        (gpu && !queue::scheduling())
+            .then(queue::monitor_cause)
+            .flatten()
+    })
 }
 
 pub fn state(dir: &Path, gpu: bool) -> String {
     let report = progress(dir);
     let phase = phase(dir, gpu);
-    // A pause that nobody asked for comes from the monitor, and lifts itself.
+    // Only someone can end a manual pause. The monitor's lifts itself.
     let shown = match phase {
-        "paused" => monitor_pause(dir).map_or_else(
+        "paused" => pause_cause(dir, gpu).map_or_else(
             || phase.to_owned(),
-            |why| format!("paused by the worker's monitor ({why})"),
+            |cause| format!("paused ({})", queue::describe_pause(&cause)),
         ),
         _ => phase.to_owned(),
     };

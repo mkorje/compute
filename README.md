@@ -253,9 +253,11 @@ worker would start next leave, by the same calculation a worker uses before
 starting a job: unclaimed cores, and RAM after the unused part of running
 jobs' requests. A job without `--cpus` or `--memory` leaves nothing free.
 RUNNING counts started jobs and QUEUED the rest. Workers recheck at launch,
-since a probe can go stale.
+since a probe can go stale. A paused worker's STATE says why: `manual`,
+`manual, GPU jobs only` or the monitor's reason, such as `monitor: io
+pressure`. Workers running an older compute show no reason.
 `compute nodes --json` prints one record per worker, with `host`, `state`,
-`cpus`, `free_cpus`, `load`, `memory_bytes`, `free_memory_bytes`,
+`reason`, which is null unless the worker is paused, `cpus`, `free_cpus`, `load`, `memory_bytes`, `free_memory_bytes`,
 `vram_bytes`, `gpu_running`, `criu`, `running`, `queued`, `arch`,
 `accelerator`, `kernel` and `disk_bytes`. An unreachable worker has only
 `host` and `state`, and older workers report null free capacity.
@@ -628,8 +630,9 @@ characters). Even an idle match parks GPU jobs, while CPU jobs may still
 run at reduced quota. Manual `pause --gpu` still applies queue-wide.
 Each level clears after continuous relief for `cooldown` seconds.
 Manual and automatic holds are independent. `resume` clears only the
-manual hold. `compute status` shows a job that only the monitor holds as
-`paused by the worker's monitor`, with the reason, such as `io pressure`.
+manual hold. `compute status` shows why the queue and each paused job
+are paused, such as `paused (manual)` or `paused (monitor: io pressure)`.
+A manual pause wins when both apply, since only someone can end it.
 During a hold for memory alone, jobs it did not choose show as running.
 The monitor is disabled by default.
 

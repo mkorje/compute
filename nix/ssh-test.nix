@@ -400,7 +400,7 @@ pkgs.testers.runNixOSTest {
     with subtest("a drained worker finishes started jobs and hands back queued ones"):
         alice("compute pause --host worker1")
         worker1.succeed(f"test -e {queue}/paused", f"test ! -e {central}/paused")
-        t.assertIn("worker1 paused", nodes())
+        t.assertIn("worker1 paused (manual)", nodes())
         hold = "sh -c 'while ! test -e finish; do sleep 1; done'"
         worker2.succeed(f"systemctl stop {drains}")
         first = alice(f"compute submit --cpus 1 --memory 32M --no-checkpoint -- {hold}").strip()
@@ -739,7 +739,7 @@ pkgs.testers.runNixOSTest {
         worker1.succeed(tick, tick, f"test ! -e {central}/{chosen}/assigned")
         status = alice(f"compute status {chosen}")
         t.assertIn("waiting for auto (worker1: busy, and a job without", status)
-        t.assertIn("worker2: paused", status)
+        t.assertIn("worker2: paused (manual)", status)
         alice("compute resume --host worker2")
         worker1.wait_until_succeeds(f"grep -q ^worker2 {central}/{chosen}/assigned", timeout=45)
         alice(f"compute wait {chosen}")

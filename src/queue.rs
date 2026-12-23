@@ -520,6 +520,33 @@ pub fn paused(root: &Path) -> bool {
     root.join("paused").exists() || automatic_pause().is_some()
 }
 
+/// Why the queue in ROOT is paused, as one word: manual, manual-gpu for a
+/// manual pause of GPU jobs, or monitor:REASON. A manual pause wins, since
+/// only someone can end it.
+pub fn pause_cause(root: &Path) -> Option<String> {
+    match fs::read(root.join("paused")) {
+        Ok(mode) if mode == b"--gpu" => Some("manual-gpu".into()),
+        Ok(_) => Some("manual".into()),
+        Err(_) => automatic_pause().and_then(|_| monitor_cause()),
+    }
+}
+
+/// Why the worker's monitor pauses jobs, as a cause for pause_cause.
+pub fn monitor_cause() -> Option<String> {
+    crate::pressure::reason().map(|reason| format!("monitor:{reason}"))
+}
+
+/// A cause from pause_cause in words.
+pub fn describe_pause(cause: &str) -> String {
+    match cause {
+        "manual-gpu" => "manual, GPU jobs only".into(),
+        _ => match cause.strip_prefix("monitor:") {
+            Some(reason) => format!("monitor: {}", reason.replace('-', " ")),
+            None => cause.replace('-', " "),
+        },
+    }
+}
+
 /// Whether a pause holds the job in DIR. One for memory alone holds jobs
 /// that have not started and those that the worker chose to free it.
 pub fn pause_holds(root: &Path, dir: &Path) -> bool {
@@ -1867,23 +1894,21 @@ pub fn drain_worker() -> Result<()> {
 pub fn status(name: Option<&str>) -> Result<()> {
     let root = root();
     let paused = paused(&root);
-    if paused && name.is_none() {
-        println!("Queue paused");
-        if let Some(reason) = automatic_pause() {
-            println!(
-                "Automatic pause: {}",
-                if reason == b"--gpu" {
-                    "foreground application"
-                } else if reason == crate::pressure::MEMORY {
-                    "memory, pausing only the jobs chosen to free it"
-                } else {
-                    "resource pressure"
-                }
-            );
-        }
-    }
     if draining(&root) && name.is_none() {
         println!("Queue draining");
+    }
+    if paused && name.is_none() {
+        let cause = pause_cause(&root).map_or_else(String::new, |cause| {
+            format!(" ({})", describe_pause(&cause))
+        });
+        let memory = !root.join("paused").exists()
+            && automatic_pause().as_deref() == Some(crate::pressure::MEMORY);
+        let only = if memory {
+            ", pausing only the jobs chosen to free memory"
+        } else {
+            ""
+        };
+        println!("Queue paused{cause}{only}");
     }
     if !scheduling() && name.is_none() && crate::pressure::enabled() {
         println!("Resources: {}", crate::pressure::summary());

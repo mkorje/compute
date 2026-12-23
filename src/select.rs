@@ -24,6 +24,8 @@ pub struct Reason {
 pub struct Load {
     queued: usize,
     paused: bool,
+    /// Why, from workers that report it, as from queue::pause_cause.
+    pause: Option<String>,
     draining: bool,
     cpus: usize,
     load: f64,
@@ -42,7 +44,7 @@ impl Load {
     fn parse(line: &str) -> Option<Self> {
         let (mut queued, mut paused, mut cpus, mut load) = (None, None, None, None);
         let (mut memory, mut vram, mut criu, mut draining) = (0, None, false, false);
-        let mut disk = None;
+        let (mut disk, mut pause) = (None, None);
         let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
             (None, None, None, false);
         let (mut withheld, mut slots, mut limited) = (0, usize::MAX, false);
@@ -58,6 +60,7 @@ impl Load {
                 ("vram", value) => vram = value.parse().ok(),
                 ("criu", value) => criu = value == "1",
                 ("draining", value) => draining = value == "1",
+                ("pause", value) => pause = Some(value.to_owned()),
                 ("running", value) => running = value.parse().ok(),
                 ("free_cpus", value) => free_cpus = value.parse().ok(),
                 ("withheld_cpus", value) => withheld = value.parse().ok()?,
@@ -75,6 +78,7 @@ impl Load {
         Some(Self {
             queued: queued?,
             paused: paused?,
+            pause,
             draining,
             cpus: cpus?,
             load: load?,
@@ -147,6 +151,32 @@ impl Load {
         Some(Reason { text, lasting })
     }
 
+    /// The worker's state, and why it is paused.
+    fn state(&self) -> (&'static str, Option<String>) {
+        if self.draining {
+            if self.queued == 0 {
+                ("drained", None)
+            } else {
+                ("draining", None)
+            }
+        } else if self.paused {
+            (
+                "paused",
+                self.pause.as_deref().map(crate::queue::describe_pause),
+            )
+        } else {
+            ("online", None)
+        }
+    }
+
+    /// The state in words, such as "paused (manual)".
+    fn label(&self) -> String {
+        match self.state() {
+            (state, Some(reason)) => format!("{state} ({reason})"),
+            (state, None) => state.into(),
+        }
+    }
+
     fn per_cpu(&self) -> f64 {
         self.load / self.cpus as f64
     }
@@ -174,11 +204,8 @@ impl Load {
         if let Some(reason) = self.unfit(job) {
             return Some(reason);
         }
-        if self.draining {
-            return wait("draining");
-        }
-        if self.paused {
-            return wait("paused");
+        if self.draining || self.paused {
+            return wait(&self.label());
         }
         match &self.free {
             Some(free) => free.shortfall(&job.request, needed).and_then(|t| wait(&t)),
@@ -200,7 +227,8 @@ impl Load {
 
 fn local(probe_gpu: bool) -> Result<Load> {
     let (queued, paused, draining) = crate::queue::backlog()?;
-    let free = crate::queue::capacity(&crate::queue::root())?;
+    let root = crate::queue::root();
+    let free = crate::queue::capacity(&root)?;
     let cpus = thread::available_parallelism().map_or(1, |n| n.get());
     let load = fs::read_to_string("/proc/loadavg")?
         .split_whitespace()
@@ -210,6 +238,7 @@ fn local(probe_gpu: bool) -> Result<Load> {
     Ok(Load {
         queued,
         paused,
+        pause: crate::queue::pause_cause(&root),
         draining,
         cpus,
         load,
@@ -254,6 +283,7 @@ pub fn report() -> Result<()> {
     let Load {
         queued,
         paused,
+        pause,
         draining,
         cpus,
         load,
@@ -273,13 +303,16 @@ pub fn report() -> Result<()> {
         vram
     };
     // A worker without maxJobs has no slot limit.
-    let slots = if free.slots == usize::MAX {
+    let mut extra = if free.slots == usize::MAX {
         String::new()
     } else {
         format!(" free_slots={}", free.slots)
     };
+    if let Some(pause) = pause.filter(|_| paused) {
+        extra += &format!(" pause={pause}");
+    }
     println!(
-        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={}{slots}",
+        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={}{extra}",
         // Older schedulers skip a draining worker as paused.
         u8::from(paused || draining),
         u8::from(draining),
@@ -480,21 +513,17 @@ pub fn nodes(hosts: &[String], json: bool) -> Result<()> {
             }
             continue;
         };
-        let state = match (l.draining, l.queued, l.paused) {
-            (true, 0, _) => "drained",
-            (true, _, _) => "draining",
-            (false, _, true) => "paused",
-            _ => "online",
-        };
         let free = l.free.as_ref();
         let running = free.map(|f| f.running);
         // The worker counts running jobs among its queued ones.
         let queued = l.queued.saturating_sub(running.unwrap_or(0));
         if json {
+            let (state, reason) = l.state();
             let number = |n: Option<u64>| n.map_or_else(|| "null".to_owned(), |n| n.to_string());
             println!(
-                r#"{{"host":{},"state":"{state}","cpus":{},"free_cpus":{},"load":{},"memory_bytes":{},"free_memory_bytes":{},"vram_bytes":{},"gpu_running":{},"criu":{},"running":{},"queued":{queued},"arch":{},"accelerator":{},"kernel":{},"disk_bytes":{}}}"#,
+                r#"{{"host":{},"state":"{state}","reason":{},"cpus":{},"free_cpus":{},"load":{},"memory_bytes":{},"free_memory_bytes":{},"vram_bytes":{},"gpu_running":{},"criu":{},"running":{},"queued":{queued},"arch":{},"accelerator":{},"kernel":{},"disk_bytes":{}}}"#,
                 quote(&host),
+                reason.as_deref().map_or_else(|| "null".to_owned(), quote),
                 l.cpus,
                 number(free.map(|f| f.room(false) as u64)),
                 l.load,
@@ -515,7 +544,7 @@ pub fn nodes(hosts: &[String], json: bool) -> Result<()> {
         let dash = || "-".to_string();
         rows.push(vec![
             host,
-            state.to_owned(),
+            l.label(),
             l.cpus.to_string(),
             free.map_or_else(dash, |f| f.room(false).to_string()),
             format!("{:.2}", l.load),
@@ -576,6 +605,7 @@ mod tests {
         Some(Load {
             queued,
             paused,
+            pause: None,
             draining: false,
             cpus,
             load,
@@ -588,6 +618,33 @@ mod tests {
             criu: false,
             free: None,
         })
+    }
+
+    #[test]
+    fn labels_say_why_a_worker_is_paused() {
+        let label = |report: &str| Load::parse(report).unwrap().label();
+        assert_eq!(label("queued=0 paused=0 cpus=1 load=0"), "online");
+        assert_eq!(
+            label("queued=0 paused=1 cpus=1 load=0 pause=manual"),
+            "paused (manual)"
+        );
+        assert_eq!(
+            label("queued=0 paused=1 cpus=1 load=0 pause=manual-gpu"),
+            "paused (manual, GPU jobs only)"
+        );
+        assert_eq!(
+            label("queued=0 paused=1 cpus=1 load=0 pause=monitor:io-pressure"),
+            "paused (monitor: io pressure)"
+        );
+        assert_eq!(label("queued=0 paused=1 cpus=1 load=0"), "paused");
+        assert_eq!(
+            label("queued=2 paused=1 draining=1 cpus=1 load=0"),
+            "draining"
+        );
+        assert_eq!(
+            label("queued=0 paused=1 draining=1 cpus=1 load=0"),
+            "drained"
+        );
     }
 
     #[test]

@@ -173,17 +173,18 @@ pub fn pause() -> Option<Vec<u8>> {
     }
 }
 
-/// Why the monitor pauses jobs, in words such as "io pressure", or None
-/// while it lets them run.
+/// Why the monitor pauses jobs, such as io-pressure, or None while it lets
+/// them run.
 pub fn reason() -> Option<String> {
     if pause()? == b"disabled" {
-        return Some("mode disabled".into());
+        return Some("mode-disabled".into());
     }
     let state = summary();
     let reason = state
         .split_whitespace()
-        .find_map(|field| field.strip_prefix("reason="))?;
-    Some(reason.replace('-', " "))
+        .find_map(|field| field.strip_prefix("reason="))
+        .unwrap_or("unknown");
+    Some(reason.into())
 }
 
 fn memory_only(reason: &str) -> bool {

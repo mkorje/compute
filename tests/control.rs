@@ -151,8 +151,11 @@ fn pause_suspends_a_job_without_checkpoints_until_resumed() {
     sleep(Duration::from_millis(500));
     assert_eq!(ticks(), before);
     let status = String::from_utf8(queue.run(&["status"]).stdout).unwrap();
-    assert!(status.starts_with("Queue paused\n"), "{status}");
-    assert!(status.contains(&format!("{id}  paused")), "{status}");
+    assert!(status.starts_with("Queue paused (manual)\n"), "{status}");
+    assert!(
+        status.contains(&format!("{id}  paused (manual)")),
+        "{status}"
+    );
 
     queue.run(&["resume"]);
     exits(drain);
@@ -459,13 +462,14 @@ fn status_says_when_the_monitor_pauses_jobs() {
             .unwrap();
         String::from_utf8(output.stdout).unwrap()
     };
-    let held = format!("{id}  paused by the worker's monitor (io pressure)  ");
+    let held = format!("{id}  paused (monitor: io pressure)  ");
     assert!(status("io-pressure").starts_with(&held));
     // A hold for memory keeps jobs from starting too.
-    assert!(status("memory-reserve").contains("monitor (memory reserve)"));
+    assert!(status("memory-reserve").contains("paused (monitor: memory reserve)"));
     // Someone's pause outlasts the monitor's.
     q.run(&["pause"]);
-    assert!(status("io-pressure").starts_with(&format!("{id}  paused  ")));
+    let manual = format!("{id}  paused (manual)  ");
+    assert!(status("io-pressure").starts_with(&manual));
     fs::remove_dir_all(&monitor).unwrap();
 }
 
@@ -640,7 +644,7 @@ fn a_draining_worker_finishes_started_jobs_and_returns_the_rest() {
     }
 
     // A paused job stays until it is resumed, and the priority travels back.
-    assert_eq!(poll(&held), "pending paused\n");
+    assert_eq!(poll(&held), "pending paused (manual)\n");
     assert_eq!(poll(&moved), "withdrawn high\n");
     assert_eq!(poll(&moved), "withdrawn high\n");
     assert!(!q.compute(&["retry", &moved]).status().unwrap().success());
