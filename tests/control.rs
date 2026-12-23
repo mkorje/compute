@@ -112,11 +112,13 @@ fn cancel_stops_the_whole_job_and_skips_queued_work() {
 fn jobs_write_only_inside_their_own_directory() {
     // Jobs may write to /tmp, so keep this queue elsewhere.
     let queue = Queue::under(Path::new(env!("CARGO_TARGET_TMPDIR")), "confined");
-    let script = "echo ok > inside && echo ok > ../beside \
+    let script = "echo ok > inside && ! echo ok > ../beside && ! cat ../command && ! cat ../../secret && ! cat link && ! ls ../.. \
         && ! echo forged > ../../mode && ! echo forged > ../../pending/forged \
         && ! kill -0 $PPID && ! echo $(cat /proc/self/oom_score_adj) > /proc/self/oom_score_adj \
         && touch confined";
     let (_, dir) = queue.submit(&["--no-checkpoint", "--", "sh", "-c", script]);
+    fs::write(queue.0.join("secret"), "hidden").unwrap();
+    std::os::unix::fs::symlink("../../secret", dir.join("work/link")).unwrap();
     exits(queue.drain());
     assert_eq!(
         read(&dir.join("result")),
@@ -125,7 +127,7 @@ fn jobs_write_only_inside_their_own_directory() {
         read(&dir.join("log"))
     );
     assert!(dir.join("work/confined").exists());
-    assert!(dir.join("beside").exists());
+    assert!(!dir.join("beside").exists());
     assert!(!queue.0.join("mode").exists());
     assert!(!queue.0.join("pending/forged").exists());
 }

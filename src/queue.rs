@@ -450,16 +450,51 @@ fn note(dir: &Path, message: &str) {
 /// temporary files and devices. The queue, its markers, other jobs, the
 /// job's own cgroup limits and every process's /proc entries stay out of
 /// reach.
-fn confine(dir: &Path) -> io::Result<crate::landlock::Sandbox> {
+fn confine(dir: &Path, checkpointed: bool) -> io::Result<crate::landlock::Sandbox> {
     let runtime = crate::shutdown::runtime();
-    let mut writable = vec![
-        dir,
-        Path::new("/tmp"),
-        Path::new("/var/tmp"),
-        Path::new("/dev"),
-    ];
+    let work = dir.join("work");
+    let mut writable = vec![if checkpointed { dir } else { &work }, Path::new("/dev")];
+    let queue = dir.parent().unwrap().canonicalize()?;
+    for tmp in [Path::new("/tmp"), Path::new("/var/tmp")] {
+        if !queue.starts_with(tmp) {
+            writable.push(tmp);
+        }
+    }
     writable.extend(runtime.as_deref());
-    crate::landlock::Sandbox::new(&writable)
+    let extra = env::var_os("COMPUTE_READABLE").unwrap_or_default();
+    let mut paths: Vec<_> = env::split_paths(&extra)
+        .filter(|p| p.is_absolute())
+        .collect();
+    paths.push(env::current_exe()?);
+    paths.push(dir.join("environment.bash"));
+    let mut readable: Vec<_> = [
+        "/nix/store",
+        "/nix/var/nix/profiles",
+        "/bin",
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/etc",
+        "/proc",
+        "/sys",
+        "/run/current-system",
+        "/run/opengl-driver",
+        "/run/systemd/resolve",
+        "/run/compute-quota",
+        "/run/compute-pressure",
+        "/var/empty",
+    ]
+    .map(Path::new)
+    .to_vec();
+    readable.extend(paths.iter().map(|p| p.as_path()));
+    for path in writable.iter().chain(&readable) {
+        if let Ok(path) = path.canonicalize()
+            && queue.starts_with(path)
+        {
+            return Err(io::Error::other("sandbox path exposes the queue"));
+        }
+    }
+    crate::landlock::Sandbox::new(&writable, &readable)
 }
 
 fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
@@ -510,7 +545,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         unsafe { command.pre_exec(crate::caps::drop_all) };
     }
     // Registered last, so that Budget has already moved the job into its cgroup.
-    let sandbox = confine(dir)?;
+    let sandbox = confine(dir, interval != 0)?;
     // SAFETY: enter only makes system calls.
     unsafe { command.pre_exec(move || sandbox.enter()) };
     let log = open_job_file(

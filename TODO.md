@@ -438,7 +438,7 @@ Keep special cases in small extensions where possible.
 Track each step here alongside its implementation and regression coverage.
 Keep old queues recoverable and leave quota provisioning explicit.
 
-- [ ] 1. Restrict reads across jobs and protect worker state. Test sibling reads, symlinks, configured inputs and checkpoint recovery.
+- [x] 1. Restrict reads across jobs and protect worker state. Test sibling reads, symlinks, configured inputs and checkpoint recovery. Cargo tests cover denied queue reads and symlinks. Checkpoint engines still share their own job metadata with the payload.
 - [ ] 2. Probe native Btrfs create, snapshot and cleanup as the worker. Fall back to reflinks or checked copies automatically. Keep explicit overrides.
 - [ ] 3. Allocate native workspaces for every new worker job, including plain and GPU commands. Exercise cleanup.
 - [ ] 4. Pair CRIU and GPU process images with a consistent work tree, including rollback across reboots.

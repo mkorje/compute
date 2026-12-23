@@ -1,9 +1,9 @@
-//! Confine where a queued job can write with Landlock.
+//! Confine where a queued job can access with Landlock.
 //!
 //! Jobs run as the queue's user, which owns every job, the queue's own
 //! markers and the delegated cgroup that limits the job. Landlock lets an
 //! unprivileged process give up write access outside a few directories, for
-//! itself and everything it starts. Reads are unaffected. From ABI 6 the job
+//! itself and everything it starts. Read and execute access require explicit rules. From ABI 6 the job
 //! also cannot signal, or reach abstract Unix sockets of, processes outside
 //! its domain, such as the drain.
 use std::ffi::{c_int, c_long, c_ulong};
@@ -27,6 +27,7 @@ const RULE_PATH_BENEATH: c_int = 1;
 const PR_SET_NO_NEW_PRIVS: c_int = 38;
 const O_PATH: i32 = 0o10_000_000;
 
+const READ: u64 = 1 | (1 << 2) | (1 << 3); // execute, read file, list directory
 const WRITE_FILE: u64 = 1 << 1;
 // REMOVE_DIR through MAKE_SYM.
 const CHANGE_TREE: u64 = 0x1ff << 4;
@@ -62,7 +63,7 @@ fn check(result: c_long) -> io::Result<c_long> {
 
 impl Sandbox {
     /// Allow writes only beneath the directories in WRITABLE that exist.
-    pub fn new(writable: &[&Path]) -> io::Result<Self> {
+    pub fn new(writable: &[&Path], readable: &[&Path]) -> io::Result<Self> {
         // SAFETY: a null attribute with this flag only queries the ABI.
         let abi = check(unsafe {
             syscall(
@@ -73,7 +74,7 @@ impl Sandbox {
             )
         })
         .map_err(|err| io::Error::new(err.kind(), format!("Landlock is unavailable: {err}")))?;
-        let mut handled = WRITE_FILE | CHANGE_TREE;
+        let mut handled = READ | WRITE_FILE | CHANGE_TREE;
         if abi >= 2 {
             handled |= REFER;
         }
@@ -101,14 +102,22 @@ impl Sandbox {
         })?;
         // SAFETY: the kernel returned a new descriptor, opened close-on-exec.
         let ruleset = unsafe { OwnedFd::from_raw_fd(fd as c_int) };
-        for path in writable {
+        for (path, access) in writable
+            .iter()
+            .map(|p| (p, handled))
+            .chain(readable.iter().map(|p| (p, READ)))
+        {
             let dir = match File::options().read(true).custom_flags(O_PATH).open(path) {
                 Ok(dir) => dir,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err),
             };
             let rule = PathBeneath {
-                allowed_access: handled,
+                allowed_access: if dir.metadata()?.is_dir() {
+                    access
+                } else {
+                    access & (1 | WRITE_FILE | 4 | TRUNCATE)
+                },
                 parent_fd: dir.as_raw_fd(),
             };
             // SAFETY: rule outlives the call.
@@ -159,7 +168,16 @@ mod tests {
         let root = std::env::temp_dir().join(format!("compute-landlock-{}", std::process::id()));
         let inside = root.join("inside");
         fs::create_dir_all(&inside).unwrap();
-        let sandbox = match Sandbox::new(&[&inside]) {
+        let sandbox = match Sandbox::new(
+            &[&inside],
+            &[
+                Path::new("/nix/store"),
+                Path::new("/usr"),
+                Path::new("/bin"),
+                Path::new("/lib"),
+                Path::new("/lib64"),
+            ],
+        ) {
             Ok(sandbox) => sandbox,
             // Nothing to test on a kernel without Landlock.
             Err(err) if err.to_string().contains("unavailable") => return,

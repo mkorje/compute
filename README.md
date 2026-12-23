@@ -171,7 +171,7 @@ ruleset that allows writes only beneath the job's directory, the worker's
 runtime directory, the service's private `/tmp` and `/var/tmp`, and `/dev`.
 A job cannot change the queue's markers, other jobs, its own limits or the
 `/proc` settings of any process. Since Linux 6.12 it also cannot signal processes outside the job,
-such as the drain. Reads are unaffected. Workers need a kernel with Landlock
+such as the drain. Landlock blocks reading, executing and listing sibling files. Plain jobs can write only inside work and runtime, temporary and device paths. Checkpointed jobs share their own job directory with their checkpoint engine. File metadata may still be visible. Workers need a kernel with Landlock
 enabled, as NixOS kernels are by default. Elsewhere jobs fail to start.
 
 A systemd path unit activates the worker when jobs arrive and after boot.

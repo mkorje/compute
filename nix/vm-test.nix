@@ -52,6 +52,7 @@ let
     }
     for name, path in readable.items():
         print(name, "visible" if os.path.exists(path) else "hidden")
+    open("/srv/shared/notes").read()
     print("init", "visible" if os.path.exists("/proc/1/stat") else "hidden")
   '';
 in
@@ -286,7 +287,7 @@ pkgs.testers.runNixOSTest {
             "host service unreachable",
             "queue protected",
             "cgroup protected",
-            "own job writable",
+            "own job protected",
             "drain protected",
             "proc protected",
             "oom score 1000",
