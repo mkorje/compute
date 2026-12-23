@@ -107,11 +107,7 @@ pub fn hold(
     release: bool,
 ) -> Result<String> {
     eligible(target)?;
-    let id = queue::store(data, input, Some((target, wake)), None)?;
-    if release && input.is_some() {
-        publish(&queue::root().join(&id), RELEASE, b"")?;
-    }
-    Ok(id)
+    crate::batch::submit(data, input, target, wake, release)
 }
 
 // With --release-input, drop the scheduler's copy of the inputs once the
@@ -587,7 +583,9 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet) -> Result<()> {
 pub fn tick() -> Result<()> {
     workers()?;
     let root = queue::root();
+    let guard = crate::batch::lock(&root)?;
     let mut jobs = queue::ids(&root)?;
+    drop(guard);
     jobs.retain(|id| root.join(id).join("route").exists());
     jobs.sort_by_cached_key(|id| queue::rank(&root.join(id)));
     let mut fleet = select::Fleet::default();

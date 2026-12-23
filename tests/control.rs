@@ -996,3 +996,99 @@ fn a_running_job_can_be_fetched_from_a_stable_copy() {
     assert!(!q.compute(&["snapshot", &other]).status().unwrap().success());
     assert!(!q.0.join(format!(".snapshot-{other}")).exists());
 }
+
+impl Queue {
+    fn central(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_compute"))
+            .env("COMPUTE_QUEUE_DIR", &self.0)
+            .env("COMPUTE_CAPACITY", "")
+            .env("COMPUTE_WORKERS", "desktop server")
+            .arg("scheduler")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn hub(&self, args: &[&str]) -> String {
+        let output = self.central(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+}
+
+#[test]
+fn arrays_expand_once_and_deliver_independent_indices() {
+    use std::io::Write;
+    let hub = Queue::new("array");
+    let worker = Queue::new("elements");
+    for bad in ["3-2", "1-10001", "abc", "-1", "1.5-2", "2-"] {
+        assert!(
+            !hub.central(&["submit", "--array", bad, "--", "true"])
+                .status
+                .success()
+        );
+    }
+    let input = hub.0.join("dataset");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("value"), "original").unwrap();
+    let list = hub.hub(&[
+        "submit",
+        "--name",
+        "samples",
+        "--array",
+        "0-2",
+        "--input",
+        input.to_str().unwrap(),
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        "echo $COMPUTE_ARRAY_INDEX > index",
+    ]);
+    let ids: Vec<_> = list.lines().collect();
+    assert_eq!(ids.len(), 3);
+    for (i, id) in ids.iter().enumerate() {
+        let dir = hub.0.join(id);
+        assert_eq!(read(&dir.join("work/value")), "original");
+        fs::write(dir.join("work/value"), "changed").unwrap();
+        let json = hub.hub(&["inspect", id, "--json"]);
+        assert!(json.contains(&format!("\"array_index\":{i}")));
+        assert!(json.contains(&format!("\"array_id\":\"{}\"", ids[0])));
+        let data = fs::read(dir.join("command")).unwrap();
+        let token = format!("{i:032x}");
+        fs::create_dir(worker.0.join(format!(".upload-{token}"))).unwrap();
+        let mut child = worker
+            .compute(&["queue-deliver", id, &token, "desktop"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(&(data.len() as u64).to_be_bytes()).unwrap();
+        pipe.write_all(&data).unwrap();
+        drop(pipe);
+        assert!(child.wait().unwrap().success());
+    }
+    exits(worker.drain());
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(
+            read(&worker.0.join(id).join("work/index")).trim(),
+            i.to_string()
+        );
+    }
+    hub.hub(&["cancel", ids[1]]);
+    let retry = hub.hub(&["retry", ids[1]]);
+    assert_eq!(retry.lines().count(), 1);
+    assert!(
+        hub.hub(&["inspect", &retry, "--json"])
+            .contains("\"array_index\":1")
+    );
+}
+
+#[test]
+fn abandoned_batch_rolls_back_before_new_submissions() {
+    let hub = Queue::new("abandoned-array");
+    let id = hub.hub(&["submit", "--", "true"]);
+    fs::write(hub.0.join(".submitting"), &id).unwrap();
+    let new = hub.hub(&["submit", "--", "true"]);
+    assert!(!hub.0.join(id).exists());
+    assert!(hub.0.join(new).join("route").exists());
+}

@@ -205,8 +205,8 @@ compute submit --name process --after generate --array 1-50 -- ./process
 compute submit --after-all process -- ./aggregate
 ```
 
-- [ ] Pass each array element its own `COMPUTE_ARRAY_INDEX`.
-- [ ] Distribute independent elements as workers become available.
+- [x] Pass each array element its own `COMPUTE_ARRAY_INDEX`.
+- [x] Distribute independent elements as workers become available.
 - [ ] Implement named dependencies and joins across arrays.
 - [ ] Specify failure, retry, cancellation and input handoff semantics.
 

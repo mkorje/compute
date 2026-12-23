@@ -179,7 +179,15 @@ pub fn decode(data: &[u8]) -> Result<Submission> {
                     environment = Some(field.to_owned());
                 } else if matches!(
                     key,
-                    "name" | "description" | "retries" | "priority" | "time-limit"
+                    "array"
+                        | "index"
+                        | "group"
+                        | "count"
+                        | "name"
+                        | "description"
+                        | "retries"
+                        | "priority"
+                        | "time-limit"
                 ) {
                     meta.decode(key, value)?;
                 } else {
@@ -241,7 +249,8 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
         let mut value = || args.next().ok_or(crate::HELP);
         match flag {
             "--" => break,
-            "--name" | "--description" | "--priority" | "--retries" | "--time-limit" => job
+            "--array" | "--name" | "--description" | "--priority" | "--retries"
+            | "--time-limit" => job
                 .meta
                 .set(&flag[2..], value()?.to_str().ok_or(crate::HELP)?)?,
             "--criu" => job.criu = true,
@@ -339,11 +348,14 @@ pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<String> {
 pub fn store(
     data: &[u8],
     upload: Option<&str>,
-    route: Option<(&str, bool)>,
+    route: Option<(&str, bool, &str)>,
     delivery: Option<&str>,
 ) -> Result<String> {
     let job = decode(data)?;
     if route.is_none() {
+        if job.meta.array.is_some() {
+            return Err("arrays need a scheduler".into());
+        }
         crate::select::admit(&job, delivery.is_some())?;
     }
     let args = job.args;
@@ -361,7 +373,7 @@ pub fn store(
         "q-{:020}",
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     );
-    let id = delivery.map_or(id, str::to_owned);
+    let id = delivery.or(route.map(|r| r.2)).map_or(id, str::to_owned);
     let dir = root.join(&id);
     // A delivery that its scheduler's poll voided has lost its input.
     let source = match upload {
@@ -436,7 +448,7 @@ pub fn store(
     )?;
     publish(&dir, "command", data)?;
     File::open(root)?.sync_all()?;
-    if let Some((target, wake)) = route {
+    if let Some((target, wake, _)) = route {
         publish(
             &dir,
             "target",
@@ -1032,6 +1044,10 @@ fn prepare(
         cmd
     };
     command.env("HOME", &home);
+    command.env_remove("COMPUTE_ARRAY_INDEX");
+    if let Some(index) = meta.index {
+        command.env("COMPUTE_ARRAY_INDEX", index.to_string());
+    }
     // A plain job can write only this file outside its trees. Landlock needs
     // it to exist, and only the drain can replace it.
     let report = dir.join(PROGRESS);
@@ -2013,7 +2029,11 @@ pub fn status(name: Option<&str>) -> Result<()> {
         } else {
             format!("{:?}", command.meta.name)
         };
-        println!("{id}  {result}  {label}");
+        let suffix = command
+            .meta
+            .index
+            .map_or_else(String::new, |i| format!("[{i}]"));
+        println!("{id}  {result}  {label}{suffix}");
     }
     Ok(())
 }

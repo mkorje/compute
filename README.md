@@ -389,6 +389,20 @@ Scheduler storage and the Nix store need their own capacity. Removing the
 option leaves the on-disk limit in place. An administrator must change or
 remove it explicitly.
 
+### Job arrays
+
+`compute submit --array 0-99 --name simulation -- ./simulate` submits
+100 independent jobs. The range includes both endpoints and accepts up to
+10,000 nonnegative indices. Each job receives its own `COMPUTE_ARRAY_INDEX`,
+working directory, log, resource budget and scheduler ID. Inputs are uploaded
+once and cloned on the scheduler. Placement and transfers to workers happen
+per element. The scheduler stages the whole array before dispatch.
+
+Submission prints one ID per line in index order. Use the usual controls on
+each ID or pass several to `compute wait`. Inspect reports `array_index` and
+`array_id` (the ID of the first element). Retrying one element preserves
+its index and creates an independent job.
+
 ### Managing jobs
 
 Use the ID printed by submit.

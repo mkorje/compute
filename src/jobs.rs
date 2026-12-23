@@ -12,6 +12,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Default)]
 pub struct Metadata {
     pub name: String,
+    pub array: Option<(u32, u32)>,
+    pub index: Option<u32>,
+    pub group: String,
+    pub count: u32,
     pub description: String,
     pub limit: u64,
     pub retries: u32,
@@ -50,6 +54,7 @@ fn unhex(s: &str) -> Result<String> {
 impl Metadata {
     pub fn set(&mut self, key: &str, val: &str) -> Result<()> {
         match key {
+            "array" if self.array.is_none() => self.array = Some(crate::batch::range(val)?),
             "name" => self.name = val.into(),
             "description" => self.description = val.into(),
             "time-limit" => self.limit = seconds(val)?,
@@ -70,6 +75,15 @@ impl Metadata {
                 out.push_str(&format!(" {key}={}", hex(s)));
             }
         }
+        if let Some((lo, hi)) = self.array {
+            out.push_str(&format!(" array={lo}-{hi}"));
+        }
+        if let Some(i) = self.index {
+            out.push_str(&format!(" index={i}"));
+        }
+        if !self.group.is_empty() {
+            out.push_str(&format!(" group={} count={}", self.group, self.count));
+        }
         if self.limit > 0 {
             out.push_str(&format!(" time-limit={}", self.limit));
         }
@@ -79,6 +93,21 @@ impl Metadata {
         out
     }
     pub fn decode(&mut self, key: &str, val: &str) -> Result<()> {
+        match key {
+            "index" => {
+                self.index = Some(val.parse()?);
+                return Ok(());
+            }
+            "group" if queue::is_id(val) => {
+                self.group = val.into();
+                return Ok(());
+            }
+            "count" => {
+                self.count = val.parse()?;
+                return Ok(());
+            }
+            _ => {}
+        }
         if matches!(key, "name" | "description" | "priority") {
             self.set(key, &unhex(val)?)
         } else {
@@ -460,6 +489,11 @@ pub fn inspect(id: &str, json: bool) -> Result<()> {
     let mut fields = vec![
         ("id", quote(id)),
         ("name", quote(&meta.name)),
+        (
+            "array_index",
+            meta.index.map_or_else(|| "null".into(), |i| i.to_string()),
+        ),
+        ("array_id", json_text(meta.group.clone())),
         ("description", quote(&meta.description)),
         ("state", quote(phase(&d, job.request.gpu))),
         ("status", quote(&state(&d, job.request.gpu))),
