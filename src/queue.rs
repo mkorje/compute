@@ -71,6 +71,14 @@ pub const VRAM_BYTES: &str = "vram_bytes";
 pub const GPU_HELD: &str = "gpu_held";
 /// Why a GPU job's parked state waits in host memory to return.
 pub const GPU_WAIT: &str = "gpu_wait";
+/// Marks a running job chosen to free memory. It reads "suspended" once
+/// the job waits in memory, which frees nothing.
+pub const EVICT: &str = "evict";
+/// When a chosen job last freed its memory, in milliseconds.
+const EVICTED: &str = "evicted";
+/// How long the worker waits after freeing memory before it chooses more
+/// jobs, so that the monitor's readings catch up.
+const SETTLE: Duration = Duration::from_secs(10);
 
 /// The host memory to keep for parking a GPU job: what it requested or
 /// was seen to use on the device, whichever is larger.
@@ -504,6 +512,104 @@ pub fn paused(root: &Path) -> bool {
     root.join("paused").exists() || automatic_pause().is_some()
 }
 
+/// Whether a running job should pause. A pause for memory alone stops
+/// only the jobs the worker chose to free it.
+fn pause_wanted(root: &Path, dir: &Path) -> bool {
+    root.join("paused").exists()
+        || dir.join("paused").exists()
+        || match automatic_pause() {
+            Some(mode) if mode == crate::pressure::MEMORY => dir.join(EVICT).exists(),
+            other => other.is_some(),
+        }
+}
+
+/// A running job that the worker could pause to free memory.
+#[derive(Debug)]
+pub struct Candidate {
+    pub id: String,
+    /// Its measured memory, or what it requested before a measurement.
+    pub memory: u64,
+    pub rank: u8,
+    /// Whether pausing it frees its memory through a checkpoint.
+    pub frees: bool,
+    pub chosen: bool,
+}
+
+/// Choose the running jobs to pause to free SHORTFALL bytes. Jobs already
+/// chosen count first. Checkpointed jobs follow, lowest priority first,
+/// taking the smallest that covers the rest or else the largest. If that
+/// cannot cover it, every other job is suspended to stop its growth.
+pub fn victims(jobs: &[Candidate], shortfall: u64) -> Vec<&str> {
+    let mut chosen: Vec<&Candidate> = jobs.iter().filter(|j| j.chosen).collect();
+    let freed = chosen.iter().filter(|j| j.frees).map(|j| j.memory).sum();
+    let mut need = shortfall.saturating_sub(freed);
+    let mut rest: Vec<&Candidate> = jobs.iter().filter(|j| !j.chosen && j.frees).collect();
+    while need > 0
+        && let Some(lowest) = rest.iter().map(|j| j.rank).max()
+    {
+        let group = || rest.iter().enumerate().filter(|(_, j)| j.rank == lowest);
+        let (pick, _) = group()
+            .filter(|(_, j)| j.memory >= need)
+            .min_by_key(|(_, j)| j.memory)
+            .or_else(|| group().max_by_key(|(_, j)| j.memory))
+            .expect("a job of the lowest rank");
+        let job = rest.remove(pick);
+        need = need.saturating_sub(job.memory);
+        chosen.push(job);
+    }
+    if need > 0 {
+        chosen.extend(jobs.iter().filter(|j| !j.chosen && !j.frees));
+    }
+    chosen.into_iter().map(|j| j.id.as_str()).collect()
+}
+
+/// Mark the running jobs that should pause to free SHORTFALL bytes. Each
+/// job's drain then pauses its own.
+fn choose_victims(root: &Path, shortfall: u64) -> Result<()> {
+    let guard = File::open(root.join("pending"))?;
+    guard.lock()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let freed = crate::jobs::read(root, EVICTED)
+        .parse::<u128>()
+        .unwrap_or(0);
+    if now.saturating_sub(freed) < SETTLE.as_millis() {
+        return Ok(());
+    }
+    let mut jobs = Vec::new();
+    for id in ids(&root.join("pending"))? {
+        let dir = root.join(&id);
+        match File::open(&dir)?.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Ok(()) => continue,
+            Err(e) => return Err(e.into()),
+        }
+        if !dir.join("cores").exists() || dir.join("paused").exists() {
+            continue;
+        }
+        let job = decode(&read_job_file(&dir.join("command"))?)?;
+        let measured = crate::jobs::read(&dir, "memory_bytes").parse().unwrap_or(0);
+        let mark = fs::read(dir.join(EVICT)).ok();
+        jobs.push(Candidate {
+            memory: if measured > 0 {
+                measured
+            } else {
+                job.request.memory
+            },
+            rank: rank(&dir),
+            frees: job.interval != 0 && mark.as_deref() != Some(b"suspended"),
+            chosen: mark.is_some(),
+            id,
+        });
+    }
+    for id in victims(&jobs, shortfall) {
+        let dir = root.join(id);
+        if !dir.join(EVICT).exists() {
+            publish(&dir, EVICT, b"")?;
+        }
+    }
+    Ok(())
+}
+
 /// The result of a job a draining worker handed back to its scheduler.
 pub const WITHDRAWN: &str = "withdrawn";
 
@@ -849,6 +955,8 @@ fn watch(
     let delay = Duration::from_secs(interval as u64);
     let mut due = Instant::now() + delay;
     let mut mirrored = None;
+    // Left behind if an earlier drain stopped while choosing.
+    let _ = fs::remove_file(dir.join(EVICT));
     loop {
         if criu {
             mirror_pause(root, &mut mirrored)?;
@@ -869,6 +977,11 @@ fn watch(
         }
         if Instant::now() >= probe {
             probe = Instant::now() + Duration::from_secs(1);
+            if let Some(shortfall) = crate::pressure::shortfall()
+                && let Err(err) = choose_victims(root, shortfall)
+            {
+                eprintln!("compute: cannot choose jobs to free memory: {err}");
+            }
             if crate::storage::check(root, 0).is_err() {
                 supervise::signal_all(supervise::SIGSTOP)?;
                 note(dir, "disk reserve reached, suspended without checkpoint");
@@ -907,7 +1020,7 @@ fn watch(
         if dir.join("cancel").exists() {
             return cancel_running(dir, child);
         }
-        if (paused(root)||dir.join("paused").exists())
+        if pause_wanted(root, dir)
             && !crate::shutdown::stopping()
             // CRIU must serialize the GPU transition with its own periodic dumps.
             && !(criu && gpu_pause(root) && !dir.join("paused").exists())
@@ -938,6 +1051,12 @@ fn pause_running(
     usage: &crate::jobs::Usage<'_>,
 ) -> Result<Option<Outcome>> {
     let gpu = gpu_pause(root) && !dir.join("paused").exists();
+    let evicting = !root.join("paused").exists()
+        && !dir.join("paused").exists()
+        && automatic_pause().as_deref() == Some(crate::pressure::MEMORY);
+    if evicting {
+        note(dir, "chosen to free memory");
+    }
     if checkpointed
         && !gpu
         && let Some(runtime) = crate::shutdown::runtime()
@@ -946,6 +1065,11 @@ fn pause_running(
         match crate::shutdown::request(&runtime) {
             Ok(()) => {
                 let status = supervise::kill_all(child)?;
+                if evicting {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+                    publish(root, EVICTED, now.to_string().as_bytes())?;
+                }
+                let _ = fs::remove_file(dir.join(EVICT));
                 if status.signal() != Some(supervise::SIGKILL) {
                     return Ok(Some(finished(status)));
                 }
@@ -984,12 +1108,13 @@ fn pause_running(
     };
     supervise::signal_all(supervise::SIGSTOP)?;
     note(dir, "suspended in memory");
+    if evicting {
+        // Suspension frees nothing, so the worker chooses other jobs too.
+        publish(dir, EVICT, b"suspended")?;
+    }
     let mut retry = Instant::now() + Duration::from_secs(5);
     // ExecStop needs a running job to checkpoint it.
-    while (paused(root) || dir.join("paused").exists())
-        && (!gpu || gpu_pause(root))
-        && !crate::shutdown::stopping()
-    {
+    while pause_wanted(root, dir) && (!gpu || gpu_pause(root)) && !crate::shutdown::stopping() {
         if dir.join("cancel").exists() {
             let _ = fs::remove_file(dir.join(GPU_HELD));
             return cancel_running(dir, child).map(Some);
@@ -1004,6 +1129,7 @@ fn pause_running(
         std::thread::sleep(Duration::from_millis(500));
     }
     let _ = fs::remove_file(dir.join(GPU_HELD));
+    let _ = fs::remove_file(dir.join(EVICT));
     // Parked state waits in host memory, with the job stopped, until the
     // device has room for it.
     let footprint = crate::jobs::read(dir, VRAM_BYTES)
@@ -1551,6 +1677,8 @@ pub fn status(name: Option<&str>) -> Result<()> {
                 "Automatic pause: {}",
                 if reason == b"--gpu" {
                     "foreground application"
+                } else if reason == crate::pressure::MEMORY {
+                    "memory, pausing only the jobs chosen to free it"
                 } else {
                     "resource pressure"
                 }
@@ -1784,5 +1912,39 @@ mod tests {
         assert_eq!(kept, "kept");
         assert_eq!(result, "done");
         assert!(!followed);
+    }
+
+    #[test]
+    fn only_enough_jobs_pause_to_cover_a_memory_shortfall() {
+        const G: u64 = 1 << 30;
+        let job = |id: &str, gib: u64, rank: u8, frees: bool| Candidate {
+            id: id.into(),
+            memory: gib * G,
+            rank,
+            frees,
+            chosen: false,
+        };
+        let jobs = [
+            job("big", 8, 1, true),
+            job("small", 2, 1, true),
+            job("low", 1, 2, true),
+            job("plain", 4, 2, false),
+        ];
+        // Low priority goes first, then the smallest job that covers the rest.
+        assert_eq!(victims(&jobs, 0), Vec::<&str>::new());
+        assert_eq!(victims(&jobs, G / 2), ["low"]);
+        assert_eq!(victims(&jobs, 2 * G), ["low", "small"]);
+        assert_eq!(victims(&jobs, 4 * G), ["low", "big"]);
+        // Without a single job large enough, the largest goes next.
+        assert_eq!(victims(&jobs, 10 * G), ["low", "big", "small"]);
+        // Checkpoints cannot free enough, so everything else stops.
+        assert_eq!(victims(&jobs, 12 * G), ["low", "big", "small", "plain"]);
+        // A job already chosen counts first, and one that only waits in
+        // memory frees nothing.
+        let mut chosen = jobs;
+        chosen[0].chosen = true;
+        assert_eq!(victims(&chosen, 8 * G), ["big"]);
+        chosen[0].frees = false;
+        assert_eq!(victims(&chosen, 2 * G), ["big", "low", "small"]);
     }
 }

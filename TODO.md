@@ -28,12 +28,11 @@ Checked items track implementation. Hardware validation is tracked separately.
 |---:|---|---|
 | 1 | Deploy, then verify auseklis storage, signed closures, a wake cycle and a drain during an update on real hosts | §2, §5, §6, §8.1 |
 | 2 | Test interrupted handoffs, disk exhaustion mid-dump and the DMTCP hang seen on auseklis | §5, §7, §8.1 |
-| 3 | Evict only enough jobs to relieve memory pressure | §8.3 |
-| 4 | Keep small jobs from starving large ones and rank workers by fit | §1 |
-| 5 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 6 | Arrays and dependencies | §4 |
-| 7 | Avoid repeated input transfers | §5, storage step 9 |
-| 8 | Preflight checkpoints, keep several generations and restore multi-process DMTCP jobs | §7 |
+| 3 | Keep small jobs from starving large ones and rank workers by fit | §1 |
+| 4 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
+| 5 | Arrays and dependencies | §4 |
+| 6 | Avoid repeated input transfers | §5, storage step 9 |
+| 7 | Preflight checkpoints, keep several generations and restore multi-process DMTCP jobs | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
 between them. The scheduler now withdraws unstarted jobs on its own, so step 2
@@ -316,7 +315,7 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 | Compilation | Reduce CPU allocation |
 | Heavy compilation | Suspend CPU jobs if needed |
 | Gaming | Release VRAM and reduce CPU use |
-| Memory pressure | Checkpoint and evict |
+| Memory pressure | Checkpoint and evict only enough jobs |
 | Critical temperature | Suspend work |
 
 Implemented `compute mode` choices are `unlimited`, `background`, `quiet`, `idle-only` and `disabled`.
@@ -385,13 +384,16 @@ including when both roles share a filesystem.
 
 ### 8.3. Selective memory reclamation · very high
 
-- [ ] Stop new admissions first. Estimate the shortfall and checkpoint
-  only enough jobs to cover it. Choose by priority, reclaimable memory,
-  checkpoint support, age, cost and available storage.
-- [ ] Confirm memory was released before admitting or resuming more work.
-  Respect manual holds and resume gradually after conditions improve.
-- [ ] Define behaviour for jobs that cannot checkpoint. Test mixed jobs,
-  failed dumps and an OOM kill followed by successful work in the same slot.
+- [x] Stop new admissions first. Estimate the shortfall and checkpoint
+  only enough jobs to cover it, by priority, checkpoint support and size.
+- [ ] Also weigh reclaimable memory, age, checkpoint cost and available
+  storage when choosing.
+- [x] Confirm memory was released before choosing more jobs, and respect
+  manual holds. Admissions resume only after the cooldown.
+- [x] Suspend jobs that cannot checkpoint only when checkpoints cannot
+  cover the shortfall. A failed dump suspends the job and counts nothing.
+- [ ] Test a failed dump and an OOM kill followed by successful work in
+  the same slot.
 
 ### 8.4. CPU responsiveness
 

@@ -160,11 +160,39 @@ pub fn pause() -> Option<Vec<u8>> {
         return Some(b"disabled".to_vec());
     }
     let state = summary();
-    match state.split_whitespace().next() {
+    let mut fields = state.split_whitespace();
+    match fields.next() {
         Some("action=run" | "action=throttle") => None,
         Some("action=park") => Some(b"--gpu".to_vec()),
+        Some("action=hold")
+            if fields.any(|f| f.strip_prefix("reason=").is_some_and(memory_only)) =>
+        {
+            Some(MEMORY.to_vec())
+        }
         _ => Some(b"pressure".to_vec()),
     }
+}
+
+fn memory_only(reason: &str) -> bool {
+    matches!(reason, "memory-reserve" | "memory-pressure")
+}
+
+/// The automatic pause while memory alone is short. It stops admissions,
+/// and pauses only the running jobs chosen to free memory.
+pub const MEMORY: &[u8] = b"memory";
+
+/// The memory the monitor asks compute to free, in bytes, during a pause
+/// for memory alone. A state without an estimate asks for everything.
+pub fn shortfall() -> Option<u64> {
+    if pause().as_deref() != Some(MEMORY) {
+        return None;
+    }
+    Some(
+        summary()
+            .split_whitespace()
+            .find_map(|v| v.strip_prefix("shortfall_mib=")?.parse::<f64>().ok())
+            .map_or(u64::MAX, |mib| (mib * (1 << 20) as f64) as u64),
+    )
 }
 
 pub fn quota() -> u64 {
@@ -313,13 +341,56 @@ struct Limits {
     reserve: Option<f64>,
 }
 
-fn decide(s: &Sample, l: &Limits, mode: &str) -> Response {
+fn high(s: &Sample, l: &Limits, i: usize, fraction: f64) -> bool {
+    s.psi[i]
+        .zip(l.psi[i])
+        .is_some_and(|(v, t)| v >= t * fraction)
+}
+
+// Why memory is short, if it is.
+fn memory(s: &Sample, l: &Limits) -> Option<&'static str> {
+    if l.reserve
+        .is_some_and(|min| s.available.is_none_or(|n| n < min))
+    {
+        Some("memory-reserve")
+    } else if high(s, l, 2, 1.) {
+        Some("memory-pressure")
+    } else {
+        None
+    }
+}
+
+/// How much memory compute should free, in MiB: what restores the reserve,
+/// or the whole reserve while the rest of the machine stalls on memory.
+fn shortfall_mib(s: &Sample, l: &Limits) -> f64 {
+    let reserve = l.reserve.unwrap_or(1024.);
+    match memory(s, l) {
+        Some("memory-reserve") => reserve - s.available.unwrap_or(0.),
+        Some(_) => reserve,
+        None => 0.,
+    }
+}
+
+// A pause for memory alone stops only the jobs chosen to free it. Any
+// other reason to hold or park pauses everything, as before.
+fn combine(memory: Option<&'static str>, other: Response) -> Response {
+    match memory {
+        Some(reason) if other.0 <= Level::Throttle => Response(Level::Hold, reason),
+        Some(_) if other.0 == Level::Park => Response(Level::Hold, "memory-and-gpu"),
+        _ => other,
+    }
+}
+
+// The GPU monitor's response joins every other reason to pause.
+fn decide(s: &Sample, l: &Limits, mode: &str, gpu: Response) -> Response {
+    let other = besides_memory(s, l, mode);
+    combine(memory(s, l), if gpu.0 > other.0 { gpu } else { other })
+}
+
+// Every response except a pause for memory.
+fn besides_memory(s: &Sample, l: &Limits, mode: &str) -> Response {
     use Level::*;
-    let high = |i: usize, fraction: f64| {
-        s.psi[i]
-            .zip(l.psi[i])
-            .is_some_and(|(v, t)| v >= t * fraction)
-    };
+    let high = |i: usize, fraction: f64| high(s, l, i, fraction);
     if mode == "disabled" {
         return Response(Hold, "disabled");
     }
@@ -327,14 +398,6 @@ fn decide(s: &Sample, l: &Limits, mode: &str) -> Response {
         .is_some_and(|max| s.temp.is_none_or(|t| t >= max))
     {
         return Response(Hold, "cpu-temperature");
-    }
-    if l.reserve
-        .is_some_and(|min| s.available.is_none_or(|n| n < min))
-    {
-        return Response(Hold, "memory-reserve");
-    }
-    if high(2, 1.) {
-        return Response(Hold, "memory-pressure");
     }
     if mode == "unlimited" {
         return Response::default();
@@ -401,10 +464,7 @@ pub fn monitor() -> io::Result<()> {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         other_cpus = Some(smooth(other_cpus, s.load * cores as f64 / 100.));
         let reading = gpu.poll(&mode);
-        let mut decision = decide(&s, &limits, &mode);
-        if reading.response.0 > decision.0 {
-            decision = reading.response;
-        }
+        let decision = decide(&s, &limits, &mode, reading.response);
         let response = policy.update(Instant::now(), decision, cooldown);
         let Response(level, reason) = response;
         let action = match level {
@@ -416,20 +476,22 @@ pub fn monitor() -> io::Result<()> {
         let quota = pct(&mode, level);
         let reason = if reason.is_empty() { "clear" } else { reason };
         let summary = format!(
-            "action={action} mode={mode} reason={reason} cpu_pct={quota} other_cpu_pct={:.1} other_cpus={:.2} cpu_psi={} io_psi={} memory_psi={} cpu_c={} available_mib={}",
+            "action={action} mode={mode} reason={reason} cpu_pct={quota} other_cpu_pct={:.1} other_cpus={:.2} cpu_psi={} io_psi={} memory_psi={} cpu_c={} available_mib={} shortfall_mib={:.0}",
             s.load,
             other_cpus.unwrap_or(0.),
             metric(s.psi[0]),
             metric(s.psi[1]),
             metric(s.psi[2]),
             metric(s.temp),
-            metric(s.available)
+            metric(s.available),
+            shortfall_mib(&s, &limits).max(0.)
         );
         let summary = summary + &reading.summary;
         queue::publish(dir, "state", summary.as_bytes())?;
         if last_action != Some((level, reason, quota)) {
             eprintln!("compute: {summary}");
             match level {
+                Level::Hold if memory_only(reason) => queue::publish(dir, "paused", MEMORY)?,
                 Level::Hold => queue::publish(dir, "paused", b"pressure")?,
                 Level::Park => queue::publish(dir, "paused", b"--gpu")?,
                 _ => {
@@ -477,22 +539,68 @@ mod tests {
             available: Some(2048.),
             ..Default::default()
         };
-        assert_eq!(decide(&s, &l, "background").0, Run);
-        assert_eq!(decide(&s, &l, "idle-only").0, Hold);
+        assert_eq!(decide(&s, &l, "background", Response::default()).0, Run);
+        assert_eq!(decide(&s, &l, "idle-only", Response::default()).0, Hold);
         s.load = 75.;
-        assert_eq!(decide(&s, &l, "background").0, Throttle);
+        assert_eq!(
+            decide(&s, &l, "background", Response::default()).0,
+            Throttle
+        );
         s.game = true;
-        assert_eq!(decide(&s, &l, "background").0, Park);
+        assert_eq!(decide(&s, &l, "background", Response::default()).0, Park);
         s.psi[0] = Some(40.);
-        assert_eq!(decide(&s, &l, "background").0, Hold);
-        assert_eq!(decide(&s, &l, "unlimited").0, Run);
+        assert_eq!(decide(&s, &l, "background", Response::default()).0, Hold);
+        assert_eq!(decide(&s, &l, "unlimited", Response::default()).0, Run);
         s.temp = Some(90.);
-        assert_eq!(decide(&s, &l, "unlimited").0, Hold);
+        assert_eq!(decide(&s, &l, "unlimited", Response::default()).0, Hold);
         s.temp = Some(40.);
         s.available = Some(500.);
-        assert_eq!(decide(&s, &l, "unlimited").0, Hold);
+        assert_eq!(decide(&s, &l, "unlimited", Response::default()).0, Hold);
         assert_eq!(pct("quiet", Run), 25);
         assert_eq!(pct("quiet", Throttle), 10);
+    }
+    #[test]
+    fn memory_alone_asks_for_its_shortfall() {
+        let l = Limits {
+            psi: [Some(40.), Some(10.), Some(5.)],
+            busy: 50.,
+            temperature: Some(85.),
+            reserve: Some(1024.),
+        };
+        let mut s = Sample {
+            temp: Some(40.),
+            available: Some(700.),
+            ..Default::default()
+        };
+        let none = Response::default();
+        assert_eq!(
+            decide(&s, &l, "background", none),
+            Response(Hold, "memory-reserve")
+        );
+        assert_eq!(shortfall_mib(&s, &l), 324.);
+        // Foreground load still only throttles the jobs that keep running.
+        s.load = 75.;
+        assert_eq!(decide(&s, &l, "background", none).1, "memory-reserve");
+        // Any other reason to pause stops every job.
+        let park = Response(Park, "gpu-encoder");
+        assert_eq!(
+            decide(&s, &l, "background", park),
+            Response(Hold, "memory-and-gpu")
+        );
+        s.psi[0] = Some(40.);
+        assert_eq!(decide(&s, &l, "background", none).1, "cpu-pressure");
+        s.psi[0] = None;
+        s.temp = Some(90.);
+        assert_eq!(decide(&s, &l, "unlimited", none).1, "cpu-temperature");
+        s.temp = Some(40.);
+        // A machine stalled on memory frees the whole reserve.
+        s.available = Some(4096.);
+        s.psi[2] = Some(6.);
+        assert_eq!(decide(&s, &l, "unlimited", none).1, "memory-pressure");
+        assert_eq!(shortfall_mib(&s, &l), 1024.);
+        s.psi[2] = None;
+        assert_eq!(shortfall_mib(&s, &l), 0.);
+        assert!(memory_only("memory-pressure") && !memory_only("memory-and-gpu"));
     }
     #[test]
     fn only_groups_outside_compute_count() {

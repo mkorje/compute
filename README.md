@@ -572,10 +572,20 @@ top-level cgroup outside `compute.slice` stalls most, so compute's own
 stalls never pause it. CPU and I/O pressure throttle at half the threshold
 and pause at the threshold. Missing PSI metrics are skipped.
 
-Low available RAM, high memory pressure or a configured `maxCpuTempC`
-limit requests a checkpoint and pause. Jobs without checkpoints suspend
-in memory. The CPU sensor reads coretemp, k10temp, zenpower and cpu_thermal
-hwmon inputs. If the temperature limit is set and no sensor is readable,
+Low available RAM or high memory pressure stops admissions and frees
+only as much memory as the monitor asks for: what restores the reserve,
+or the whole reserve while other work stalls on memory. The worker
+checkpoints and requeues running jobs, lowest priority first, taking the
+smallest job that covers the rest of the shortfall, or else the largest.
+Other jobs keep running. If checkpoints cannot free enough, every
+remaining job without one suspends in memory. After a job frees its
+memory, the worker waits ten seconds for fresh readings before choosing
+another. If another reason to pause applies at the same time, every job
+pauses. Each job's log records when it was chosen.
+
+A configured `maxCpuTempC` limit requests a checkpoint and pause of every
+job. Jobs without checkpoints suspend in memory. The CPU sensor reads
+coretemp, k10temp, zenpower and cpu_thermal hwmon inputs. If the temperature limit is set and no sensor is readable,
 work stays paused. An enabled monitor that stops reporting also pauses
 the queue. These controls supplement the host's thermal protection.
 

@@ -118,7 +118,8 @@ practical and ordinary commands such as `compute status` over SSH.
   writes an atomic state file in /run/compute-pressure. The worker reads
   it to adjust workload cpu.max and distinguish full holds from GPU-only
   auto pauses. Keep manual pauses independent. Missing or stale readings
-  from an enabled monitor cause a hold. src/pressure/gpu.rs reads device
+  from an enabled monitor cause a hold. A hold for memory alone reports a
+  shortfall, and the drains mark only enough running jobs to free it. src/pressure/gpu.rs reads device
   zero and uses the workload cgroup to exclude our own tasks from pmon.
   The collector was sampled on auseklis. The full control loop with
   simulated encoder pressure is tested in nix/gpu-test.nix.

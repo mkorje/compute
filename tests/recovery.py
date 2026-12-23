@@ -6,12 +6,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
 WORKLOAD = """
 import time
-for i in range(50):
+for i in range(STEPS):
     with open("numbers", "a") as output:
         print(i, file=output)
     time.sleep(0.2)
@@ -52,7 +53,8 @@ def test_recovery(executable, root, previous=None):
     help_text = subprocess.check_output([binary, "--help"], text=True)
     prefix = [binary, "worker"] if "COMPUTE_SCHEDULER" in help_text else [binary]
     job_id = subprocess.check_output(
-        [*prefix, "submit", "--", sys.executable, "-c", WORKLOAD], text=True
+        [*prefix, "submit", "--", sys.executable, "-c", WORKLOAD.replace("STEPS", "50")],
+        text=True,
     ).strip()
     job = root / job_id
     interrupt(previous or executable, job, root / "first")
@@ -105,6 +107,89 @@ def test_several_processes(executable, root):
     assert "cannot resume: the job had more than one process" in log, log
 
 
+def wait(what, condition, timeout=30):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"timed out waiting for {what}")
+        time.sleep(0.1)
+
+
+def test_memory_eviction(executable, root):
+    """A pause for memory alone checkpoints only the job chosen to free it."""
+    monitor = root / "monitor"
+    monitor.mkdir()
+    (root / "pending").mkdir()
+    os.environ.update(
+        COMPUTE_QUEUE_DIR=str(root),
+        COMPUTE_SNAPSHOT_WORK="1",
+        COMPUTE_CAPACITY="automatic=1\ncpuReserve=0",
+        COMPUTE_PRESSURE_DIR=str(monitor),
+    )
+    clear = "action=run mode=background reason=clear cpu_pct=100 other_cpus=0"
+    state = [clear]
+    stop = threading.Event()
+
+    # Act as the monitor, whose state expires after 20 seconds.
+    def publish():
+        while not stop.is_set():
+            (monitor / "state.new").write_text(state[0])
+            os.replace(monitor / "state.new", monitor / "state")
+            stop.wait(1)
+
+    threading.Thread(target=publish, daemon=True).start()
+    submit = [executable, "worker", "submit", "--cpus", "1", "--memory", "64M"]
+    low = subprocess.check_output(
+        [*submit, "--priority", "low", "--", sys.executable, "-c", WORKLOAD.replace("STEPS", "100")],
+        text=True,
+    ).strip()
+    gate = "while ! test -f release; do echo >> beats; sleep 0.1; done"
+    plain = subprocess.check_output(
+        [*submit, "--no-checkpoint", "--", "sh", "-c", gate], text=True
+    ).strip()
+    low, plain = root / low, root / plain
+    drains = []
+    try:
+        for slot in ("a", "b"):
+            runtime = root / f"runtime-{slot}"
+            runtime.mkdir()
+            env = dict(os.environ, COMPUTE_SLOT="cpu", COMPUTE_RUNTIME=str(runtime))
+            drains.append(
+                subprocess.Popen([executable, "queue-drain"], env=env, start_new_session=True)
+            )
+        numbers = low / "work/numbers"
+        count = lambda: len(numbers.read_text().splitlines()) if numbers.exists() else 0
+        wait("the low-priority job", lambda: count() >= 5)
+        wait("the plain job", lambda: (plain / "work/beats").exists())
+        state[0] = "action=hold mode=background reason=memory-reserve cpu_pct=100 other_cpus=0 shortfall_mib=1"
+        log = lambda: (low / "log").read_text()
+        wait("the chosen job's checkpoint", lambda: "paused after a checkpoint" in log())
+        assert "chosen to free memory" in log(), log()
+        assert not (low / "result").exists(), log()
+        before = (count(), (plain / "work/beats").stat().st_size)
+        time.sleep(3)
+        # The chosen job waits in the queue while the other keeps running.
+        assert count() == before[0], log()
+        assert (plain / "work/beats").stat().st_size > before[1]
+        assert "suspended" not in (plain / "log").read_text()
+        state[0] = clear
+        wait("the restored job", lambda: (low / "result").exists(), timeout=60)
+        (plain / "work/release").touch()
+        for drain in drains:
+            drain.wait(timeout=30)
+    finally:
+        stop.set()
+        for drain in drains:
+            if drain.poll() is None:
+                os.killpg(drain.pid, signal.SIGKILL)
+            drain.wait()
+    assert (low / "result").read_text() == "completed", log()
+    assert numbers.read_text().splitlines() == list(map(str, range(100))), log()
+    assert (plain / "result").read_text() == "completed", (plain / "log").read_text()
+    for key in ("COMPUTE_CAPACITY", "COMPUTE_PRESSURE_DIR"):
+        del os.environ[key]
+
+
 if __name__ == "__main__":
     # Jobs cannot write to /tmp when the queue lives there, and DMTCP needs
     # it. Snapshots need a reflink-capable filesystem.
@@ -114,3 +199,5 @@ if __name__ == "__main__":
         test_recovery(sys.argv[1], Path(tmp), *sys.argv[2:])
     with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
         test_several_processes(sys.argv[1], Path(tmp))
+    with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
+        test_memory_eviction(sys.argv[1], Path(tmp))
