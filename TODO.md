@@ -251,9 +251,15 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   copy proves it came, so the scheduler can place the job again.
 - [ ] Cover pinned, paused, retrying and checkpointed jobs across the same
   interruptions.
-- [ ] Exercise maintenance on a real worker. Integrate scheduled updates
-  with draining, checkpointing at the shutdown deadline and resuming after
-  boot. Preserve manual pauses and report jobs that cannot survive reboot.
+- [ ] Exercise maintenance on a real worker. On 2026-12-23 laima drained,
+  checkpointed its DMTCP job when it rebooted into a new build and resumed
+  the job after boot. The job then waited in a sleep it had begun before
+  the reboot, since its image kept an absolute monotonic deadline and the
+  clock restarts at boot. Restored DMTCP jobs now continue their clocks.
+  Repeat the test once that is deployed.
+- [ ] Integrate scheduled updates with draining, checkpointing at the
+  shutdown deadline and resuming after boot. Preserve manual pauses and
+  report jobs that cannot survive reboot.
 
 ## 6. Power-aware computing · high
 
@@ -276,6 +282,11 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [ ] Adapt intervals to cost and potential lost work.
 - [ ] Explore incremental images and CRIU compression (§8.1 phase 6).
 - [x] Pair DMTCP images with optional working-tree reflinks.
+- [x] Continue a restored DMTCP job's monotonic and boot clocks from its
+  last image in user and time namespaces.
+- [ ] Do the same for CRIU jobs, which keep the host's clocks. An
+  unprivileged job needs a user namespace for its own time namespace, and
+  CRIU's capabilities do not reach into one.
 - [x] Detect a DMTCP checkpoint with more than one process, refuse checkpoint
   requests without waiting and explain the failure in the job log.
 - [ ] Restore multi-process DMTCP jobs. Image names persist across

@@ -1,6 +1,7 @@
 mod btrfs;
 mod caps;
 mod client;
+mod clock;
 mod criu;
 mod gate;
 mod jobs;
@@ -257,11 +258,17 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 command
                     .args(["dmtcp_launch", "--new-coordinator", "--coord-port", "0"])
                     .args(shutdown::register(&dir)?);
+                // The hook records the job's clocks for a restore, and pairs
+                // its files with each image.
+                let plugin = env::var_os("COMPUTE_DMTCP_PLUGIN");
                 if env::var_os("COMPUTE_SNAPSHOT_WORK").is_some() {
-                    let plugin = env::var_os("COMPUTE_DMTCP_PLUGIN")
-                        .ok_or("missing DMTCP snapshot plugin")?;
+                    if plugin.is_none() {
+                        return Err("missing DMTCP snapshot plugin".into());
+                    }
                     snapshots = Some(open_snapshots()?);
                     queue::publish(&dir, "paired", b"")?;
+                }
+                if let Some(plugin) = plugin {
                     command.arg("--with-plugin").arg(plugin);
                 }
                 command

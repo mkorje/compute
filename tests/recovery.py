@@ -20,11 +20,38 @@ for i in range(STEPS):
 """
 
 
-def interrupt(executable, job, runtime):
+CLOCKS = """
+import time
+for i in range(STEPS):
+    with open("clocks", "a") as output:
+        print(time.monotonic(), time.clock_gettime(time.CLOCK_BOOTTIME), file=output)
+    time.sleep(1)
+"""
+
+
+def ahead(seconds):
+    """Run a process in user and time namespaces whose clocks lead the host's."""
+    uid, gid = os.getuid(), os.getgid()
+
+    def enter():
+        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWTIME)
+        for name, data in [
+            ("setgroups", "deny"),
+            ("uid_map", f"{uid} {uid} 1"),
+            ("gid_map", f"{gid} {gid} 1"),
+            ("timens_offsets", f"monotonic {seconds} 0\nboottime {seconds} 0"),
+        ]:
+            with open(f"/proc/self/{name}", "w") as file:
+                file.write(data)
+
+    return enter
+
+
+def interrupt(executable, job, runtime, output="numbers", preexec_fn=None):
     runtime.mkdir()
     env = dict(os.environ, COMPUTE_RUNTIME=str(runtime))
     process = subprocess.Popen(
-        [executable, "queue-drain"], env=env, start_new_session=True
+        [executable, "queue-drain"], env=env, start_new_session=True, preexec_fn=preexec_fn
     )
     try:
         deadline = time.monotonic() + 8
@@ -34,7 +61,7 @@ def interrupt(executable, job, runtime):
             time.sleep(0.05)
         time.sleep(1)
         subprocess.run([executable, "checkpoint-active"], env=env, check=True, timeout=15)
-        assert (job / "compute/jobs/task/current/work/numbers").is_file(), (job / "log").read_text()
+        assert (job / "compute/jobs/task/current/work" / output).is_file(), (job / "log").read_text()
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
@@ -44,7 +71,7 @@ def interrupt(executable, job, runtime):
     assert not scripts, scripts
 
     # A later writer must not affect the committed checkpoint.
-    (job / "work/numbers").write_text("stale")
+    (job / "work" / output).write_text("stale")
     (job / "work/extra").touch()
 
 
@@ -67,6 +94,34 @@ def test_recovery(executable, root, previous=None):
     assert (job / "result").read_text() == "completed", (job / "log").read_text()
     assert not (job / "work/extra").exists()
     assert (job / "work/numbers").read_text().splitlines() == list(map(str, range(50)))
+
+
+def test_clocks(executable, root):
+    """A restored job's clocks continue from its checkpoint, even after a reboot."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", CLOCKS.replace("STEPS", "8")],
+        text=True,
+    ).strip()
+    job = root / job_id
+    # The first run stands in for a boot that lasted a day longer than the
+    # host's current one. The checkpoint interrupts one of the job's sleeps.
+    day = 86400
+    interrupt(executable, job, root / "runtime", "clocks", ahead(day))
+    log = lambda: (job / "log").read_text()
+    assert (job / "compute/jobs/task/clock").is_file(), log()
+    # On the host's clocks the interrupted sleep would last a day.
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    assert "'s clocks" not in log(), log()
+    lines = (job / "work/clocks").read_text().splitlines()
+    samples = [tuple(map(float, line.split())) for line in lines]
+    assert len(samples) == 8, lines
+    for clock in zip(*samples):
+        assert clock[0] > day, lines
+        steps = [b - a for a, b in zip(clock, clock[1:])]
+        assert all(0 < step < 5 for step in steps), lines
 
 
 def test_several_processes(executable, root):
@@ -252,6 +307,8 @@ if __name__ == "__main__":
     os.environ.pop("TMPDIR", None)
     with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
         test_recovery(sys.argv[1], Path(tmp), *sys.argv[2:])
+    with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
+        test_clocks(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
         test_several_processes(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:

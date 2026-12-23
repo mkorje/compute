@@ -50,6 +50,11 @@ practical and ordinary commands such as `compute status` over SSH.
   launch. DMTCP ends a job whose image it cannot finish, as on a full
   disk, so a partial image at exit resumes the job from the last one.
   src/shutdown.rs requests a fresh image before planned stops.
+  An image keeps absolute monotonic deadlines, but the clock restarts at
+  boot. src/hook.c records the job's clocks before each image, and
+  src/clock.rs restores it in user and time namespaces that continue them.
+  The drain sets the offsets before Landlock hides /proc. CRIU jobs keep
+  the host's clocks.
   DMTCP can acknowledge a checkpoint before the writer finishes. Wait for
   publication. It refuses requests during a periodic checkpoint, so retry.
 - src/criu.rs checkpoints queued jobs submitted with --criu, and src/cuda.c
@@ -158,7 +163,8 @@ COMPUTE_CAPACITY to an empty policy, or the host's monitor holds them.
 The last test needs a short reflink-capable path outside /tmp, by default
 ~/.cache or COMPUTE_TEST_DIR, a compatible
 Python runtime and local DMTCP sockets. It simulates two interruptions in
-an isolated queue, then checks that a job with a child process fails fast. The flake check builds generated units and the package,
+an isolated queue and a restore after a reboot, which needs unprivileged
+user namespaces, then checks that a job with a child process fails fast. The flake check builds generated units and the package,
 then boots nix/vm-test.nix with KVM. That test puts the queue on Btrfs and
 covers path activation, planned stops, a failed snapshot,
 a forced crash and a planned reboot. Run it alone with

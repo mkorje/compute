@@ -2,13 +2,16 @@
 let
   python = pkgs.lib.getExe pkgs.python3;
   # Appends consecutive integers until released. Pairing an image with the
-  # wrong working tree leaves a gap or a duplicate line.
+  # wrong working tree leaves a gap or a duplicate line. Its monotonic clock
+  # must never run backwards, even when the guest's restarts lower.
   queued = pkgs.writeText "queued.py" ''
     import os, sys, time
     i = 0
     while not os.path.exists(sys.argv[1]):
         with open("numbers", "a") as output:
             print(i, file=output)
+        with open("clocks", "a") as output:
+            print(time.monotonic(), file=output)
         i += 1
         time.sleep(0.1)
   '';
@@ -309,6 +312,10 @@ pkgs.testers.runNixOSTest {
         output = worker.succeed(f"cat {numbers}").split()
         t.assertGreaterEqual(len(output), count)
         t.assertEqual(output, [str(i) for i in range(len(output))])
+        clocks = [float(value) for value in worker.succeed(f"cat {job}/work/clocks").split()]
+        t.assertEqual(clocks, sorted(clocks))
+        worker.succeed(f"test -s {task}/clock")
+        worker.fail(f"grep -q \"'s clocks\" {job}/log")
         worker.fail(f"find {job}/work -name 'extra*' -o -name blocker | grep .")
         worker.fail(f"ls {task}/*.temp")
         t.assertIn(f"{job_id}  completed", worker.succeed("runuser -u tester -- compute worker status"))

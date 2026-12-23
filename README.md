@@ -215,6 +215,14 @@ at once and manual checkpoints fail. A stop or reboot fails the job, or
 rolls a paired job back to its last single-process snapshot. DMTCP's
 periodic checkpoints continue. Submit such jobs with `--criu` on workers
 that enable it, or with `--no-checkpoint`.
+A restored DMTCP job's monotonic and boot clocks continue from its last
+checkpoint, as if no time had passed. A sleep or timeout that it was in
+resumes where it stopped, even though the host's clocks restart at boot.
+The worker runs the restored job in its own user and time namespaces for
+this. The job keeps its user and group IDs, but files owned by other
+users, such as root, appear to belong to `nobody`. Wall-clock time follows
+the host. CRIU jobs keep the host's clocks, so after a reboot a sleep that
+one was in can last until the host's uptime passes the job's old one.
 `--no-checkpoint` runs without DMTCP and marks interrupted commands instead
 of replaying them. If SSH disconnects before an ID comes back, check status
 before resubmitting. Keep completed directories or configure retention below.

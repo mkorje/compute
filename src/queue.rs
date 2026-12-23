@@ -949,6 +949,13 @@ fn prepare(
     if !criu {
         // SAFETY: drop_all only makes system calls.
         unsafe { command.pre_exec(crate::caps::drop_all) };
+        if interval != 0
+            && state.exists()
+            && let Some(namespaces) = clock_namespaces(dir, &state)?
+        {
+            // SAFETY: enter only makes system calls.
+            unsafe { command.pre_exec(move || namespaces.enter()) };
+        }
     }
     // Registered last, so that Budget has already moved the job into its cgroup.
     let sandbox = confine(dir, interval != 0, criu)?;
@@ -980,6 +987,33 @@ fn prepare(
         limit: meta.limit,
         restoring: state.exists(),
     }))
+}
+
+/// Namespaces that continue a restored DMTCP job's clocks from the record
+/// its hook left in STATE. A job from before the hook recorded them keeps
+/// the host's clocks.
+fn clock_namespaces(dir: &Path, state: &Path) -> io::Result<Option<crate::clock::Namespaces>> {
+    let mut record = Vec::new();
+    // The job writes this file, so bound what the drain reads.
+    match open_job_file(
+        &state.join(crate::clock::RECORD),
+        OpenOptions::new().read(true),
+    ) {
+        Ok(file) => file.take(256).read_to_end(&mut record)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            note(dir, &format!("cannot read the job's clocks: {err}"));
+            return Ok(None);
+        }
+    };
+    let namespaces = crate::clock::Namespaces::continuing(&record)?;
+    if namespaces.is_none() {
+        note(
+            dir,
+            "the job's clock record is invalid, so it keeps the host's clocks",
+        );
+    }
+    Ok(namespaces)
 }
 
 fn watch(
