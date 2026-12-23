@@ -68,13 +68,23 @@ practical and ordinary commands such as `compute status` over SSH.
   publication. It refuses requests during a periodic checkpoint, so retry.
 - src/criu.rs checkpoints queued jobs submitted with --criu, and src/cuda.c
   moves CUDA state around each dump. The queue service then holds
-  CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE. src/caps.rs clears ambient and
-  inheritable sets for every job and helper. Only dumps keep CAP_SYS_PTRACE,
-  which Yama requires because the job is CRIU's sibling. Restores recreate
-  the job as CRIU's child for the supervisor to adopt. The job can rewrite
-  its recorded PID, so the supervisor dumps only a verified child, and
-  every other compute process clears its capabilities. CRIU restores image
-  capabilities unchecked, so compute, run as the pre-resume script, kills
+  CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE, but only
+  src/bin/compute-keeper.rs keeps them. It starts the drain as its parent
+  without them, then serves CRIU jobs' supervisors. The drain opens a
+  session over src/keeper.rs's protocol for each supervisor, so a stale
+  reply never reaches the next, as tests/keeper.rs checks. For each job the
+  keeper starts a warden in the job's cgroup and Landlock domain that keeps
+  the capabilities. CRIU must share the job's domain: Landlock allows
+  ptrace only into the same or a nested domain, and the parasite's
+  abstract socket only out to one. The job cannot trace the warden, which
+  holds capabilities it lacks. compute clears every capability at startup.
+  Only dumps keep CAP_SYS_PTRACE, which Yama requires because the job is
+  CRIU's sibling. Restores recreate the job as CRIU's child for the warden,
+  a subreaper, to adopt. The job can rewrite its recorded PID, so the
+  warden dumps only its own live child. A CRIU job's supervisor runs
+  outside Landlock, so compute refuses a job whose command and records
+  disagree on whether it uses CRIU. CRIU restores image capabilities
+  unchecked, so compute-keeper, run as the pre-resume script, kills
   restored processes that hold any. Jobs lead their own session and start
   at a random PID in the upper half of pid_max. A restore needs the same
   PIDs, which a fresh boot would otherwise have reused.
@@ -84,7 +94,7 @@ practical and ordinary commands such as `compute status` over SSH.
   failure. Logs and external effects can repeat. Check glibc compatibility.
 - nix/nixos.nix defines worker limits, queued jobs and wake targets. Preserve idle CPU scheduling, nice 19, idle I/O, memory limits,
   GPU isolation and the private network by default. worker.criu.enable grants
-  the capabilities, worker.gpu.enable opens only NVIDIA devices and
+  compute-keeper the capabilities, worker.gpu.enable opens only NVIDIA devices and
   worker.network.enable shares the host's network. Worker services start
   from an empty read-only root with only the store, /etc, the system
   profile, /bin, /usr/bin, the queue and worker.readablePaths. Keep the

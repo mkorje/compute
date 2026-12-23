@@ -31,6 +31,8 @@ in
 assert services.compute-queue.serviceConfig.User == "tester";
 assert services.compute-queue.serviceConfig.PrivateDevices;
 assert !(services.compute-queue.serviceConfig ? AmbientCapabilities);
+# Only CRIU workers run the drain under compute-keeper.
+assert builtins.match ".*compute-keeper.*" services.compute-queue.serviceConfig.ExecStart == null;
 assert builtins.elem "COMPUTE_SNAPSHOT_WORK=1" services.compute-queue.serviceConfig.Environment;
 assert services.compute-queue.serviceConfig.Nice == 19;
 assert services.compute-queue.serviceConfig.Slice == "compute.slice";

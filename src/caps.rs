@@ -1,9 +1,10 @@
-//! Keep a CRIU worker's capabilities away from the jobs it runs.
+//! Give up a CRIU worker's capabilities.
 //!
-//! A worker that checkpoints with CRIU holds CAP_CHECKPOINT_RESTORE and
-//! CAP_SYS_PTRACE as ambient capabilities, which systemd also places in the
-//! inheritable set. Children inherit both sets, and CRIU restores both from
-//! an image, so jobs and helpers start without them.
+//! systemd grants a CRIU worker CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE as
+//! ambient capabilities, which it also places in the inheritable set, and
+//! hands them to every process of the unit. Only compute-keeper, its wardens
+//! and the CRIU dumps and restores they run keep any. compute clears them
+//! all at startup.
 use std::ffi::{c_int, c_ulong};
 use std::fs;
 use std::io;
@@ -55,25 +56,8 @@ fn clear_ambient() -> io::Result<()> {
     })
 }
 
-/// Run between fork and exec, so the new program starts without capabilities.
-/// It neither allocates nor takes locks.
-pub fn drop_all() -> io::Result<()> {
-    clear_ambient()?;
-    let mut header = Header {
-        version: VERSION_3,
-        pid: 0,
-    };
-    let mut data = [Data::default(); 2];
-    // SAFETY: version 3 reads and writes two Data entries.
-    check(unsafe { capget(&mut header, data.as_mut_ptr()) })?;
-    for half in &mut data {
-        half.inheritable = 0;
-    }
-    // SAFETY: as above. Lowering the inheritable set needs no privilege.
-    check(unsafe { capset(&mut header, data.as_ptr()) })
-}
-
-/// Give up every capability for good, in a process that will not use CRIU.
+/// Give up every capability for good. It neither allocates nor takes locks,
+/// so it can run between fork and exec.
 pub fn clear() -> io::Result<()> {
     clear_ambient()?;
     let mut header = Header {
@@ -85,7 +69,8 @@ pub fn clear() -> io::Result<()> {
     check(unsafe { capset(&mut header, data.as_ptr()) })
 }
 
-/// Run between fork and exec, so the new program does not receive CAP.
+/// Give up CAP in every set, for this process and the programs it runs.
+/// It neither allocates nor takes locks, so it can run between fork and exec.
 pub fn lower(cap: c_ulong) -> io::Result<()> {
     // SAFETY: PR_CAP_AMBIENT takes three further integer arguments.
     check(unsafe {
@@ -96,7 +81,21 @@ pub fn lower(cap: c_ulong) -> io::Result<()> {
             0 as c_ulong,
             0 as c_ulong,
         )
-    })
+    })?;
+    let mut header = Header {
+        version: VERSION_3,
+        pid: 0,
+    };
+    let mut data = [Data::default(); 2];
+    // SAFETY: version 3 reads and writes two Data entries.
+    check(unsafe { capget(&mut header, data.as_mut_ptr()) })?;
+    let half = &mut data[cap as usize / 32];
+    let bit = !(1u32 << (cap % 32));
+    half.effective &= bit;
+    half.permitted &= bit;
+    half.inheritable &= bit;
+    // SAFETY: as above. Lowering needs no privilege.
+    check(unsafe { capset(&mut header, data.as_ptr()) })
 }
 
 /// Whether any thread of PID holds a capability in any set.
@@ -121,30 +120,34 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
-    #[test]
-    fn children_start_without_capabilities() {
+    // The capability sets of a child that ran CHANGE before exec.
+    fn sets_after(change: fn() -> io::Result<()>) -> Vec<u64> {
         let mut child = Command::new("sleep");
         child.arg("5");
-        // SAFETY: drop_all only makes system calls.
-        unsafe { child.pre_exec(drop_all) };
+        // SAFETY: both changes only make system calls.
+        unsafe { child.pre_exec(change) };
         let mut child = child.spawn().unwrap();
-        // Tests run unprivileged, so this mainly checks the calls succeed.
-        let privileged = held(child.id());
+        let status = fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(!privileged.unwrap());
+        status
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| matches!(*key, "CapInh" | "CapPrm" | "CapEff" | "CapAmb"))
+            .map(|(_, value)| u64::from_str_radix(value.trim(), 16).unwrap())
+            .collect()
+    }
+
+    // Tests run unprivileged, so these mainly check that the calls succeed.
+    #[test]
+    fn clearing_leaves_no_capabilities() {
+        assert!(sets_after(clear).iter().all(|&set| set == 0));
     }
 
     #[test]
-    fn clearing_leaves_no_capabilities() {
-        let mut child = Command::new("sleep");
-        child.arg("5");
-        // SAFETY: clear only makes system calls.
-        unsafe { child.pre_exec(clear) };
-        let mut child = child.spawn().unwrap();
-        let privileged = held(child.id());
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(!privileged.unwrap());
+    fn lowering_removes_the_capability_from_every_set() {
+        let sets = sets_after(|| lower(CAP_SYS_PTRACE));
+        assert_eq!(sets.len(), 4);
+        assert!(sets.iter().all(|&set| set & (1 << CAP_SYS_PTRACE) == 0));
     }
 }

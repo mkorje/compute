@@ -95,7 +95,7 @@ in
     worker.criu.enable = lib.mkEnableOption ''
       CRIU checkpoints for queued jobs submitted with --criu, which also keep
       CUDA state. The queue service receives CAP_CHECKPOINT_RESTORE and
-      CAP_SYS_PTRACE, and passes neither to jobs
+      CAP_SYS_PTRACE, which only compute-keeper and the CRIU it runs hold
     '';
     worker.automatic = {
       enable = lib.mkEnableOption "pausing background jobs during foreground contention";
@@ -520,7 +520,14 @@ in
                   ++ lib.optional cfg.worker.network.enable "-/run/systemd/resolve"
                   ++ map (path: "-${path}") cfg.worker.readablePaths;
                 ProtectProc = "invisible";
-                ExecStart = "${lib.getExe' cfg.package "compute"} queue-drain";
+                # compute-keeper keeps CRIU's capabilities and starts the drain without them.
+                ExecStart = lib.concatStringsSep " " (
+                  lib.optional cfg.worker.criu.enable (lib.getExe' cfg.package "compute-keeper")
+                  ++ [
+                    (lib.getExe' cfg.package "compute")
+                    "queue-drain"
+                  ]
+                );
                 Environment =
                   workerConfig.Environment
                   ++ [
@@ -534,8 +541,8 @@ in
                   ++ lib.optional cfg.worker.criu.enable "COMPUTE_STOP_TIMEOUT=540";
               }
               // lib.optionalAttrs cfg.worker.criu.enable {
-                # compute passes these to CRIU alone. Without CAP_SYS_PTRACE,
-                # Yama lets CRIU dump only its own descendants.
+                # compute-keeper passes these to CRIU alone. Without
+                # CAP_SYS_PTRACE, Yama lets CRIU dump only its own descendants.
                 AmbientCapabilities = [
                   "CAP_CHECKPOINT_RESTORE"
                   "CAP_SYS_PTRACE"

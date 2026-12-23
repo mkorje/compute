@@ -1,6 +1,6 @@
 //! Probe the destination, not the process's current directory. Available blocks
 //! already exclude filesystem reservations inaccessible to the queue user.
-use std::{io, os::unix::process::CommandExt, path::Path, process::Command};
+use std::{io, path::Path, process::Command};
 
 fn headroom(stats: &str, policy: &str) -> io::Result<u64> {
     let mut fields = stats.split_whitespace().map(str::parse::<u64>);
@@ -41,10 +41,6 @@ pub fn available(path: &Path) -> io::Result<u64> {
         u64::MAX
     };
     let mut cmd = Command::new("stat");
-    // SAFETY: only syscalls before exec, including on CRIU workers.
-    unsafe {
-        cmd.pre_exec(crate::caps::drop_all);
-    }
     let result = cmd
         .args(["-f", "-c", "%S %b %a", "--"])
         .arg(path)

@@ -475,10 +475,6 @@ pub fn unreserved(available: u64, requested: u64, held: u64) -> u64 {
 pub fn gpu_footprint(group: &std::path::Path) -> Option<u64> {
     let ours = fs::read_to_string(group.join("cgroup.procs")).ok()?;
     let mut cmd = Command::new("nvidia-smi");
-    // SAFETY: drop_all makes only system calls.
-    unsafe {
-        cmd.pre_exec(crate::caps::drop_all);
-    }
     let output = cmd
         .args([
             "--query-compute-apps=pid,used_memory",
@@ -525,10 +521,6 @@ pub fn gpu() -> Option<(u64, String)> {
         return None;
     }
     let mut cmd = Command::new("nvidia-smi");
-    // SAFETY: drop_all makes only system calls.
-    unsafe {
-        cmd.pre_exec(crate::caps::drop_all);
-    }
     let output = cmd
         .args([
             "--id=0",

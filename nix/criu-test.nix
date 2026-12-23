@@ -81,13 +81,29 @@ pkgs.testers.runNixOSTest {
             raise
 
 
+    def keeper(role="serve"):
+        return worker.succeed(f"pgrep -u tester -f 'compute-keeper --{role}'").strip()
+
+
+    def parent(process):
+        return worker.succeed(f"ps -o ppid= -p {process}").strip()
+
+
     def adopted():
-        # CRIU restored the job under its PID, and this boot's supervisor adopted it.
+        # CRIU restored the job under its PID, as a child of this boot's warden.
         wait(
             f"parent=$(ps -o ppid= -p {pid} | tr -d ' ') && test -n \"$parent\""
-            f" && test \"$parent\" = \"$(cat {runtime}/criu)\""
+            " && test \"$parent\" = \"$(pgrep -u tester -f 'compute-keeper --warden')\""
         )
         t.assertEqual(caps(pid), none)
+
+
+    def only_keepers_hold_capabilities():
+        # The service may have stopped for want of work.
+        held = worker.execute("pgrep -u tester -f 'compute-keeper --(serve|warden)'")[1].split()
+        for other in worker.execute("pgrep -u tester")[1].split():
+            if other not in held:
+                t.assertEqual(caps(other), none, worker.succeed(f"ps -o args= -p {other} || true"))
 
 
     def numbers():
@@ -107,7 +123,7 @@ pkgs.testers.runNixOSTest {
     start_all()
     worker.wait_for_unit("multi-user.target")
 
-    with subtest("a CRIU job runs without the worker's capabilities"):
+    with subtest("only compute-keeper and its warden hold the worker's capabilities"):
         worker.succeed("test $(cat /proc/sys/kernel/yama/ptrace_scope) = 1")
         job_id = as_tester(
             f"compute worker submit --criu --interval 2 -- ${python} ${counting} {release}"
@@ -120,7 +136,19 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(caps(pid), none)
         # Far above the PIDs a fresh boot uses, so a restore finds it free.
         t.assertGreater(int(pid), int(worker.succeed("cat /proc/sys/kernel/pid_max")) // 2)
-        t.assertEqual(caps(worker.succeed(f"cat {runtime}/criu").strip()), criu_caps)
+        drain = worker.succeed("systemctl show -P MainPID compute-queue.service").strip()
+        t.assertEqual(caps(drain), none)
+        t.assertEqual(caps(worker.succeed(f"cat {runtime}/criu").strip()), none)
+        t.assertEqual(caps(keeper()), criu_caps)
+        t.assertEqual(parent(keeper()), drain)
+        # The warden runs the job's dumps inside its sandbox.
+        warden = keeper("warden")
+        t.assertEqual(caps(warden), criu_caps)
+        t.assertEqual(parent(warden), keeper())
+        t.assertEqual(parent(pid), warden)
+        workload = worker.succeed(f"cat /proc/{warden}/cgroup").strip()
+        t.assertTrue(workload.endswith("/workload"), workload)
+        only_keepers_hold_capabilities()
         wait_for_numbers(20)
         as_tester(f"compute worker checkpoint {job_id}")
         wait(f"grep -q 'manual checkpoint complete' {job}/log")
@@ -176,10 +204,7 @@ pkgs.testers.runNixOSTest {
     with subtest("other jobs on a CRIU worker run without capabilities"):
         plain = as_tester("compute worker submit -- sleep 600").strip()
         worker.wait_until_succeeds("pgrep -u tester -x sleep", timeout=60)
-        drain = worker.succeed("systemctl show -P MainPID compute-queue.service").strip()
-        for pid in worker.succeed("pgrep -u tester").split():
-            if pid != drain:
-                t.assertEqual(caps(pid), none, worker.succeed(f"ps -o args= -p {pid} || true"))
+        only_keepers_hold_capabilities()
         t.assertIn("cancelled", as_tester(f"compute worker cancel {plain}"))
 
     with subtest("cancelling stops a CRIU job"):
@@ -252,7 +277,7 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"kill -0 {secret}")
         worker.fail("pgrep -u tester -f ${counting}")
 
-    with subtest("editing its command cannot give a DMTCP job capabilities"):
+    with subtest("editing its command cannot make a DMTCP job a CRIU job"):
         flipped = as_tester(
             f"compute worker submit --interval 2 -- ${python} ${counting} {queue}/never"
         ).strip()
@@ -264,15 +289,11 @@ pkgs.testers.runNixOSTest {
             f"grep -q 'paused after a checkpoint' {queue}/{flipped}/log", timeout=90
         )
         as_tester(f"${python} ${flip} {queue}/{flipped}/command")
-        counted = f"{queue}/{flipped}/work/numbers"
-        before = int(worker.succeed(f"wc -l < {counted}"))
         as_tester("compute worker resume")
-        # A DMTCP restart keeps mtcp_restart's command line, so watch the output.
-        worker.wait_until_succeeds(f"test $(wc -l < {counted}) -gt {before}", timeout=60)
-        drain = worker.succeed("systemctl show -P MainPID compute-queue.service").strip()
-        for pid in worker.succeed("pgrep -u tester").split():
-            if pid != drain:
-                t.assertEqual(caps(pid), none, worker.succeed(f"ps -o args= -p {pid} || true"))
-        t.assertIn("cancelled", as_tester(f"compute worker cancel {flipped}"))
+        # Its supervisor would run outside Landlock, so the worker refuses it.
+        worker.wait_until_succeeds(f"test -e {queue}/{flipped}/result", timeout=60)
+        t.assertIn("failed", worker.succeed(f"cat {queue}/{flipped}/result"))
+        t.assertIn("disagree", worker.succeed(f"cat {queue}/{flipped}/log"))
+        only_keepers_hold_capabilities()
   '';
 }

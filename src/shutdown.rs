@@ -76,12 +76,7 @@ pub fn periodic(runtime: &Path) -> Result<(), Box<dyn Error>> {
     let port = fs::read_to_string(runtime.join("port"))?
         .trim()
         .parse::<u16>()?;
-    use std::os::unix::process::CommandExt;
     let mut cmd = Command::new("dmtcp_command");
-    // SAFETY: the worker may have CRIU capabilities. Drop them before exec.
-    unsafe {
-        cmd.pre_exec(crate::caps::drop_all);
-    }
     if !cmd
         .arg("--coord-port")
         .arg(port.to_string())

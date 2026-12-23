@@ -26,7 +26,7 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Decide whether CRIU workers may hold CAP_SYS_ADMIN and CAP_SYS_TIME so that restored jobs keep their clocks | §7 |
+| 1 | Decide whether compute-keeper may hold CAP_SYS_ADMIN and CAP_SYS_TIME so that restored CRIU jobs keep their clocks | §7 |
 | 2 | Return a worker that compute woke to sleep, unless someone used it | §6 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
 | 4 | Arrays and dependencies | §4 |
@@ -156,6 +156,14 @@ compute clean --older-than 30d
 - [x] Remove individual finished jobs with `compute clean ID` and clean up
   after a successful transfer with `compute fetch --clean ID DIR`.
 - [x] Run all submitted jobs through the sandboxed worker queue.
+- [x] Keep a CRIU worker's capabilities in compute-keeper, a small helper
+  that starts the drain without them, and in a warden it starts inside
+  each CRIU job's sandbox to start, dump and restore the job, so that a bug
+  in the drain or a supervisor cannot reach them.
+- [ ] Confine CRIU supervisors again. They run outside Landlock so that they
+  can signal and park a job that the warden confined in another domain. A
+  domain without signal scoping would do if the CUDA driver accepts the
+  helper's requests across domains.
 - [x] Report job-limit and host OOM kills separately and wait for killed
   processes to exit before reusing the slot.
 - [x] Report structured fields in `inspect --json`: state, exit code or
@@ -310,7 +318,8 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   restore, so that CRIU, its later dumps and the job share it, but
   creating it needs CAP_SYS_ADMIN and setting its offsets CAP_SYS_TIME,
   both in the host's user namespace. The owner has to decide whether CRIU
-  workers may hold them.
+  workers may hold them. compute-keeper would hold them alone and use them
+  only in the warden that restores a job.
 - [x] Detect a DMTCP checkpoint with more than one process, refuse checkpoint
   requests without waiting and explain the failure in the job log.
 - [x] Restore multi-process DMTCP jobs. The hook puts each checkpoint's

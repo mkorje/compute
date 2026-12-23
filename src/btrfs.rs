@@ -2,19 +2,12 @@
 use std::{
     fs::{self, File},
     io,
-    os::{
-        fd::AsRawFd,
-        unix::{fs::MetadataExt, process::CommandExt},
-    },
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
     process::Command,
 };
 
 fn run(cmd: &mut Command) -> io::Result<()> {
-    // SAFETY: drop privileged worker capabilities before executing any helper.
-    unsafe {
-        cmd.pre_exec(crate::caps::drop_all);
-    }
     let out = cmd.output()?;
     if !out.status.success() {
         return Err(io::Error::other(format!(
@@ -63,10 +56,6 @@ pub fn native(path: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     let mut cmd = Command::new("stat");
-    // SAFETY: only syscalls before exec.
-    unsafe {
-        cmd.pre_exec(crate::caps::drop_all);
-    }
     let out = cmd.args(["-f", "-c", "%T", "--"]).arg(path).output()?;
     if !out.status.success() {
         return Err(io::Error::other("cannot identify filesystem"));
@@ -217,10 +206,6 @@ pub fn freeze(source: &File, target: &Path) -> io::Result<()> {
     let inside = format!("/proc/self/fd/{}", source.as_raw_fd());
     let mut stat = Command::new("stat");
     stat.current_dir(&inside).args(["-f", "-c", "%T", "."]);
-    // SAFETY: only syscalls before exec.
-    unsafe {
-        stat.pre_exec(crate::caps::drop_all);
-    }
     let native = meta.ino() == 256 && stat.output()?.stdout.trim_ascii() == b"btrfs";
     if native {
         let mut cmd = subvolume();

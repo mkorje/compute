@@ -6,7 +6,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -62,8 +61,6 @@ pub fn protect(dir: &Path, args: &[OsString]) -> io::Result<()> {
     fs::create_dir_all(&roots)?;
     // Numbered links follow the first: path, path-2, path-3 and so on.
     let mut command = Command::new("nix-store");
-    // SAFETY: drop_all only makes system calls.
-    unsafe { command.pre_exec(crate::caps::drop_all) };
     let output = match command
         .arg("--add-root")
         .arg(roots.join("path"))

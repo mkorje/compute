@@ -4,6 +4,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -754,7 +755,8 @@ fn note(dir: &Path, message: &str) {
 /// temporary files and devices. The queue, its markers, other jobs, the
 /// job's own cgroup limits and every process's /proc entries stay out of
 /// reach.
-fn confine(dir: &Path, checkpointed: bool, criu: bool) -> io::Result<crate::landlock::Sandbox> {
+/// The Landlock ruleset for the job in DIR.
+pub fn confine(dir: &Path, checkpointed: bool, criu: bool) -> io::Result<crate::landlock::Sandbox> {
     let runtime = crate::shutdown::runtime();
     let work = dir.join("work");
     let home = dir.join("home");
@@ -815,6 +817,9 @@ fn confine(dir: &Path, checkpointed: bool, criu: bool) -> io::Result<crate::land
 // Everything needed to run a claimed job that has been marked started.
 struct Launch {
     command: Command,
+    /// A CRIU supervisor's connection to compute-keeper, which the drain
+    /// closes once the supervisor has its own copy.
+    keeper: Option<OwnedFd>,
     budget: Option<crate::resources::Budget>,
     log: File,
     interval: u32,
@@ -827,6 +832,7 @@ struct Launch {
 fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     let Launch {
         mut command,
+        keeper,
         budget,
         log,
         interval,
@@ -844,16 +850,13 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     } else {
         dir.join("work")
     };
-    // The confined job cannot write to /proc, so choose its PID range here.
-    if criu && !restoring {
-        crate::criu::pick_high_pid();
-    }
     let mut child = command
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
+    drop(keeper);
     let mut usage = crate::jobs::Usage::new(dir, budget.as_ref(), limit, restoring, gpu);
     let outcome = watch(root, dir, &mut child, interval, criu, &mut usage);
     if outcome.is_err() {
@@ -946,10 +949,19 @@ fn prepare(
     if let Some(budget) = &budget {
         budget.cover(parking(dir, &request))?;
     }
-    // Only the CRIU supervisor keeps a CRIU worker's capabilities.
-    if !criu {
-        // SAFETY: drop_all only makes system calls.
-        unsafe { command.pre_exec(crate::caps::drop_all) };
+    let mut keeper = None;
+    if criu {
+        // compute-keeper starts and confines a CRIU job. Its supervisor runs
+        // unconfined, so that it can signal the job, and only it receives
+        // a connection to the keeper. It refuses to run a job that is not a
+        // CRIU job, since the job can edit what decides this.
+        let session = crate::criu::session()?;
+        let fd = session.as_raw_fd();
+        command.env(crate::keeper::SOCKET, fd.to_string());
+        // SAFETY: inherit only makes a system call.
+        unsafe { command.pre_exec(move || crate::criu::inherit(fd)) };
+        keeper = Some(session);
+    } else {
         if interval != 0
             && state.exists()
             && let Some(namespaces) = clock_namespaces(dir, &state)?
@@ -957,11 +969,11 @@ fn prepare(
             // SAFETY: enter only makes system calls.
             unsafe { command.pre_exec(move || namespaces.enter()) };
         }
+        // Registered last, so that Budget has already moved the job into its cgroup.
+        let sandbox = confine(dir, interval != 0, false)?;
+        // SAFETY: enter only makes system calls.
+        unsafe { command.pre_exec(move || sandbox.enter()) };
     }
-    // Registered last, so that Budget has already moved the job into its cgroup.
-    let sandbox = confine(dir, interval != 0, criu)?;
-    // SAFETY: enter only makes system calls.
-    unsafe { command.pre_exec(move || sandbox.enter()) };
     let log = open_job_file(
         &dir.join("log"),
         OpenOptions::new().create(true).append(true),
@@ -980,6 +992,7 @@ fn prepare(
     }
     Ok(Ok(Launch {
         command,
+        keeper,
         budget,
         log,
         interval,

@@ -707,7 +707,7 @@ capabilities. Both the worker and each job opt in:
 ```nix
 services.compute.worker = {
   enable = true;
-  criu.enable = true; # CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE for the queue
+  criu.enable = true; # CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE for compute-keeper
   gpu.enable = true; # NVIDIA devices for queued jobs
 };
 ```
@@ -725,14 +725,19 @@ into host memory, then resumes it. The job pauses meanwhile. Images are
 uncompressed and include the GPU memory, so they can be large. Stops may
 take up to ten minutes.
 
-The queue service holds the capabilities, and compute passes them to CRIU
-alone. Jobs and helpers start without any, and restores run without
-CAP_SYS_PTRACE. A job can edit its own records, so the supervisor checks
-that the process it dumps is its own child, and compute drops the
-capabilities in every process that does not run CRIU. CRIU restores the capabilities recorded in an image, so a
-hook kills any restored process that holds one. A bug in CRIU's dump could
-still expose CAP_SYS_PTRACE to a hostile job. As with the rest of the
-queue, run only trusted commands. experiments/cuda records the reasoning.
+Only compute-keeper, a small program that starts the queue's drain, holds
+the capabilities. The drain, the supervisors and the jobs run without any,
+so a bug in compute cannot reach them. For each CRIU job, the keeper starts
+a warden inside the job's sandbox, which starts, dumps and restores the job
+when its supervisor asks, and passes the capabilities to CRIU alone. The
+job cannot trace the warden, which holds capabilities that the job lacks.
+Restores run without CAP_SYS_PTRACE. A job can edit its own records, so the
+warden dumps only its own child, and the drain refuses a job whose records
+disagree on whether it uses CRIU. CRIU restores the capabilities recorded
+in an image, so the keeper kills any restored process that holds one. A
+bug in the keeper, the warden or CRIU's dump could still expose
+CAP_SYS_PTRACE to a hostile job. As with the rest of the queue, run only
+trusted commands. experiments/cuda records the reasoning.
 
 - compute starts a CRIU job in its own session. Processes that leave the
   job's process tree are not saved.

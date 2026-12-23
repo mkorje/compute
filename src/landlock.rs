@@ -139,6 +139,18 @@ impl Sandbox {
         Ok(Self { ruleset })
     }
 
+    /// The ruleset, for compute-keeper to confine a CRIU job's warden.
+    pub fn into_fd(self) -> OwnedFd {
+        self.ruleset
+    }
+
+    /// A ruleset that another process created. Entering it can only take
+    /// rights away. Used by compute-keeper.
+    #[allow(dead_code)]
+    pub fn from_fd(ruleset: OwnedFd) -> Self {
+        Self { ruleset }
+    }
+
     /// Run between fork and exec. It neither allocates nor takes locks.
     pub fn enter(&self) -> io::Result<()> {
         // SAFETY: PR_SET_NO_NEW_PRIVS takes four further integer arguments.

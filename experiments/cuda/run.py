@@ -335,8 +335,9 @@ def run_compute(build, steps, pause=False):
     drains = []
 
     def drain():
+        # As on a CRIU worker, compute-keeper holds the capabilities.
         drains.append(subprocess.Popen(
-            ["compute", "queue-drain"], env=env, stdin=subprocess.DEVNULL,
+            ["compute-keeper", "compute", "queue-drain"], env=env, stdin=subprocess.DEVNULL,
             start_new_session=True,
         ))
 

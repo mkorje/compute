@@ -1,12 +1,15 @@
 //! Keep every process a queued job starts below the drain, so the whole job
 //! can be suspended or killed. DMTCP daemonizes its coordinator, which would
-//! otherwise be adopted by init and escape a walk of the process tree.
+//! otherwise be adopted by init and escape a walk of the process tree. On a
+//! CRIU worker, compute-keeper is the drain's child and CRIU jobs are its
+//! wardens' children, so they stay below the drain too.
 use std::collections::HashMap;
 use std::ffi::{c_int, c_ulong};
 use std::fs;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ExitStatus};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
@@ -20,6 +23,14 @@ const WNOHANG: c_int = 1;
 pub const SIGKILL: c_int = 9;
 pub const SIGCONT: c_int = 18;
 pub const SIGSTOP: c_int = 19;
+
+static SPARED: AtomicI32 = AtomicI32::new(0);
+
+/// Leave PID, the drain's compute-keeper, out of everything this process
+/// signals or waits for below it. The CRIU jobs it starts still count.
+pub fn spare(pid: u32) {
+    SPARED.store(pid as c_int, Ordering::Relaxed);
+}
 
 pub fn adopt_orphans() -> io::Result<()> {
     // SAFETY: PR_SET_CHILD_SUBREAPER takes one integer argument.
@@ -41,7 +52,8 @@ fn stat(pid: c_int) -> Option<(u8, c_int)> {
 }
 
 /// Whether PID is a child of this process. Its PID cannot be reused until
-/// this process collects it.
+/// this process collects it. Used by compute-keeper.
+#[allow(dead_code)]
 pub fn is_child(pid: u32) -> bool {
     stat(pid as c_int).is_some_and(|(_, parent)| parent as u32 == std::process::id())
 }
@@ -57,11 +69,14 @@ fn descendants_of(root: c_int) -> io::Result<Vec<(c_int, u8)>> {
             children.entry(parent).or_default().push((pid, state));
         }
     }
+    let spared = SPARED.load(Ordering::Relaxed);
     let mut found = Vec::new();
     let mut parents = vec![root];
     while let Some(parent) = parents.pop() {
         for &(pid, state) in children.get(&parent).into_iter().flatten() {
-            found.push((pid, state));
+            if pid != spared {
+                found.push((pid, state));
+            }
             parents.push(pid);
         }
     }
@@ -91,7 +106,9 @@ pub fn signal(pids: &[u32], signal: c_int) {
 }
 
 /// Collect exited children without blocking, and return the status of PID if
-/// it was among them. A subreaper also collects orphans this way.
+/// it was among them. A subreaper also collects orphans this way. Used by
+/// compute-keeper.
+#[allow(dead_code)]
 pub fn reap_until(pid: u32) -> Option<ExitStatus> {
     let mut found = None;
     loop {

@@ -1,10 +1,13 @@
 mod btrfs;
+// compute-keeper uses the rest.
+#[allow(dead_code)]
 mod caps;
 mod client;
 mod clock;
 mod criu;
 mod gate;
 mod jobs;
+mod keeper;
 mod landlock;
 mod nix;
 mod pressure;
@@ -76,17 +79,28 @@ fn job_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
     Ok(state.join("compute/jobs").join(name))
 }
 
+/// The drain confines a DMTCP job's supervisor, but leaves a CRIU job's
+/// unconfined and passes it compute-keeper's socket instead. Both decide
+/// from records that the job can edit, so refuse a job whose records
+/// disagree, rather than run a DMTCP job unconfined.
+fn agree(criu: bool) -> Result<(), Box<dyn Error>> {
+    if criu == criu::keeper() {
+        Ok(())
+    } else {
+        Err("the job's records disagree on whether it is a CRIU job".into())
+    }
+}
+
 fn run() -> Result<ExitCode, Box<dyn Error>> {
+    // Only compute-keeper uses a CRIU worker's capabilities, which systemd
+    // also hands to the unit's other processes, such as ExecStop.
+    caps::clear()?;
+    criu::claim_keeper()?;
     if let Some(action) = env::var_os("CRTOOLS_SCRIPT_ACTION") {
         return Ok(criu::hook(&action));
     }
     let mut args = env::args_os().skip(1);
     let first = args.next().unwrap_or_default();
-    // Only the drain and a CRIU job's supervisor below it use the
-    // capabilities of a CRIU worker. Nothing else passes them on.
-    if first != "queue-drain" && first != "queue-task" {
-        caps::drop_all()?;
-    }
     if first.is_empty() || first == "--help" || first == "-h" {
         println!("{HELP}");
         return Ok(ExitCode::SUCCESS);
@@ -224,9 +238,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             let criu = separator == "--criu";
             if criu {
                 separator = args.next().ok_or(HELP)?;
-            } else {
-                caps::clear()?;
             }
+            agree(criu)?;
             if separator != "--" || args.len() == 0 {
                 return Err(HELP.into());
             }
@@ -289,14 +302,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             if dir.join("finished").exists() {
                 return Err("job already completed".into());
             }
+            agree(dir.join("criu").exists())?;
             if dir.join("criu").exists() {
                 if dir.join("paired").exists() {
                     snapshot::restore_work(&dir, &root.join("work"))?;
                 }
                 criu_job = Some(None);
             } else {
-                // The drain decides from a file the job can edit.
-                caps::clear()?;
                 let paired = dir.join("paired").exists();
                 // A paired job can still roll back to its last single-process pair.
                 if dir.join(snapshot::MULTIPROCESS).exists()
