@@ -302,12 +302,17 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"kill -0 {secret}")
         worker.fail("pgrep -u tester -f ${counting}")
 
-    with subtest("a CRIU job cannot list the queue or the root directory"):
+    with subtest("a CRIU job can neither list the queue nor write its records"):
         nosy = as_tester(
-            f"compute worker submit --criu -- sh -c '! ls {queue} && ! ls / && touch hidden'"
+            f"compute worker submit --criu -- sh -c '! ls {queue} && ! ls /"
+            " && ! touch ../beside && ! echo x >> ../command && touch hidden'"
         ).strip()
         worker.wait_until_succeeds(f"test -e {queue}/{nosy}/result", timeout=60)
-        worker.succeed(f"grep -qx completed {queue}/{nosy}/result", f"test -e {queue}/{nosy}/work/hidden")
+        worker.succeed(
+            f"grep -qx completed {queue}/{nosy}/result",
+            f"test -e {queue}/{nosy}/work/hidden",
+            f"test ! -e {queue}/{nosy}/beside",
+        )
 
     with subtest("a job's symlinks cannot lead its supervisor out of its directory"):
         worker.succeed(

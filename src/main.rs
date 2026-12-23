@@ -361,6 +361,18 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
         _ => return Err(HELP.into()),
     }
+    if criu_job.is_none() {
+        // DMTCP's coordinator and the job write only their own trees and
+        // the engine's state, never the records of the job's resources and
+        // result. DMTCP reads its parent's /proc entry, which Landlock hides
+        // from a nested domain, so this supervisor enters the job's domain
+        // itself, now that it has restored the job's tree. Landlock confines
+        // only the calling thread.
+        if fs::read_dir("/proc/self/task")?.count() != 1 {
+            return Err("the supervisor must be single-threaded to confine itself".into());
+        }
+        queue::confine(&root, queue::Confined::Checkpointed)?.enter()?;
+    }
     eprintln!("Job directory: {}", dir.display());
     let status = match (criu_job, snapshots) {
         (Some(Some(job)), _) => criu::launch(&dir, job)?,

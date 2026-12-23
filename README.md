@@ -196,14 +196,23 @@ that need the host's network.
 
 Jobs run as the queue's account, which also owns the queue, every other job
 and the job's own cgroup. compute therefore starts each job under a Landlock
-ruleset that allows writes only beneath the job's directory, the worker's
-runtime directory, the service's private `/tmp` and `/var/tmp`, and `/dev`.
-A job cannot change the queue's markers, other jobs, its own limits or the
-`/proc` settings of any other process. It may write its own `/proc`
-entries only because the worker service hides every other process there,
-and the NVIDIA driver needs that to park a CUDA job. Since Linux 6.12 it also cannot signal processes outside the job,
-such as the drain. Landlock blocks reading, executing and listing sibling files, for CRIU jobs too. Plain jobs can write only inside work and home, to their progress file and inside runtime, temporary and device paths. Checkpointed jobs share their own job directory with their checkpoint engine. File metadata may still be visible. Workers need a kernel with Landlock
-enabled, as NixOS kernels are by default. Elsewhere jobs fail to start.
+ruleset that allows writes only inside its work and home trees, to its
+progress file, and inside the worker's runtime directory, the service's
+private `/tmp` and `/var/tmp`, and `/dev`. A checkpointed job also shares
+its log and its engine's state with the engine, which keeps images and the
+supervisor's markers there. Only the supervisor, compute's own code, writes
+the rest of the job's directory, such as the record of the job's command
+and resources, and a DMTCP job's supervisor gives that up before it starts
+the job. A job cannot change the queue's markers, other jobs, its own
+records and limits or the `/proc` settings of processes outside its
+Landlock domain, which a DMTCP job shares with its supervisor. It may write
+`/proc` entries inside that domain only because the worker service hides
+every other process there, and the NVIDIA driver needs that to park a CUDA
+job. Since Linux 6.12 it also cannot signal processes outside the domain,
+such as the drain. Landlock blocks reading, executing and listing sibling
+files, for CRIU jobs too. File metadata may still be visible. Workers need
+a kernel with Landlock enabled, as NixOS kernels are by default. Elsewhere
+jobs fail to start.
 
 A systemd path unit activates the worker when jobs arrive and after boot.
 The default configuration runs one queued CPU job at a time. Checkpointing defaults to once an hour.

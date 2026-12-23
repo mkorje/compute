@@ -36,6 +36,7 @@ let
         "queue": f"{sys.argv[1]}/mode",
         "cgroup": f"/sys/fs/cgroup{cgroup}/memory.max",
         "own job": "../beside",
+        "job record": "../command",
     }
     for name, path in targets.items():
         try:
@@ -390,6 +391,7 @@ pkgs.testers.runNixOSTest {
             "queue protected",
             "cgroup protected",
             "own job protected",
+            "job record protected",
             "drain protected",
             "drain's proc hidden",
             "oom score 1000",
@@ -403,6 +405,21 @@ pkgs.testers.runNixOSTest {
         ])
         worker.succeed(f"grep -qx cached {queue}/{probed}/home/.cache/probe/entry")
         worker.succeed(f"test ! -e {queue}/mode")
+
+    with subtest("a checkpointed job cannot write its records"):
+        probed = as_tester(f"compute worker submit -- ${python} ${probe} {queue}").strip()
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{probed}/result", timeout=60)
+        report = worker.succeed(f"cat {queue}/{probed}/log").splitlines()
+        # Its parent is its supervisor, which shares its domain for DMTCP.
+        for line in [
+            "queue protected",
+            "cgroup protected",
+            "own job protected",
+            "job record protected",
+            "job home writable",
+        ]:
+            t.assertIn(line, report)
+        worker.succeed(f"test ! -e {queue}/{probed}/beside")
 
     with subtest("cancelling stops a checkpointed job and its coordinator"):
         port = "/run/compute/compute-queue/port"

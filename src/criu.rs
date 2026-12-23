@@ -141,7 +141,7 @@ fn ended() -> Result<Option<ExitStatus>> {
 /// CPUs, for the keeper to confine the job like this process.
 fn confinement(dir: &Path) -> Result<(OwnedFd, Option<File>, Vec<u8>)> {
     let job = dir.ancestors().nth(3).ok_or("invalid job directory")?;
-    let ruleset = queue::confine(job, true)?.into_fd();
+    let ruleset = queue::confine(job, queue::Confined::Checkpointed)?.into_fd();
     let cgroup = if env::var_os("COMPUTE_DELEGATED").is_some() {
         let own = fs::read_to_string("/proc/self/cgroup")?;
         let path = own

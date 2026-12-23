@@ -6,12 +6,13 @@
 #include <string.h>
 #include <unistd.h>
 
-// compute-cuda runs confined to the job, whose directory compute passes as
-// XDG_STATE_HOME. Unlike the runtime directory, it survives a reboot.
+// compute passes the job's directory as XDG_STATE_HOME. compute-cuda runs
+// in the job's Landlock domain, which may write the job's home, and unlike
+// the runtime directory, the home survives a reboot.
 static const char *state_path(void) {
     static char path[4096];
     const char *dir = getenv("XDG_STATE_HOME");
-    snprintf(path, sizeof path, "%s/parked-pid", dir ? dir : ".");
+    snprintf(path, sizeof path, "%s/home/parked-pid", dir ? dir : ".");
     return path;
 }
 #define STATE state_path()

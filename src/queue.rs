@@ -823,21 +823,39 @@ fn note(dir: &Path, message: &str) {
     }
 }
 
-/// Confine a job's writes to its own directory, its unit's runtime directory,
+/// Whose writes a job's Landlock ruleset confines.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Confined {
+    /// A job without checkpoints.
+    Plain,
+    /// A checkpointed job's own processes, with the engine that saves and
+    /// restores them, and a DMTCP job's supervisor once it starts them.
+    Checkpointed,
+    /// The supervisor of a checkpointed job, which manages its directory.
+    Supervisor,
+}
+
+/// Confine writes to the job's own trees, its unit's runtime directory,
 /// temporary files and devices. The queue, its markers, other jobs, the
-/// job's own cgroup limits and every process's /proc entries stay out of
-/// reach.
+/// job's own records and cgroup limits, and other processes' /proc entries
+/// stay out of reach. Only a checkpointed job's supervisor, which is
+/// compute's own code, may write the rest of the job's directory, and a
+/// DMTCP job's supervisor only until it starts the job.
 /// The Landlock ruleset for the job in DIR.
-pub fn confine(dir: &Path, checkpointed: bool) -> io::Result<crate::landlock::Sandbox> {
+pub fn confine(dir: &Path, who: Confined) -> io::Result<crate::landlock::Sandbox> {
     let runtime = crate::shutdown::runtime();
     let work = dir.join("work");
     let home = dir.join("home");
     let report = dir.join(PROGRESS);
+    let state = dir.join("compute");
+    let log = dir.join("log");
     let mut writable = vec![Path::new("/dev")];
-    if checkpointed {
-        writable.push(dir);
-    } else {
-        writable.extend([&*work, &home, &report]);
+    match who {
+        Confined::Supervisor => writable.push(dir),
+        Confined::Plain => writable.extend([&*work, &home, &report]),
+        // The engine keeps its images in its state, and a restore reopens
+        // the job's log by name.
+        Confined::Checkpointed => writable.extend([&*work, &home, &report, &state, &log]),
     }
     let queue = dir.parent().unwrap().canonicalize()?;
     for tmp in [Path::new("/tmp"), Path::new("/var/tmp")] {
@@ -1047,12 +1065,10 @@ fn prepare(
     if let Some(index) = meta.index {
         command.env("COMPUTE_ARRAY_INDEX", index.to_string());
     }
-    // A plain job can write only this file outside its trees. Landlock needs
-    // it to exist, and only the drain can replace it.
+    // A job can write only this file and its log outside its trees.
+    // Landlock needs it to exist, and only the drain can replace it.
     let report = dir.join(PROGRESS);
-    if interval == 0 {
-        open_job_file(&report, OpenOptions::new().create(true).append(true))?;
-    }
+    open_job_file(&report, OpenOptions::new().create(true).append(true))?;
     command.env("COMPUTE_PROGRESS", &report);
     request.apply(&mut command, cores)?;
     let budget = crate::resources::Budget::attach(&mut command, request.memory, request.cpus)?;
@@ -1078,10 +1094,18 @@ fn prepare(
         // SAFETY: enter only makes system calls.
         unsafe { command.pre_exec(move || namespaces.enter()) };
     }
-    // A CRIU job's supervisor gets a domain of its own, so the job's
-    // symlinks cannot lead it outside the job's directory. Registered last,
-    // so that Budget has already moved the job into its cgroup.
-    let sandbox = confine(dir, interval != 0)?;
+    // A checkpointed job's supervisor confines the job further. A CRIU
+    // job's supervisor gets a domain of its own, so the job's symlinks
+    // cannot lead it outside the job's directory. Registered last, so that
+    // Budget has already moved the job into its cgroup.
+    let sandbox = confine(
+        dir,
+        if interval == 0 {
+            Confined::Plain
+        } else {
+            Confined::Supervisor
+        },
+    )?;
     // SAFETY: enter only makes system calls.
     unsafe { command.pre_exec(move || sandbox.enter()) };
     let log = open_job_file(

@@ -141,7 +141,7 @@ pkgs.testers.runNixOSTest {
           t.assertIn("gpu_pct=98.0", user("mode"))
           worker.succeed("touch /run/video")
           wait("grep -q 'reason=external-video' /run/compute-pressure/state")
-          wait(f"test -e {job}/parked-pid")
+          wait(f"test -e {job}/home/parked-pid")
           before = progress()
           t.assertIn("external_video_pct=85.0", user("mode"))
           t.assertIn("paused", user(f"inspect {job_id}"))
@@ -166,7 +166,7 @@ pkgs.testers.runNixOSTest {
             ''
           else
             ''
-              worker.succeed(f"test $(cat {job}/parked-pid) = {pid}")
+              worker.succeed(f"test $(cat {job}/home/parked-pid) = {pid}")
             ''
         }
         # Clear the foreground condition and verify automatic resume first.
@@ -198,9 +198,9 @@ pkgs.testers.runNixOSTest {
           user("pause --gpu")
           wait(f"grep -q 'GPU state stays on the device: needs 64.0 GiB of host RAM' {job}/log")
           t.assertIn("GPU state on the device", user(f"status {job_id}"))
-          worker.fail(f"test -e {job}/parked-pid")
+          worker.fail(f"test -e {job}/home/parked-pid")
           worker.succeed(f"echo '{pid}, 100' > {apps}")
-          wait(f"test -e {job}/parked-pid")
+          wait(f"test -e {job}/home/parked-pid")
           worker.fail(f"test -e {job}/gpu_held")
           before = progress()
           user("resume")
@@ -232,7 +232,7 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"grep -qx {pid} {task}/current/cuda", f"test -d {task}/current/work")
         wait(f"grep -qx completed {job}/result")
         t.assertEqual(progress(), list(range(1, 301)))
-        worker.fail(f"test -e {job}/parked-pid")
+        worker.fail(f"test -e {job}/home/parked-pid")
 
     ${lib.optionalString (!hardware) ''
       with subtest("a plain GPU job parks only once host memory can take its state"):
@@ -245,21 +245,21 @@ pkgs.testers.runNixOSTest {
           user("pause --gpu")
           wait(f"grep -q 'GPU state stays on the device' {plain}/log")
           t.assertIn("GPU state on the device", user(f"status {plain_id}"))
-          worker.fail(f"test -e {plain}/parked-pid")
+          worker.fail(f"test -e {plain}/home/parked-pid")
           worker.succeed(f"echo \"$(head -n 1 {procs}), 100\" > {apps}")
-          wait(f"test -e {plain}/parked-pid")
+          wait(f"test -e {plain}/home/parked-pid")
 
       with subtest("parked GPU state waits for VRAM and retries a driver that runs out"):
           # 600 MiB free leaves 88 MiB beyond the 512 MiB reserve, short of 100 MiB.
           worker.succeed(f"echo 600 > {free}")
           user("resume")
           wait(f"runuser -u tester -- compute worker status {plain_id} | grep -q 'GPU state in host memory (needs 0.1 GiB of VRAM'")
-          worker.succeed(f"test -e {plain}/parked-pid")
+          worker.succeed(f"test -e {plain}/home/parked-pid")
           worker.succeed("touch /etc/compute-test-oom", f"rm {free}")
           wait(f"grep -q CUDA_ERROR_OUT_OF_MEMORY {plain}/gpu_wait")
-          worker.succeed(f"test -e {plain}/parked-pid", "rm /etc/compute-test-oom")
+          worker.succeed(f"test -e {plain}/home/parked-pid", "rm /etc/compute-test-oom")
           wait(f"grep -qx completed {plain}/result")
-          worker.fail(f"test -e {plain}/parked-pid")
+          worker.fail(f"test -e {plain}/home/parked-pid")
           worker.fail(f"test -e {plain}/gpu_wait")
 
       with subtest("a job waiting for VRAM can be cancelled"):
@@ -269,7 +269,7 @@ pkgs.testers.runNixOSTest {
           worker.succeed(f"echo \"$(head -n 1 {procs}), 100\" > {apps}")
           wait(f"grep -qx {100 * mib} {second}/vram_bytes")
           user("pause --gpu")
-          wait(f"test -e {second}/parked-pid")
+          wait(f"test -e {second}/home/parked-pid")
           worker.succeed(f"echo 600 > {free}")
           user("resume")
           wait(f"test -e {second}/gpu_wait")

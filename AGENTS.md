@@ -42,10 +42,16 @@ practical and ordinary commands such as `compute status` over SSH.
   such as DMTCP's image compressors. Jobs can plant symlinks in their own directory, so open
   job files with open_job_file and replace them with publish. sshd reads
   only the module's keys for the dedicated accounts.
-- src/landlock.rs confines each queued job's writes to its job directory,
-  the runtime directory, temporary directories and /dev, and scopes its
-  signals and abstract sockets. The drain enters the ruleset last before
-  exec, after the cgroup move, and picks a CRIU job's PID range first.
+- src/landlock.rs confines each queued job's writes to its work, home and
+  progress file, the runtime directory, temporary directories and /dev,
+  and scopes its signals and abstract sockets. The drain enters the
+  ruleset last before exec, after the cgroup move, and picks a CRIU job's
+  PID range first. A checkpointed job's supervisor may write the whole job
+  directory. The job and its engine get a domain that adds only the log
+  and the engine's state, so the job cannot rewrite its command. DMTCP
+  reads its parent's /proc entry, which Landlock hides from a nested
+  domain, so a DMTCP job's supervisor enters the job's domain itself once
+  it has restored the job's tree. A CRIU job's warden enters it too.
   libcuda names its threads through /proc, and the CUDA checkpoint API
   finds a process by those threads, so a job may write existing /proc
   files, but only where /proc hides processes it cannot trace, as with
