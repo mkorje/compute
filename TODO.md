@@ -432,3 +432,17 @@ Keep special cases in small extensions where possible.
 - [ ] FFmpeg segmentation, recovery from the last complete segment, distributed encoding when appropriate, concatenation and validation.
 - [ ] Discover native model checkpoints, resume training and report metrics with GPU memory admission.
 - [ ] Generate 300 independent jobs with `compute sweep --param n=1,2,3 --param seed=1-100 -- ./simulation`.
+
+## Automatic worker storage and workspace isolation
+
+Track each step here alongside its implementation and regression coverage.
+Keep old queues recoverable and leave quota provisioning explicit.
+
+- [ ] 1. Restrict reads across jobs and protect worker state. Test sibling reads, symlinks, configured inputs and checkpoint recovery.
+- [ ] 2. Probe native Btrfs create, snapshot and cleanup as the worker. Fall back to reflinks or checked copies automatically. Keep explicit overrides.
+- [ ] 3. Allocate native workspaces for every new worker job, including plain and GPU commands. Exercise cleanup.
+- [ ] 4. Pair CRIU and GPU process images with a consistent work tree, including rollback across reboots.
+- [ ] 5. Manage checkpoint space automatically. Protect the last good pair and reclaim obsolete generations.
+- [ ] 6. Preserve pristine inputs and support clean retries without uploading them again.
+- [ ] 7. Collect running results from a stable read-only snapshot and clean up after failed transfers.
+- [ ] 8. Fork jobs from shared inputs with independent writable workspaces and scheduler IDs.
