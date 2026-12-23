@@ -573,6 +573,39 @@ fn exit_code(dir: &Path) -> i32 {
 /// record with JSON. A single job prints only its JSON record, if asked.
 /// Returns the first nonzero exit status of the reported jobs, in the order
 /// given, or zero.
+#[repr(C)]
+struct PollFd {
+    fd: std::ffi::c_int,
+    events: std::ffi::c_short,
+    revents: std::ffi::c_short,
+}
+
+unsafe extern "C" {
+    fn poll(
+        fds: *mut PollFd,
+        count: std::ffi::c_ulong,
+        timeout: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+/// The exit status of a command whose reader went away, as after SIGPIPE.
+pub const READER_GONE: i32 = 141;
+
+/// Whether nobody can read standard output any more. sshd closes its end
+/// of a command's pipes when the client's channel closes, so a remote
+/// command that writes nothing for a while can still notice and exit.
+pub fn reader_gone() -> bool {
+    const POLLERR: std::ffi::c_short = 0x8;
+    const POLLHUP: std::ffi::c_short = 0x10;
+    let mut out = PollFd {
+        fd: 1,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd and a zero timeout.
+    unsafe { poll(&mut out, 1, 0) == 1 && out.revents & (POLLERR | POLLHUP) != 0 }
+}
+
 pub fn wait(ids: &[&str], any: bool, json: bool) -> Result<i32> {
     let root = queue::root();
     for id in ids {
@@ -599,6 +632,9 @@ pub fn wait(ids: &[&str], any: bool, json: bool) -> Result<i32> {
         }
         if waiting.is_empty() || (any && !reported.is_empty()) {
             break;
+        }
+        if reader_gone() {
+            return Ok(READER_GONE);
         }
         thread::sleep(Duration::from_millis(250));
     }
@@ -641,6 +677,9 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
                 }
                 if !d.exists() {
                     return Err("job removed".into());
+                }
+                if reader_gone() {
+                    std::process::exit(READER_GONE);
                 }
                 thread::sleep(Duration::from_millis(200));
             }

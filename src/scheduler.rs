@@ -687,6 +687,9 @@ pub fn route(
             // The assignment is durable before the worker receives the command.
             // A follower started at submission may arrive in that window.
             if action == "follow" && read(&dir, "progress").is_empty() {
+                if crate::jobs::reader_gone() {
+                    std::process::exit(crate::jobs::READER_GONE);
+                }
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
@@ -701,10 +704,29 @@ pub fn route(
                 std::io::stdout().write_all(&output.stdout)?;
                 return Ok(true);
             }
+            if action == "follow" {
+                // An idle SSH client never notices that its own reader went
+                // away, so end it here and the worker's follower ends too.
+                let mut child = command.spawn()?;
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        std::process::exit(status.code().unwrap_or(1));
+                    }
+                    if crate::jobs::reader_gone() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        std::process::exit(crate::jobs::READER_GONE);
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
             return Err(command.exec().into());
         }
         if action != "follow" {
             return Ok(false);
+        }
+        if crate::jobs::reader_gone() {
+            std::process::exit(crate::jobs::READER_GONE);
         }
         std::thread::sleep(Duration::from_millis(250));
     }

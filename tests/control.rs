@@ -443,6 +443,32 @@ fn further_jobs_start_only_beside_other_work() {
 }
 
 #[test]
+fn waits_and_followers_end_when_their_reader_goes() {
+    let q = Queue::new("reader");
+    // Nothing drains the queue, so the job never ends.
+    let (id, _) = q.submit(&["--no-checkpoint", "--", "true"]);
+    for args in [&["wait", &id][..], &["logs", "-f", &id]] {
+        let mut child = q.compute(args).stdout(Stdio::piped()).spawn().unwrap();
+        sleep(Duration::from_millis(600));
+        assert!(child.try_wait().unwrap().is_none(), "{args:?}");
+        // As sshd does once the client's channel closes.
+        drop(child.stdout.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("{args:?} kept waiting without a reader");
+            }
+            sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status.code(), Some(141), "{args:?}");
+    }
+}
+
+#[test]
 fn one_wait_follows_several_jobs() {
     let q = Queue::new("waits");
     let (ok, _) = q.submit(&["--no-checkpoint", "--", "true"]);

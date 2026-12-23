@@ -394,6 +394,10 @@ prints `ID RESULT` as each job finishes, or with `--json` one record per
 line, and returns once all have finished. `--any` returns after the first,
 reporting every job finished by then. Either way the status is the first
 nonzero exit code among the reported jobs, in the order given, or 0.
+A driver may stop a wait at any time and start another, since a finished
+job is reported again. The command on the scheduler, and a `logs -f` on
+the worker, ends within a second of its client disconnecting, even
+through a shared SSH connection, rather than when the next job ends.
 
 A failure before the job runs, such as a cgroup or sandbox error, does not
 use a retry. The worker tries again after 2 and 10 seconds, and status

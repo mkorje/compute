@@ -453,6 +453,27 @@ pkgs.testers.runNixOSTest {
         worker2.succeed(f"test {queue}/{later}/started -nt {queue}/{big}/started")
         worker1.succeed(f"test ! -e {central}/{big}/held_since")
 
+    with subtest("a remote wait or follower ends once its client goes"):
+        hold = "sh -c 'while ! test -e finish; do sleep 1; done'"
+        job = alice(f"compute submit --host worker2 --cpus 1 --memory 32M --no-checkpoint -- {hold}").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/{job}/started", timeout=45)
+        # A shared connection keeps the channel's files open in its master.
+        mux = "-o ControlPath=/tmp/compute-mux"
+        alice(f"ssh {mux} -o ControlMaster=yes -o ControlPersist=yes -fN worker1")
+        for options in ["", mux]:
+            for verb in ["wait", "follow"]:
+                remote = f"ssh {options} worker1 compute scheduler {verb} {job}"
+                waiter = alice(f"{remote} > /dev/null 2>&1 & echo $!").strip()
+                pattern = shlex.quote(f"[s]cheduler {verb} {job}")
+                worker1.wait_until_succeeds(f"pgrep -f {pattern}", timeout=30)
+                client.succeed(f"kill {waiter}")
+                worker1.wait_until_fails(f"pgrep -f {pattern}", timeout=15)
+                # A follower on the scheduler also follows on the worker.
+                worker2.wait_until_fails(f"pgrep -f '[w]orker-control {job}'", timeout=15)
+        alice(f"ssh {mux} -O exit worker1")
+        worker2.succeed(f"touch {queue}/{job}/work/finish")
+        alice(f"compute wait {job}")
+
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute submit --host worker1 --no-checkpoint -- sleep 600").strip()
         worker1.wait_until_succeeds(f"test -e {queue}/{busy}/started", timeout=60)
