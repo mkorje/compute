@@ -90,13 +90,14 @@ and PID namespace, where Yama applies in the same way.
 compute now follows this route for jobs submitted with `--criu` to a
 worker with `services.compute.worker.criu.enable`. Run the `compute` arm to drive
 the real queue with the counter, through a periodic checkpoint, a kill and
-a restore. Grant the same capabilities as for the `criu` arm:
+a restore. Grant the capabilities of the `criu` arm, and the two that
+compute-keeper uses to continue the job's clocks:
 
 ```sh
+caps="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE CAP_SYS_ADMIN CAP_SYS_TIME"
 sudo systemd-run --uid="$USER" --pipe --wait --collect --same-dir \
   -p NoNewPrivileges=yes \
-  -p AmbientCapabilities="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE" \
-  -p CapabilityBoundingSet="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE" \
+  -p AmbientCapabilities="$caps" -p CapabilityBoundingSet="$caps" \
   "$PWD/result-cuda/bin/cuda-experiment" 100 criu compute
 ```
 

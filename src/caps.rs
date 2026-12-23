@@ -1,10 +1,11 @@
 //! Give up a CRIU worker's capabilities.
 //!
-//! systemd grants a CRIU worker CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE as
-//! ambient capabilities, which it also places in the inheritable set, and
-//! hands them to every process of the unit. Only compute-keeper, its wardens
-//! and the CRIU dumps and restores they run keep any. compute clears them
-//! all at startup.
+//! systemd grants a CRIU worker CAP_CHECKPOINT_RESTORE, CAP_SYS_PTRACE,
+//! CAP_SYS_ADMIN and CAP_SYS_TIME as ambient capabilities, which it also
+//! places in the inheritable set, and hands them to every process of the
+//! unit. Only compute-keeper, its wardens and the CRIU dumps and restores
+//! they run keep any, and only the keeper keeps the last two. compute
+//! clears them all at startup.
 use std::ffi::{c_int, c_ulong};
 use std::fs;
 use std::io;
@@ -34,6 +35,10 @@ const PR_CAP_AMBIENT_LOWER: c_ulong = 3;
 const PR_CAP_AMBIENT_CLEAR_ALL: c_ulong = 4;
 const VERSION_3: u32 = 0x2008_0522;
 pub const CAP_SYS_PTRACE: c_ulong = 19;
+#[allow(dead_code)]
+pub const CAP_SYS_ADMIN: c_ulong = 21;
+#[allow(dead_code)]
+pub const CAP_SYS_TIME: c_ulong = 25;
 
 fn check(result: c_int) -> io::Result<()> {
     if result == 0 {

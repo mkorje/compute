@@ -26,12 +26,11 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Decide whether compute-keeper may hold CAP_SYS_ADMIN and CAP_SYS_TIME so that restored CRIU jobs keep their clocks | §7 |
-| 2 | Return a worker that compute woke to sleep, unless someone used it | §6 |
-| 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 4 | Arrays and dependencies | §4 |
-| 5 | Avoid repeated input transfers | §5, storage step 9 |
-| 6 | Preflight checkpoints and keep several generations | §7 |
+| 1 | Return a worker that compute woke to sleep, unless someone used it | §6 |
+| 2 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
+| 3 | Arrays and dependencies | §4 |
+| 4 | Avoid repeated input transfers | §5, storage step 9 |
+| 5 | Preflight checkpoints and keep several generations | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
 between them. The scheduler withdraws unstarted jobs and the worker now
@@ -308,17 +307,14 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [x] Pair DMTCP images with optional working-tree reflinks.
 - [x] Continue a restored DMTCP job's monotonic and boot clocks from its
   last image in user and time namespaces.
-- [ ] Do the same for CRIU jobs, which keep the host's clocks. On
-  2026-12-23 a CRIU VM test job saved at an uptime of 84 seconds and
-  restored after a crash at 6 seconds sat in its 0.1-second sleep for
-  about 78 seconds, until the host's uptime caught up. On a worker up for
-  weeks that would be weeks. Unprivileged CRIU skips the time namespace it
-  would otherwise restore into. The drain could make one before a
-  restore, so that CRIU, its later dumps and the job share it, but
-  creating it needs CAP_SYS_ADMIN and setting its offsets CAP_SYS_TIME,
-  both in the host's user namespace. The owner has to decide whether CRIU
-  workers may hold them. compute-keeper would hold them alone and use them
-  only in the warden that restores a job.
+- [x] Do the same for CRIU jobs. On 2026-12-23 a CRIU VM test job saved
+  at an uptime of 84 seconds and restored after a crash at 6 seconds sat
+  in its 0.1-second sleep for about 78 seconds, until the host's uptime
+  caught up. Unprivileged CRIU skips the time namespace it would otherwise
+  restore into. The warden now records the job's clocks before each dump,
+  and compute-keeper, which alone holds CAP_SYS_ADMIN and CAP_SYS_TIME,
+  starts a restore's warden in a time namespace that continues them, so
+  that CRIU, later dumps and the job share it.
 - [x] Detect a DMTCP checkpoint with more than one process, refuse checkpoint
   requests without waiting and explain the failure in the job log.
 - [x] Restore multi-process DMTCP jobs. The hook puts each checkpoint's

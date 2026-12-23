@@ -217,14 +217,17 @@ a process dies while writing its image, as on a full disk, compute ends the
 whole job, which resumes from its last complete checkpoint. A job that
 started under a version of compute from before this restores only while
 it has a single process.
-A restored DMTCP job's monotonic and boot clocks continue from its last
+A restored job's monotonic and boot clocks continue from its last
 checkpoint, as if no time had passed. A sleep or timeout that it was in
 resumes where it stopped, even though the host's clocks restart at boot.
-The worker runs the restored job in its own user and time namespaces for
-this. The job keeps its user and group IDs, but files owned by other
-users, such as root, appear to belong to `nobody`. Wall-clock time follows
-the host. CRIU jobs keep the host's clocks, so after a reboot a sleep that
-one was in can last until the host's uptime passes the job's old one.
+The worker runs the restored job in a time namespace for this. For DMTCP
+jobs it creates one inside a user namespace of the job's own. The job
+keeps its user and group IDs, but files owned by other users, such as
+root, appear to belong to `nobody`. A CRIU worker's compute-keeper uses
+CAP_SYS_ADMIN and CAP_SYS_TIME to create one without. Wall-clock time
+follows the host. Images from before clocks were recorded restore with the
+host's clocks, so a sleep that the job was in can last until the host's
+uptime passes the job's old one.
 `--no-checkpoint` runs without DMTCP and marks interrupted commands instead
 of replaying them. If SSH disconnects before an ID comes back, check status
 before resubmitting. Keep completed directories or configure retention below.
@@ -736,10 +739,12 @@ the warden, which holds capabilities that the job lacks.
 Restores run without CAP_SYS_PTRACE. A job can edit its own records, so the
 warden dumps only its own child, and the drain refuses a job whose records
 disagree on whether it uses CRIU. CRIU restores the capabilities recorded
-in an image, so the keeper kills any restored process that holds one. A
-bug in the keeper, the warden or CRIU's dump could still expose
-CAP_SYS_PTRACE to a hostile job. As with the rest of the queue, run only
-trusted commands. experiments/cuda records the reasoning.
+in an image, so the keeper kills any restored process that holds one. The
+keeper also holds CAP_SYS_ADMIN and CAP_SYS_TIME, which it uses only to
+start a restore's warden in a time namespace, and which wardens drop. A
+bug in the warden or CRIU's dump could still expose CAP_SYS_PTRACE to a
+hostile job, and a bug in the keeper all four. As with the rest of the
+queue, run only trusted commands. experiments/cuda records the reasoning.
 
 - compute starts a CRIU job in its own session. Processes that leave the
   job's process tree are not saved.

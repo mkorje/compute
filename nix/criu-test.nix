@@ -57,6 +57,8 @@ pkgs.testers.runNixOSTest {
     none = ["0000000000000000"]
     # CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE
     criu_caps = ["0000010000080000"]
+    # Those, CAP_SYS_ADMIN and CAP_SYS_TIME
+    keeper_caps = ["0000010002280000"]
 
 
     def as_tester(command):
@@ -96,6 +98,17 @@ pkgs.testers.runNixOSTest {
             " && test \"$parent\" = \"$(pgrep -u tester -f 'compute-keeper(-wrapped)? --warden')\""
         )
         t.assertEqual(caps(pid), none)
+        t.assertEqual(caps(keeper("warden")), criu_caps)
+
+
+    def clocks(process):
+        # The offsets of its time namespace, in seconds.
+        return {
+            name: int(seconds)
+            for name, seconds, _ in map(
+                str.split, worker.succeed(f"cat /proc/{process}/timens_offsets").splitlines()
+            )
+        }
 
 
     def only_keepers_hold_capabilities():
@@ -139,7 +152,7 @@ pkgs.testers.runNixOSTest {
         drain = worker.succeed("systemctl show -P MainPID compute-queue.service").strip()
         t.assertEqual(caps(drain), none)
         t.assertEqual(caps(worker.succeed(f"cat {runtime}/criu").strip()), none)
-        t.assertEqual(caps(keeper()), criu_caps)
+        t.assertEqual(caps(keeper()), keeper_caps)
         t.assertEqual(parent(keeper()), drain)
         # The warden runs the job's dumps inside its sandbox.
         warden = keeper("warden")
@@ -167,12 +180,24 @@ pkgs.testers.runNixOSTest {
         current = wait_for_numbers(len(saved) + 20)
         t.assertEqual(current, list(range(len(current))))
 
-    with subtest("power loss resumes from the last periodic checkpoint"):
+    with subtest("power loss resumes from the last periodic checkpoint, with the job's clocks"):
+        # Lose enough uptime that a sleep spanning the restore would stand out.
+        worker.wait_until_succeeds("awk '{exit $1 < 60}' /proc/uptime", timeout=90)
         worker.crash()
         worker.start()
         worker.wait_for_unit("compute-queue.service")
         adopted()
-        after = wait_for_numbers(len(current) + 20)
+        # The job's clocks continue from its last image, far ahead of the
+        # new boot's, so its sleeps end on time.
+        saved = int(worker.succeed(f"head -1 {task}/current/clock | cut -d' ' -f2"))
+        offsets = clocks(pid)
+        uptime = float(worker.succeed("cut -d' ' -f1 /proc/uptime"))
+        t.assertGreater(offsets["monotonic"], 30)
+        t.assertGreater(offsets["boottime"], 30)
+        t.assertGreaterEqual(uptime + offsets["monotonic"] + 1, saved)
+        # Twenty numbers take seconds, not the uptime that the crash lost.
+        wait(f"test $(wc -l < {output}) -ge {len(current) + 20}", timeout=20)
+        after = numbers()
         t.assertEqual(after, list(range(len(after))))
 
     with subtest("a planned shutdown saves the job"):

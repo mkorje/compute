@@ -13,7 +13,7 @@ use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString, c_int};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::symlink;
@@ -221,16 +221,39 @@ pub fn resume(dir: &Path) -> Result<ExitStatus> {
     let mut files = vec![ruleset.as_fd()];
     files.extend(cgroup.as_ref().map(AsFd::as_fd));
     let pid_text = pid.to_string();
+    // The warden recorded the job's clocks before the dump. The job can
+    // rewrite the record, so the keeper checks it.
+    let mut record = Vec::new();
+    let opened = queue::open_job_file(
+        &image.join(crate::clock::RECORD),
+        fs::OpenOptions::new().read(true),
+    );
+    match opened.and_then(|file| file.take(256).read_to_end(&mut record)) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            eprintln!("compute: the image has no clock record, so the job keeps the host's clocks");
+        }
+        Err(err) => {
+            record.clear();
+            eprintln!("compute: cannot read the job's clocks, so it keeps the host's: {err}");
+        }
+    }
     // The keeper checks that the job's recorded PID names the restored job.
-    let reply = ask(
+    let mut reply = ask(
         &[
             b"restore",
             image.as_os_str().as_bytes(),
             pid_text.as_bytes(),
             &cpus,
+            &record,
         ],
         &files,
     )?;
+    if reply.len() == 4
+        && let Some(note) = reply.pop()
+    {
+        eprintln!("compute: {}", String::from_utf8_lossy(&note));
+    }
     let (status, stderr) = ran(&reply)?;
     explain(status, &stderr, &image, "restore")?;
     let tree = job_tree()?;

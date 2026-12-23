@@ -95,7 +95,9 @@ in
     worker.criu.enable = lib.mkEnableOption ''
       CRIU checkpoints for queued jobs submitted with --criu, which also keep
       CUDA state. The queue service receives CAP_CHECKPOINT_RESTORE and
-      CAP_SYS_PTRACE, which only compute-keeper and the CRIU it runs hold
+      CAP_SYS_PTRACE, which only compute-keeper and the CRIU it runs hold,
+      and CAP_SYS_ADMIN and CAP_SYS_TIME, which only compute-keeper holds
+      to continue a restored job's clocks
     '';
     worker.automatic = {
       enable = lib.mkEnableOption "pausing background jobs during foreground contention";
@@ -541,15 +543,20 @@ in
                   ++ lib.optional cfg.worker.criu.enable "COMPUTE_STOP_TIMEOUT=540";
               }
               // lib.optionalAttrs cfg.worker.criu.enable {
-                # compute-keeper passes these to CRIU alone. Without
+                # compute-keeper passes the first two to CRIU alone. Without
                 # CAP_SYS_PTRACE, Yama lets CRIU dump only its own descendants.
+                # It uses the others to give a restored job a time namespace.
                 AmbientCapabilities = [
                   "CAP_CHECKPOINT_RESTORE"
                   "CAP_SYS_PTRACE"
+                  "CAP_SYS_ADMIN"
+                  "CAP_SYS_TIME"
                 ];
                 CapabilityBoundingSet = [
                   "CAP_CHECKPOINT_RESTORE"
                   "CAP_SYS_PTRACE"
+                  "CAP_SYS_ADMIN"
+                  "CAP_SYS_TIME"
                 ];
                 TimeoutStopSec = 600;
               }

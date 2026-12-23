@@ -1,13 +1,17 @@
-//! Continue a restored DMTCP job's clocks from its last checkpoint.
+//! Continue a restored job's clocks from its last checkpoint.
 //!
 //! An image holds absolute CLOCK_MONOTONIC deadlines, such as an interrupted
 //! sleep's, but the clock restarts near zero at boot. A job restored after a
-//! reboot would wait until the host caught up with its old uptime. The hook
-//! records the job's monotonic and boot clocks before it writes each image.
-//! The drain restores the job in its own user and time namespaces, offset so
-//! that both clocks continue from that record, as CRIU does for jobs that
-//! already have a time namespace. Downtime passes like a suspend that the
-//! job never sees, while CLOCK_REALTIME still follows the host.
+//! reboot would wait until the host caught up with its old uptime. The job's
+//! monotonic and boot clocks are recorded before each image: by the hook for
+//! DMTCP and by compute-keeper's warden for CRIU. The job is restored in a
+//! time namespace offset so that both clocks continue from that record, as
+//! CRIU does for jobs that already have one. The drain creates a DMTCP
+//! job's inside a user namespace of its own. compute-keeper creates a CRIU
+//! job's, which needs CAP_SYS_ADMIN and CAP_SYS_TIME, since CRIU's
+//! capabilities would not reach into a user namespace. Downtime passes like
+//! a suspend that the job never sees, while CLOCK_REALTIME still follows
+//! the host.
 use std::ffi::{CStr, c_char, c_int, c_long, c_void};
 use std::fmt::Write;
 use std::io;
@@ -38,7 +42,7 @@ const NANOS: i128 = 1_000_000_000;
 // The kernel keeps a namespace's clocks below half of KTIME_MAX.
 const LIMIT: i128 = (i64::MAX as i128 / NANOS / 2) * NANOS;
 
-/// The hook's record in the task directory.
+/// The record's name, in a DMTCP job's task directory or a CRIU image.
 pub const RECORD: &str = "clock";
 
 const CLOCKS: [(&str, c_int); 2] = [("monotonic", CLOCK_MONOTONIC), ("boottime", CLOCK_BOOTTIME)];
@@ -79,6 +83,40 @@ fn parse(record: &[u8]) -> Option<[i128; 2]> {
     lines.next().is_none().then_some(values)
 }
 
+/// The clocks now, as a record. Used by compute-keeper.
+#[allow(dead_code)]
+pub fn record() -> io::Result<String> {
+    let mut text = String::new();
+    for (name, clock) in CLOCKS {
+        let now = now(clock)?;
+        let _ = writeln!(text, "{name} {} {}", now / NANOS, now % NANOS);
+    }
+    Ok(text)
+}
+
+/// Offsets that continue the clocks of RECORD from now, in timens_offsets
+/// format, or None for a record that the kernel would refuse.
+pub fn continuing(record: &[u8]) -> io::Result<Option<String>> {
+    let Some(saved) = parse(record) else {
+        return Ok(None);
+    };
+    let host = [now(CLOCKS[0].1)?, now(CLOCKS[1].1)?];
+    Ok(Some(offsets(saved, host)))
+}
+
+/// Give the programs that this process runs a time namespace with OFFSETS
+/// from continuing. The process itself keeps its clocks until it executes
+/// one. It needs CAP_SYS_ADMIN and CAP_SYS_TIME, and neither allocates nor
+/// takes locks. Used by compute-keeper.
+#[allow(dead_code)]
+pub fn enter_offset(offsets: &str) -> io::Result<()> {
+    // SAFETY: unshare takes only flags.
+    if unsafe { unshare(CLONE_NEWTIME) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    write_file(c"/proc/self/timens_offsets", offsets.as_bytes())
+}
+
 /// Offsets that move the host's clocks to SAVED, in timens_offsets format.
 fn offsets(saved: [i128; 2], host: [i128; 2]) -> String {
     let mut text = String::new();
@@ -105,16 +143,15 @@ impl Namespaces {
     /// Namespaces whose clocks continue from RECORD, or None for a record
     /// that the kernel would refuse.
     pub fn continuing(record: &[u8]) -> io::Result<Option<Self>> {
-        let Some(saved) = parse(record) else {
+        let Some(offsets) = continuing(record)? else {
             return Ok(None);
         };
-        let host = [now(CLOCKS[0].1)?, now(CLOCKS[1].1)?];
         // SAFETY: neither call can fail.
         let (uid, gid) = unsafe { (getuid(), getgid()) };
         Ok(Some(Self {
             uid_map: format!("{uid} {uid} 1\n"),
             gid_map: format!("{gid} {gid} 1\n"),
-            offsets: offsets(saved, host),
+            offsets,
         }))
     }
 
@@ -185,6 +222,16 @@ mod tests {
         ] {
             assert_eq!(parse(bad), None, "{}", String::from_utf8_lossy(bad));
         }
+    }
+
+    #[test]
+    fn records_parse() {
+        let record = record().unwrap();
+        let [monotonic, boottime] = parse(record.as_bytes()).unwrap();
+        assert!(monotonic <= boottime);
+        let offsets = continuing(record.as_bytes()).unwrap().unwrap();
+        // Read moments later, so the host is barely ahead.
+        assert!(offsets.starts_with("monotonic -1 ") || offsets.starts_with("monotonic 0 "));
     }
 
     #[test]

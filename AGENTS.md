@@ -62,14 +62,16 @@ practical and ordinary commands such as `compute status` over SSH.
   An image keeps absolute monotonic deadlines, but the clock restarts at
   boot. src/hook.c records the job's clocks before each image, and
   src/clock.rs restores it in user and time namespaces that continue them.
-  The drain sets the offsets before Landlock hides /proc. CRIU jobs keep
-  the host's clocks.
+  The drain sets the offsets before Landlock hides /proc. For CRIU jobs,
+  compute-keeper's warden records the clocks before each dump, and the
+  keeper starts a restore's warden in a time namespace that continues
+  them. That takes CAP_SYS_ADMIN and CAP_SYS_TIME, which wardens drop.
   DMTCP can acknowledge a checkpoint before the writer finishes. Wait for
   publication. It refuses requests during a periodic checkpoint, so retry.
 - src/criu.rs checkpoints queued jobs submitted with --criu, and src/cuda.c
   moves CUDA state around each dump. The queue service then holds
-  CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE, but only
-  src/bin/compute-keeper.rs keeps them. It starts the drain as its parent
+  CAP_CHECKPOINT_RESTORE, CAP_SYS_PTRACE, CAP_SYS_ADMIN and CAP_SYS_TIME,
+  but only src/bin/compute-keeper.rs keeps them. It starts the drain as its parent
   without them, then serves CRIU jobs' supervisors. The drain opens a
   session over src/keeper.rs's protocol for each supervisor, so a stale
   reply never reaches the next, as tests/keeper.rs checks. For each job the

@@ -1,9 +1,9 @@
 //! The only compute processes that hold a CRIU worker's capabilities.
 //!
 //! systemd runs `compute-keeper PROGRAM ARGS...` as a CRIU worker's queue
-//! service, with CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE. It starts a
-//! keeper that holds them, then gives up every capability and executes
-//! PROGRAM, the drain. Everything else compute runs is therefore
+//! service, with CAP_CHECKPOINT_RESTORE, CAP_SYS_PTRACE, CAP_SYS_ADMIN and
+//! CAP_SYS_TIME. It starts a keeper that holds them, then gives up every
+//! capability and executes PROGRAM, the drain. Everything else compute runs is therefore
 //! unprivileged. The keeper stays the drain's child, so a job it starts
 //! remains below the drain. The drain's socket only opens sessions: for each
 //! CRIU job, the drain sends the keeper one end of a new socket and passes
@@ -27,6 +27,10 @@
 //! - A restore keeps CAP_CHECKPOINT_RESTORE alone, and kills restored
 //!   processes that hold any capability before they run, since CRIU sets
 //!   them from the image unchecked.
+//! - The keeper alone uses CAP_SYS_ADMIN and CAP_SYS_TIME, to start a
+//!   restore's warden in a time namespace that continues the job's clocks.
+//!   Wardens hold neither. A record that the kernel would refuse leaves
+//!   the host's clocks.
 //! - A dump covers only the job that the warden started or restored. That
 //!   stays its child, so its PID cannot pass to another process before the
 //!   warden collects it. Signals and the CUDA helper reach only that job's
@@ -43,10 +47,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, ExitCode, Output, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[path = "../caps.rs"]
 mod caps;
+// Shared with compute, which uses the rest.
+#[allow(dead_code)]
+#[path = "../clock.rs"]
+mod clock;
 #[path = "../keeper.rs"]
 mod keeper;
 // Shared with compute, which uses the rest.
@@ -329,14 +338,15 @@ impl Keeper {
         eprintln!("compute-keeper: processes of an earlier job survived SIGKILL");
     }
 
-    /// Start a warden confined like the job, with the capabilities, and
-    /// pass it REQUEST.
+    /// Start a warden confined like the job, with the capabilities that
+    /// CRIU uses. With OFFSETS, the warden and all it runs share a time
+    /// namespace with those offsets.
     fn guard(
         &mut self,
-        confinement: Confinement,
+        confinement: Arc<Confinement>,
         output: Option<(OwnedFd, OwnedFd)>,
-        request: &[Vec<u8>],
-    ) -> Result<Vec<Vec<u8>>> {
+        offsets: Option<String>,
+    ) -> Result<()> {
         let (ours, theirs) = UnixStream::pair()?;
         let fd = theirs.as_raw_fd();
         let mut command = Command::new(env::current_exe()?);
@@ -349,12 +359,24 @@ impl Keeper {
         if let Some((stdout, stderr)) = output {
             command.stdout(stdout).stderr(stderr);
         }
-        // SAFETY: each step only makes system calls.
-        unsafe { command.pre_exec(move || inherit(fd).and_then(|()| confinement.enter())) };
+        // SAFETY: each step only makes system calls. The namespace takes
+        // effect when the warden executes, and Landlock would forbid
+        // writing its offsets.
+        unsafe {
+            command.pre_exec(move || {
+                inherit(fd)?;
+                if let Some(offsets) = &offsets {
+                    clock::enter_offset(offsets)?;
+                }
+                caps::lower(caps::CAP_SYS_ADMIN)?;
+                caps::lower(caps::CAP_SYS_TIME)?;
+                confinement.enter()
+            })
+        };
         command.spawn()?;
         drop(theirs);
         self.warden = Some(ours);
-        self.forward(request)
+        Ok(())
     }
 
     /// Start a job: CWD, the CPUs it may use, the number of arguments, then
@@ -370,30 +392,54 @@ impl Keeper {
         else {
             return Err(invalid("launch files"));
         };
-        let confinement = Confinement::new(ruleset, files.next(), cpus)?;
+        let confinement = Arc::new(Confinement::new(ruleset, files.next(), cpus)?);
         let mut request = vec![b"launch".to_vec(), cwd.clone()];
         request.extend_from_slice(rest);
         self.end_job();
         // The warden and job take the next PIDs.
         pick_high_pid();
-        self.guard(confinement, Some((stdout, stderr)), &request)
+        self.guard(confinement, Some((stdout, stderr)), None)?;
+        self.forward(&request)
     }
 
     /// Restore the job whose images are in IMAGES and whose root process
-    /// had PID, on the CPUs it may use. The files are its Landlock ruleset
-    /// and optionally its cgroup.
+    /// had PID, on the CPUs it may use, continuing the clocks in the
+    /// image's clock RECORD unless empty. The files are its Landlock ruleset
+    /// and optionally its cgroup. A note on the job's clocks may follow the
+    /// warden's reply.
     fn restore(&mut self, fields: &[Vec<u8>], files: Vec<OwnedFd>) -> Result<Vec<Vec<u8>>> {
-        let [images, pid, cpus] = fields else {
+        let [images, pid, cpus, record] = fields else {
             return Err(invalid("restore fields"));
         };
         let mut files = files.into_iter();
         let Some(ruleset) = files.next() else {
             return Err(invalid("restore files"));
         };
-        let confinement = Confinement::new(ruleset, files.next(), cpus)?;
+        let confinement = Arc::new(Confinement::new(ruleset, files.next(), cpus)?);
         self.end_job();
         let request = [b"restore".to_vec(), images.clone(), pid.clone()];
-        self.guard(confinement, None, &request)
+        let mut note = None;
+        let offsets = match clock::continuing(record)? {
+            None if !record.is_empty() => {
+                note =
+                    Some("the job's clock record is invalid, so it keeps the host's clocks".into());
+                None
+            }
+            offsets => offsets,
+        };
+        // Without CAP_SYS_ADMIN or time namespaces, the warden starts without one.
+        match self.guard(confinement.clone(), None, offsets.clone()) {
+            Err(error) if offsets.is_some() => {
+                note = Some(format!(
+                    "cannot continue the job's clocks, so it keeps the host's: {error}"
+                ));
+                self.guard(confinement, None, None)?;
+            }
+            started => started?,
+        }
+        let mut reply = self.forward(&request)?;
+        reply.extend(note.map(String::into_bytes));
+        Ok(reply)
     }
 }
 
@@ -631,6 +677,14 @@ impl Warden {
                 _ => return Err("a process of the job holds capabilities".into()),
             }
         }
+        // A restore continues the job's clocks from here. The warden shares
+        // the job's time namespace.
+        let record = clock::record()?;
+        fs::write(
+            std::path::Path::new(OsStr::from_bytes(images)).join(clock::RECORD),
+            record,
+        )
+        .map_err(|error| format!("cannot record the job's clocks: {error}"))?;
         let mut command = criu("dump", images)?;
         command.arg("--tree").arg(pid.to_string());
         if leave_running == b"1" {
