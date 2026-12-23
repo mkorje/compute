@@ -254,7 +254,7 @@ Include space for checkpoint helpers and file cache. A job that exceeds the
 limit is killed at once, with no swapping first. `wait` returns 137 and its
 result reads `failed (out of memory at the 16 GiB limit)`. Running queue-drain
 manually outside the delegated service only checks RAM at admission.
-A worker runs as many CPU jobs at once as fit, up to
+A worker runs as many CPU jobs at once as fit, up to its number of CPUs and
 `services.compute.worker.maxJobs` (default 16). Jobs with both `--cpus` and
 `--memory` can overlap. The worker assigns disjoint logical CPUs. Available
 memory already excludes what running jobs hold, so it subtracts only the

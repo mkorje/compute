@@ -210,6 +210,7 @@ in
       default = 16;
       description = ''
         The most CPU jobs that may run at once, each in its own service.
+        A host starts no more of these services than it has CPUs.
         Admission decides how many actually run: a job without CPU and RAM
         requests runs alone, and with the automatic policy further jobs
         start only beside other work and the CPU reserve.
@@ -358,11 +359,18 @@ in
       ++ map (name: "d ${rootDir}/${name} 0755 root root -") slots
     );
     systemd.paths = lib.mkIf hasQueue (
-      lib.genAttrs slots (_: {
-        wantedBy = [ "multi-user.target" ];
-        after = [ "systemd-tmpfiles-setup.service" ];
-        pathConfig.DirectoryNotEmpty = "${queueDir}/pending";
-      })
+      lib.genAttrs slots (
+        name:
+        {
+          wantedBy = [ "multi-user.target" ];
+          after = [ "systemd-tmpfiles-setup.service" ];
+          pathConfig.DirectoryNotEmpty = "${queueDir}/pending";
+        }
+        # Each CPU job needs a core, so a drain beyond them would only poll.
+        // lib.optionalAttrs (lib.hasPrefix "compute-slot-" name) {
+          unitConfig.ConditionCPUs = ">=${lib.removePrefix "compute-slot-" name}";
+        }
+      )
     );
     systemd.services =
       lib.optionalAttrs limited {

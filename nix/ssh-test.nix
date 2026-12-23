@@ -129,6 +129,13 @@ pkgs.testers.runNixOSTest {
     for worker in [worker1, worker2]:
         worker.wait_for_unit("sshd.service")
         worker.wait_for_unit("compute-queue.path")
+    # A worker starts no more drains than it has cores.
+    worker1.wait_for_unit("multi-user.target")
+    worker1.succeed(
+        "systemctl show -P ConditionTimestampMonotonic compute-slot-2.path | grep -vx 0",
+        "test $(systemctl show -P ConditionResult compute-slot-2.path) = no",
+    )
+    worker2.wait_for_unit("compute-slot-2.path")
     client.wait_for_unit("multi-user.target")
     client.succeed(
         "install -d -o alice -m 700 /home/alice/.ssh",
