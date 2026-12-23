@@ -443,7 +443,11 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
     mark(runtime, "criu", &std::process::id().to_string());
     let mut due = Instant::now() + interval;
     let mut refused = false;
-    let root = queue::root();
+    // The drain mirrors the queue-wide pause, since the queue is out of reach.
+    let gpu_pause = || {
+        let mirror = runtime.map(|runtime| runtime.join(queue::MIRRORED_PAUSE));
+        queue::gpu_paused(mirror.and_then(|path| queue::read_job_file(&path).ok()))
+    };
     let stop_requested = || {
         runtime.is_some_and(|runtime| {
             runtime.join("stopping").exists() || runtime.join("stop").exists()
@@ -456,13 +460,13 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
         }
         // ExecStop marks the unit as stopping. Pausing asks with "stop".
         let mut parked = None;
-        if !stop_requested() && queue::gpu_pause(&root) {
+        if !stop_requested() && gpu_pause() {
             let tree = supervise::tree(pid)?;
             let pids = release_gpu(pid, |message| eprintln!("compute: {message}"));
             supervise::signal(&tree, supervise::SIGSTOP);
             eprintln!("compute: suspended in memory");
             let started = Instant::now();
-            while queue::gpu_pause(&root) && !stop_requested() {
+            while gpu_pause() && !stop_requested() {
                 std::thread::sleep(Duration::from_millis(200));
             }
             supervise::signal(&tree, supervise::SIGCONT);

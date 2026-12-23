@@ -424,11 +424,38 @@ fn automatic_pause() -> Option<Vec<u8>> {
 }
 
 pub fn gpu_pause(root: &Path) -> bool {
-    let manual = fs::read(root.join("paused")).ok();
+    gpu_paused(fs::read(root.join("paused")).ok())
+}
+
+/// Whether the monitor or the queue-wide MANUAL pause parks GPU jobs only.
+pub fn gpu_paused(manual: Option<Vec<u8>>) -> bool {
     let automatic = automatic_pause();
     // A full pause wins if both a user and the monitor have requested one.
     (manual.is_some() || automatic.is_some())
         && manual.iter().chain(&automatic).all(|mode| mode == b"--gpu")
+}
+
+/// Where the drain mirrors the queue-wide pause for a CRIU supervisor, which
+/// shares its job's sandbox and cannot read the queue.
+pub const MIRRORED_PAUSE: &str = "paused";
+
+fn mirror_pause(root: &Path, mirrored: &mut Option<Option<Vec<u8>>>) -> io::Result<()> {
+    let Some(runtime) = crate::shutdown::runtime() else {
+        return Ok(());
+    };
+    let manual = fs::read(root.join("paused")).ok();
+    if mirrored.as_ref() == Some(&manual) {
+        return Ok(());
+    }
+    match &manual {
+        Some(mode) => publish(&runtime, MIRRORED_PAUSE, mode)?,
+        None => match fs::remove_file(runtime.join(MIRRORED_PAUSE)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            other => other?,
+        },
+    }
+    *mirrored = Some(manual);
+    Ok(())
 }
 
 pub fn paused(root: &Path) -> bool {
@@ -537,7 +564,7 @@ fn note(dir: &Path, message: &str) {
 /// temporary files and devices. The queue, its markers, other jobs, the
 /// job's own cgroup limits and every process's /proc entries stay out of
 /// reach.
-fn confine(dir: &Path, checkpointed: bool) -> io::Result<crate::landlock::Sandbox> {
+fn confine(dir: &Path, checkpointed: bool, criu: bool) -> io::Result<crate::landlock::Sandbox> {
     let runtime = crate::shutdown::runtime();
     let work = dir.join("work");
     let home = dir.join("home");
@@ -588,7 +615,11 @@ fn confine(dir: &Path, checkpointed: bool) -> io::Result<crate::landlock::Sandbo
             return Err(io::Error::other("sandbox path exposes the queue"));
         }
     }
-    crate::landlock::Sandbox::new(&writable, &readable)
+    // CRIU resolves the job's paths against the root directory it opens, and
+    // the job shares its domain, since CRIU cannot restore one. Listing
+    // reveals names, not contents.
+    let listable: &[&Path] = if criu { &[Path::new("/")] } else { &[] };
+    crate::landlock::Sandbox::new(&writable, &readable, listable)
 }
 
 // Everything needed to run a claimed job that has been marked started.
@@ -725,7 +756,7 @@ fn prepare(
         unsafe { command.pre_exec(crate::caps::drop_all) };
     }
     // Registered last, so that Budget has already moved the job into its cgroup.
-    let sandbox = confine(dir, interval != 0)?;
+    let sandbox = confine(dir, interval != 0, criu)?;
     // SAFETY: enter only makes system calls.
     unsafe { command.pre_exec(move || sandbox.enter()) };
     let log = open_job_file(
@@ -767,7 +798,11 @@ fn watch(
     let mut probe = Instant::now();
     let delay = Duration::from_secs(interval as u64);
     let mut due = Instant::now() + delay;
+    let mut mirrored = None;
     loop {
+        if criu {
+            mirror_pause(root, &mut mirrored)?;
+        }
         if let Some(status) = child.try_wait()? {
             let code = status
                 .code()

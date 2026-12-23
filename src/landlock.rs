@@ -27,7 +27,8 @@ const RULE_PATH_BENEATH: c_int = 1;
 const PR_SET_NO_NEW_PRIVS: c_int = 38;
 const O_PATH: i32 = 0o10_000_000;
 
-const READ: u64 = 1 | (1 << 2) | (1 << 3); // execute, read file, list directory
+const LIST: u64 = 1 << 3;
+const READ: u64 = 1 | (1 << 2) | LIST; // execute, read file, list directory
 const WRITE_FILE: u64 = 1 << 1;
 // REMOVE_DIR through MAKE_SYM.
 const CHANGE_TREE: u64 = 0x1ff << 4;
@@ -62,8 +63,10 @@ fn check(result: c_long) -> io::Result<c_long> {
 }
 
 impl Sandbox {
-    /// Allow writes only beneath the directories in WRITABLE that exist.
-    pub fn new(writable: &[&Path], readable: &[&Path]) -> io::Result<Self> {
+    /// Allow writes only beneath the directories in WRITABLE that exist,
+    /// reads and execution beneath READABLE too, and only listing beneath
+    /// LISTABLE.
+    pub fn new(writable: &[&Path], readable: &[&Path], listable: &[&Path]) -> io::Result<Self> {
         // SAFETY: a null attribute with this flag only queries the ABI.
         let abi = check(unsafe {
             syscall(
@@ -106,6 +109,7 @@ impl Sandbox {
             .iter()
             .map(|p| (p, handled))
             .chain(readable.iter().map(|p| (p, READ)))
+            .chain(listable.iter().map(|p| (p, LIST)))
         {
             let dir = match File::options().read(true).custom_flags(O_PATH).open(path) {
                 Ok(dir) => dir,
@@ -168,6 +172,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("compute-landlock-{}", std::process::id()));
         let inside = root.join("inside");
         fs::create_dir_all(&inside).unwrap();
+        fs::write(root.join("secret"), "hidden").unwrap();
         let sandbox = match Sandbox::new(
             &[&inside],
             &[
@@ -177,6 +182,7 @@ mod tests {
                 Path::new("/lib"),
                 Path::new("/lib64"),
             ],
+            &[&root],
         ) {
             Ok(sandbox) => sandbox,
             // Nothing to test on a kernel without Landlock.
@@ -186,7 +192,7 @@ mod tests {
         let mut child = Command::new("sh");
         child
             .arg("-c")
-            .arg("echo ok > inside/file && ! echo no > outside && ! mv inside moved")
+            .arg("echo ok > inside/file && ! echo no > outside && ! mv inside moved && ls | grep -qx secret && ! cat secret")
             .current_dir(&root);
         // SAFETY: enter only makes system calls.
         unsafe { child.pre_exec(move || sandbox.enter()) };
