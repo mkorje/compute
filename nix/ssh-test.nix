@@ -166,8 +166,27 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(alice("cat released/copied"), "data\n")
         worker1.succeed(f"test ! -e {central}/{job}/submitted")
         t.assertIn("--release-input", client.fail(f"su -l alice -c 'compute retry {job}' 2>&1"))
+        forked = client.fail(f"su -l alice -c 'compute submit --input-from {job} -- true' 2>&1")
+        t.assertIn("--release-input", forked)
         alice(f"compute clean {job}")
         t.assertIn("needs --input", client.fail("su -l alice -c 'compute submit --release-input -- true' 2>&1"))
+
+    with subtest("forks start from another job's original inputs"):
+        source = alice(
+            "compute submit --host worker1 --input project --no-checkpoint"
+            " -- sh -c 'echo changed > input'"
+        ).strip()
+        early = alice(f"compute submit --host worker2 --input-from {source} --no-checkpoint -- cat input").strip()
+        alice(f"compute wait {source}")
+        late = alice(f"compute submit --input-from {source} --no-checkpoint -- cat input").strip()
+        t.assertEqual(len({source, early, late}), 3)
+        alice(f"compute wait {early} {late}")
+        for fork in [early, late]:
+            t.assertEqual(alice(f"compute logs {fork}").strip(), "data")
+        alice(f"compute fetch {source} changed")
+        t.assertEqual(alice("cat changed/input"), "changed\n")
+        for job in [source, early, late]:
+            alice(f"compute clean {job}")
 
     with subtest("a running job's working tree can be fetched from a snapshot"):
         steps = "echo half > partial; while ! test -e finish; do sleep 1; done; echo whole > partial"

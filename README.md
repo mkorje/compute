@@ -403,6 +403,12 @@ Until then a handback still needs the copy. Such a job cannot be retried
 from its inputs, so resubmit it instead. The worker keeps its own working
 tree as usual.
 
+`compute submit --input-from ID [OPTIONS] -- COMMAND` starts a new job, with
+its own ID and writable tree, from the original inputs of job ID instead of
+an upload. The scheduler clones them as a retry does, whether ID is held,
+running or finished, so many jobs can share one upload. Each worker still
+receives its own copy. A job whose inputs were released cannot be forked.
+
 Inspect reports logical work-tree bytes (including staged inputs), image
 bytes and age, restore attempts, runtime and per-cgroup CPU and memory.
 Stats are sampled and may lag. `compute wait --json ID` prints the same

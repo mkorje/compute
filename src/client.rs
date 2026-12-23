@@ -74,6 +74,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
             host,
             wake,
             release,
+            fork,
         } = queue::submit(&args[1..])?;
         let target = host
             .as_deref()
@@ -93,12 +94,17 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
             None
         };
         let data = job.encode();
-        let upload = input
+        let mut upload = input
             .map(|path| transfer::stage(queue::SCHEDULER_ROOT, remote.as_deref(), path.as_ref()))
             .transpose()?;
         let Some(host) = remote else {
             let id = if queue::scheduling() {
+                if let Some(source) = &fork {
+                    upload = Some(crate::scheduler::fork_input(source)?);
+                }
                 crate::scheduler::hold(&data, upload.as_deref(), target, wake, release)?
+            } else if fork.is_some() {
+                return Err("--input-from needs a scheduler".into());
             } else {
                 queue::enqueue(&data, upload.as_deref())?
             };
@@ -110,7 +116,8 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         ssh.arg("queue-hold")
             .arg(target)
             .arg(if wake { "1" } else { "0" })
-            .args(upload)
+            // The scheduler clones a job's inputs in place of an upload.
+            .args(upload.or(fork))
             .args(release.then_some("release"));
         let mut ssh = ssh.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let mut stdin = ssh.stdin.take().unwrap();

@@ -50,8 +50,8 @@ pub const RELEASE: &str = "release_input";
 /// Marks a job whose inputs the scheduler has dropped.
 const RELEASED: &str = "input_released";
 
-// Collection renames the pristine tree before installing results. Jobs
-// cancelled before dispatch still have the pristine tree in work.
+// Collection renames the pristine tree before installing results, so until
+// then work still holds it. Callers hold the job lock, as collection does.
 pub fn clone_input(dir: &Path) -> Result<String> {
     let mut source = dir.join("submitted");
     if !source.try_exists()? {
@@ -60,7 +60,7 @@ pub fn clone_input(dir: &Path) -> Result<String> {
                 "the scheduler released its inputs (--release-input), so resubmit it".into(),
             );
         }
-        if dir.join("assigned").exists() {
+        if dir.join("assigned").exists() && dir.join("result").exists() {
             return Err("missing original inputs".into());
         }
         source = dir.join("work");
@@ -79,6 +79,19 @@ pub fn clone_input(dir: &Path) -> Result<String> {
         crate::btrfs::copy_tree(&source, &dest)?;
     }
     Ok(token)
+}
+
+/// Clone the original inputs of job SOURCE for a new job, without another
+/// upload.
+pub fn fork_input(source: &str) -> Result<String> {
+    let dir = queue::root().join(source);
+    if !queue::is_id(source) || !dir.join("command").is_file() {
+        return Err("unknown job to take inputs from".into());
+    }
+    // Collection renames the original tree, so let it finish first.
+    let lock = File::open(&dir)?;
+    lock.lock()?;
+    clone_input(&dir)
 }
 
 pub fn hold(

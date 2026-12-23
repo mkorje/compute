@@ -449,4 +449,5 @@ Keep old queues recoverable and leave quota provisioning explicit.
 - [x] 5. Manage checkpoint space automatically. Protect the last good pair and reclaim obsolete generations. Rotation, interrupted dump cleanup and failed clone regressions pass.
 - [x] 6. Preserve pristine inputs and support clean retries without uploading them again. Tested original data after modifying results. Automatic attempts keep their existing work tree.
 - [x] 7. Collect running results from a stable read-only snapshot and clean up after failed transfers. `compute fetch --snapshot` copies a running job's tree through a handle that cannot follow a planted symlink. Native workers snapshot atomically. Failed fetches and local uploads remove partial trees. Cargo tests cover the copy backend and the symlink. The Btrfs VM covers native snapshots and the SSH VM the scheduler path.
-- [ ] 8. Fork jobs from shared inputs with independent writable workspaces and scheduler IDs.
+- [x] 8. Fork jobs from shared inputs with independent writable workspaces and scheduler IDs. `compute submit --input-from ID` clones a held, running or finished job's original inputs on the scheduler. The SSH VM covers forks before and after the source's collection.
+- [ ] 9. Share inputs among jobs on the same worker, so that forks placed together transfer their inputs once.
