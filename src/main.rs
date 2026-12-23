@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "Usage:
-  compute submit [--host WORKER] [--wake] [--input DIR] [--criu] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
+  compute submit [--host WORKER] [--wake] [--input DIR [--release-input]] [--criu] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
     [--cpus N] [--memory SIZE] [--disk SIZE] [--threads N] [--gpu] [--vram SIZE] (before --)
     [--devshell FLAKE | --package INSTALLABLE | --flake INSTALLABLE]
     [--name TEXT] [--description TEXT] [--time-limit 2h] [--retries N] [--priority high|normal|low]
@@ -133,13 +133,15 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         let target = args.next().ok_or(HELP)?;
         let wake = args.next().ok_or(HELP)?;
         let token = args.next();
+        let release = args.next().is_some_and(|arg| arg == "release");
         println!(
             "{}",
             scheduler::hold(
                 &queue::payload()?,
                 token.as_deref().and_then(|s| s.to_str()),
                 target.to_str().ok_or(HELP)?,
-                wake == "1"
+                wake == "1",
+                release,
             )?
         );
         return Ok(ExitCode::SUCCESS);

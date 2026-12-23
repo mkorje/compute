@@ -397,6 +397,11 @@ Automatic retries restart failed commands under the same ID in the existing
 working tree. Manual retry creates a new scheduler job from the pristine submitted inputs and original command. The scheduler snapshots those inputs read-only on supported Btrfs mounts. No client upload is needed. Use retries only when replay is safe.
 External side effects are not rolled back. Store dependencies must still
 exist on the worker for manual retry.
+Submit with `--input DIR --release-input` to let the scheduler drop its copy
+of the inputs once the worker reports the job running, or once it finishes.
+Until then a handback still needs the copy. Such a job cannot be retried
+from its inputs, so resubmit it instead. The worker keeps its own working
+tree as usual.
 
 Inspect reports logical work-tree bytes (including staged inputs), image
 bytes and age, restore attempts, runtime and per-cgroup CPU and memory.

@@ -68,6 +68,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
             nix,
             host,
             wake,
+            release,
         } = queue::submit(&args[1..])?;
         let target = host
             .as_deref()
@@ -92,7 +93,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
             .transpose()?;
         let Some(host) = remote else {
             let id = if queue::scheduling() {
-                crate::scheduler::hold(&data, upload.as_deref(), target, wake)?
+                crate::scheduler::hold(&data, upload.as_deref(), target, wake, release)?
             } else {
                 queue::enqueue(&data, upload.as_deref())?
             };
@@ -104,7 +105,8 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         ssh.arg("queue-hold")
             .arg(target)
             .arg(if wake { "1" } else { "0" })
-            .args(upload);
+            .args(upload)
+            .args(release.then_some("release"));
         let mut ssh = ssh.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let mut stdin = ssh.stdin.take().unwrap();
         let sent = stdin

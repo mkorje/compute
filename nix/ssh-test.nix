@@ -152,6 +152,23 @@ pkgs.testers.runNixOSTest {
         worker1.succeed(f"test ! -e {central}/{job}", f"test ! -e {queue}/{job}")
         client.fail(f"su -l alice -c 'compute status {job}'")
 
+    with subtest("the scheduler can release its input copy once a job starts"):
+        held = "sh -c 'cp input copied; while ! test -e finish; do sleep 1; done'"
+        job = alice(
+            "compute submit --host worker1 --input project --release-input"
+            f" --no-checkpoint -- {held}"
+        ).strip()
+        worker1.wait_until_succeeds(f"test -e {central}/{job}/input_released", timeout=60)
+        worker1.succeed(f"test ! -e {central}/{job}/work", f"test -e {queue}/{job}/started")
+        worker1.succeed(f"touch {queue}/{job}/work/finish")
+        alice(f"compute wait {job}")
+        alice(f"compute fetch {job} released")
+        t.assertEqual(alice("cat released/copied"), "data\n")
+        worker1.succeed(f"test ! -e {central}/{job}/submitted")
+        t.assertIn("--release-input", client.fail(f"su -l alice -c 'compute retry {job}' 2>&1"))
+        alice(f"compute clean {job}")
+        t.assertIn("needs --input", client.fail("su -l alice -c 'compute submit --release-input -- true' 2>&1"))
+
     with subtest("an out-of-memory kill is named and the next job still starts"):
         # tail buffers the newline-free stream until the limit kills it.
         hungry = alice(

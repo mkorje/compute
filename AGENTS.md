@@ -100,6 +100,8 @@ practical and ordinary commands such as `compute status` over SSH.
   unstarted job from its queue under the pending lock before answering a
   poll, and the scheduler clears the assignment only after that answer. `clean ID` waits for the
   worker to acknowledge collection, then asks it to remove its copy.
+  With --release-input the scheduler drops its input copy once the worker
+  reports the job running, so retry needs a new submission.
   A lost receipt requires investigation. The SSH VM covers loss of
   connectivity before and after dispatch and central result collection.
   compute-dispatch-keygen.service creates a missing dispatch key as root

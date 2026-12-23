@@ -45,11 +45,21 @@ fn eligible(target: &str) -> Result<Vec<String>> {
     Ok(list)
 }
 
+/// Marks a job whose inputs the scheduler drops once it starts.
+pub const RELEASE: &str = "release_input";
+/// Marks a job whose inputs the scheduler has dropped.
+const RELEASED: &str = "input_released";
+
 // Collection renames the pristine tree before installing results. Jobs
 // cancelled before dispatch still have the pristine tree in work.
 pub fn clone_input(dir: &Path) -> Result<String> {
     let mut source = dir.join("submitted");
     if !source.try_exists()? {
+        if dir.join(RELEASED).exists() {
+            return Err(
+                "the scheduler released its inputs (--release-input), so resubmit it".into(),
+            );
+        }
         if dir.join("assigned").exists() {
             return Err("missing original inputs".into());
         }
@@ -71,9 +81,34 @@ pub fn clone_input(dir: &Path) -> Result<String> {
     Ok(token)
 }
 
-pub fn hold(data: &[u8], input: Option<&str>, target: &str, wake: bool) -> Result<String> {
+pub fn hold(
+    data: &[u8],
+    input: Option<&str>,
+    target: &str,
+    wake: bool,
+    release: bool,
+) -> Result<String> {
     eligible(target)?;
-    queue::store(data, input, Some((target, wake)), None)
+    let id = queue::store(data, input, Some((target, wake)), None)?;
+    if release && input.is_some() {
+        publish(&queue::root().join(&id), RELEASE, b"")?;
+    }
+    Ok(id)
+}
+
+// With --release-input, drop the scheduler's copy of the inputs once the
+// worker reports that the job started, since it can no longer be handed
+// back. Retry then needs a new submission.
+fn release_input(dir: &Path) -> Result<()> {
+    if !dir.join(RELEASE).exists() || dir.join(RELEASED).exists() {
+        return Ok(());
+    }
+    let work = dir.join("work");
+    if work.symlink_metadata().is_ok() {
+        crate::btrfs::remove(&work)?;
+    }
+    publish(dir, RELEASED, b"")?;
+    Ok(())
 }
 
 pub fn ssh(host: &str) -> Command {
@@ -156,6 +191,10 @@ fn collect(dir: &Path, id: &str, host: &str, key: &str, verb: &str) -> Result<()
     }
     if let Some(state) = response.stdout.strip_prefix(b"pending ") {
         publish(dir, "progress", state.trim_ascii())?;
+        // Only a started job reports itself running.
+        if state.starts_with(b"running") {
+            release_input(dir)?;
+        }
         return Ok(());
     }
     if let Some(priority) = response.stdout.strip_prefix(b"withdrawn ") {
@@ -169,13 +208,14 @@ fn collect(dir: &Path, id: &str, host: &str, key: &str, verb: &str) -> Result<()
     if response.stdout != b"done\n" {
         return Err("unexpected worker response".into());
     }
+    release_input(dir)?;
     let work = dir.join("returned");
     if !work.exists() {
         fs::create_dir(&work)?;
     }
     transfer::collect(host, id, dir)?;
     // Rename before publishing success. A crash between renames can resume.
-    if !dir.join("submitted").exists() {
+    if !dir.join(RELEASED).exists() && !dir.join("submitted").exists() {
         fs::rename(dir.join("work"), dir.join("submitted"))?;
     }
     if !dir.join("work").exists() {

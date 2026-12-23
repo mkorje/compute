@@ -580,7 +580,8 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             let id = if queue::scheduling() {
                 let target = read(&d, "target");
                 let (host, wake) = target.split_once(' ').ok_or("missing original target")?;
-                crate::scheduler::hold(&command, Some(&token), host, wake == "1")?
+                let release = d.join(crate::scheduler::RELEASE).exists();
+                crate::scheduler::hold(&command, Some(&token), host, wake == "1", release)?
             } else {
                 queue::enqueue(&command, Some(&token))?
             };

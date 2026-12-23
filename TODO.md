@@ -26,15 +26,14 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Drop the scheduler's input copy once a job starts | §5 |
-| 2 | Verify worker draining during maintenance and interrupted handoffs | §5 |
-| 3 | Budget host RAM for GPU parking and checkpoints | §8.2 |
-| 4 | Wait for VRAM on restore and retry transient failures | §7 |
-| 5 | Evict only enough jobs to relieve memory pressure | §8.3 |
-| 6 | Measure desktop responsiveness and server workloads under contention | §8.6 |
-| 7 | Adjust CPU quotas gradually | §8.4 |
-| 8 | Improve GPU contention detection using hardware measurements | §8.5 |
-| 9 | Restore multi-process DMTCP jobs | §7 |
+| 1 | Verify worker draining during maintenance and interrupted handoffs | §5 |
+| 2 | Budget host RAM for GPU parking and checkpoints | §8.2 |
+| 3 | Wait for VRAM on restore and retry transient failures | §7 |
+| 4 | Evict only enough jobs to relieve memory pressure | §8.3 |
+| 5 | Measure desktop responsiveness and server workloads under contention | §8.6 |
+| 6 | Adjust CPU quotas gradually | §8.4 |
+| 7 | Improve GPU contention detection using hardware measurements | §8.5 |
+| 8 | Restore multi-process DMTCP jobs | §7 |
 
 Protecting filesystems from exhaustion (§8.1), including disk requests in
 placement, proceeds in parallel. Add regression tests with each change. Arrays, migration, power policies and
@@ -232,10 +231,14 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [x] Use `compute drain WORKER` to finish started work and return unstarted
   jobs. Clear an assignment only after the worker confirms withdrawal.
   Show `draining` and `drained` in `compute nodes`. Resume ends the drain.
-- [ ] Drop the scheduler's copy of a job's input once the worker reports
-  that it started. A handback needs the copy until then. Only the scheduler
-  reaches workers, so a job placed on the submitting host still crosses
-  the network twice.
+- [x] Drop the scheduler's copy of a job's input once the worker reports
+  that it started. A handback needs the copy until then. This is opt-in
+  with `--release-input`, since manual retry and forks (storage steps 6
+  and 8) use the copy.
+- [ ] Avoid the second transfer when a job runs on the submitting host.
+  Only the scheduler reaches workers, so its input crosses the network
+  twice. Retry from a pristine snapshot on the worker could also let the
+  scheduler drop its copy by default.
 - [ ] Test a lost withdrawal response and scheduler or worker restart
   mid-handoff. Verify no duplicate execution, no lost jobs and correct
   handling of pinned, paused, retrying and checkpointed jobs.

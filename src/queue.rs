@@ -185,6 +185,8 @@ pub struct Options {
     pub wake: bool,
     pub host: Option<OsString>,
     pub nix: Option<(String, OsString)>,
+    /// Drop the scheduler's copy of the input once the job starts.
+    pub release: bool,
 }
 
 pub fn submit(args: &[OsString]) -> Result<Options> {
@@ -201,6 +203,7 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
     let mut input = None;
     let mut wake = false;
     let mut host = None;
+    let mut release = false;
     loop {
         let flag = args.next().and_then(|a| a.to_str()).ok_or(crate::HELP)?;
         let mut value = || args.next().ok_or(crate::HELP);
@@ -216,6 +219,7 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
             "--gpu" => job.request.gpu = true,
             "--input" if input.is_none() => input = Some(value()?.clone()),
             "--wake" => wake = true,
+            "--release-input" => release = true,
             "--host" if host.is_none() => host = Some(value()?.clone()),
             "--no-checkpoint" => job.interval = 0,
             "--checkpoint" if value()? == "auto" => {}
@@ -232,6 +236,9 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
             _ => return Err(crate::HELP.into()),
         }
     }
+    if release && input.is_none() {
+        return Err("--release-input needs --input".into());
+    }
     job.criu |= job.request.gpu && job.interval != 0;
     job.args = args.cloned().collect();
     if nix.as_ref().is_none_or(|(kind, _)| kind != "flake") {
@@ -245,6 +252,7 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
         input,
         host,
         nix,
+        release,
     })
 }
 
@@ -1581,6 +1589,10 @@ mod tests {
         assert_eq!((off.interval, off.criu), (0, false));
         assert!(submission(&["--criu", "--no-checkpoint", "--", "true"]).is_err());
         assert!(submission(&["--criu"]).is_err());
+        let args = ["--release-input", "--", "true"].map(OsString::from);
+        assert!(submit(&args).is_err());
+        let args = ["--input", ".", "--release-input", "--", "true"].map(OsString::from);
+        assert!(submit(&args).is_ok_and(|o| o.release));
         // Older workers wrote the interval alone.
         assert!(decode(b"3600\0true\0").is_ok_and(|s| !s.criu));
     }
