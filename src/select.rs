@@ -13,6 +13,13 @@ use std::thread;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+/// Why a worker cannot start a job, and whether waiting could change that.
+#[derive(Debug, PartialEq)]
+pub struct Reason {
+    pub text: String,
+    pub lasting: bool,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Load {
     queued: usize,
@@ -93,25 +100,49 @@ impl Load {
     }
 
     fn fits(&self, job: &Submission) -> Result<()> {
-        if self.disk.is_some_and(|n| n <= crate::storage::budget(job))
-            || (self.disk.is_none() && job.request.disk > 0)
-        {
-            return Err("insufficient available disk space".into());
+        match self.unfit(job) {
+            Some(reason) => Err(reason.text.into()),
+            None => Ok(()),
         }
+    }
+
+    /// Why the job exceeds this worker even when it is idle. Only CPU count,
+    /// GPU policy and CRIU support last. Disk, RAM and VRAM free up.
+    fn unfit(&self, job: &Submission) -> Option<Reason> {
+        use resources::gib;
         let r = &job.request;
-        if r.cpus > self.cpus {
-            return Err("insufficient CPUs".into());
-        }
-        if r.memory > self.memory {
-            return Err("insufficient available memory".into());
-        }
-        if r.gpu && self.vram.is_none_or(|n| n < r.vram) {
-            return Err("GPU unavailable or insufficient VRAM".into());
-        }
-        if job.criu && !self.criu {
-            return Err("CRIU unavailable".into());
-        }
-        Ok(())
+        let budget = crate::storage::budget(job);
+        let (text, lasting) = match self.disk {
+            Some(n) if n <= budget => (
+                format!("{} of disk space available, needs {}", gib(n), gib(budget)),
+                false,
+            ),
+            None if r.disk > 0 => ("reports no disk space".into(), false),
+            _ if r.cpus > self.cpus => (format!("only {} CPUs", self.cpus), true),
+            _ if r.memory > self.memory => (
+                format!(
+                    "{} RAM available, needs {}",
+                    gib(self.memory),
+                    gib(r.memory)
+                ),
+                false,
+            ),
+            _ if r.gpu && self.vram.is_none() && self.accel != "nvidia" => {
+                ("no GPU for compute".into(), true)
+            }
+            _ if r.gpu && self.vram.is_none() => ("GPU paused or unavailable".into(), false),
+            _ if r.gpu && self.vram.is_some_and(|n| n < r.vram) => (
+                format!(
+                    "{} VRAM free, needs {}",
+                    gib(self.vram.unwrap_or(0)),
+                    gib(r.vram)
+                ),
+                false,
+            ),
+            _ if job.criu && !self.criu => ("no CRIU".into(), true),
+            _ => return None,
+        };
+        Some(Reason { text, lasting })
     }
 
     fn per_cpu(&self) -> f64 {
@@ -119,16 +150,35 @@ impl Load {
     }
 
     /// Whether the worker could start the job now, with INPUT bytes staged.
-    /// An older worker that reports no capacity must be idle.
     fn startable(&self, job: &Submission, input: u64) -> bool {
+        self.blocker(job, input).is_none()
+    }
+
+    /// Why the worker cannot start the job now, if it cannot. An older
+    /// worker that reports no capacity must be idle.
+    fn blocker(&self, job: &Submission, input: u64) -> Option<Reason> {
         let needed = crate::storage::budget(job).saturating_add(input);
-        !self.paused
-            && !self.draining
-            && self.fits(job).is_ok()
-            && match &self.free {
-                Some(free) => free.admits(&job.request, needed),
-                None => self.queued == 0 && self.disk.is_none_or(|n| n > needed),
-            }
+        let wait = |text: &str| {
+            Some(Reason {
+                text: text.into(),
+                lasting: false,
+            })
+        };
+        if let Some(reason) = self.unfit(job) {
+            return Some(reason);
+        }
+        if self.draining {
+            return wait("draining");
+        }
+        if self.paused {
+            return wait("paused");
+        }
+        match &self.free {
+            Some(free) => free.shortfall(&job.request, needed).and_then(|t| wait(&t)),
+            None if self.queued > 0 => wait("busy"),
+            None if self.disk.is_some_and(|n| n <= needed) => wait("too little disk for the input"),
+            None => None,
+        }
     }
 
     /// Count a job assigned to this worker until the next probe.
@@ -298,6 +348,29 @@ impl Fleet {
         if let Some(Some(load)) = self.0.get_mut(host) {
             load.commit(job, input);
         }
+    }
+
+    /// Why each of HOSTS cannot start the job now.
+    pub fn explain(
+        &mut self,
+        job: &Submission,
+        hosts: &[String],
+        input: u64,
+    ) -> Vec<(String, Reason)> {
+        self.probe(hosts);
+        hosts
+            .iter()
+            .filter_map(|h| {
+                let reason = match self.0.get(h) {
+                    Some(Some(load)) => load.blocker(job, input)?,
+                    _ => Reason {
+                        text: "unreachable".into(),
+                        lasting: false,
+                    },
+                };
+                Some((h.clone(), reason))
+            })
+            .collect()
     }
 
     /// The HOSTS that did not answer a probe.
@@ -539,5 +612,55 @@ mod tests {
         let drained = pick(vec![("a", draining), ("b", open(2, 4, 1.0))]);
         assert_eq!(drained.as_deref(), Some("b"));
         assert_eq!(pick(vec![("a", None)]), None);
+    }
+
+    #[test]
+    fn explains_why_each_worker_cannot_start_a_job() {
+        let job = submit(&["--cpus", "4", "--memory", "1G", "--", "true"]);
+        let hosts: Vec<String> = ["small", "busy", "paused", "gone", "free"]
+            .map(String::from)
+            .into();
+        let mut small = worker(0, 0, 2, 0.0);
+        small.cpus = 2;
+        let mut paused = worker(0, 0, 8, 0.0);
+        paused.paused = true;
+        let mut fleet = Fleet(HashMap::from([
+            ("small".to_owned(), Some(small)),
+            ("busy".to_owned(), Some(worker(1, 1, 3, 0.0))),
+            ("paused".to_owned(), Some(paused)),
+            ("gone".to_owned(), None),
+            ("free".to_owned(), Some(worker(0, 0, 8, 0.0))),
+        ]));
+        let reasons: Vec<_> = fleet
+            .explain(&job, &hosts, 0)
+            .into_iter()
+            .map(|(h, r)| (h, r.lasting, r.text))
+            .collect();
+        let reason = |h: &str, lasting, text: &str| (h.to_owned(), lasting, text.to_owned());
+        assert_eq!(
+            reasons,
+            [
+                reason("small", true, "only 2 CPUs"),
+                reason("busy", false, "3 CPUs free, needs 4"),
+                reason("paused", false, "paused"),
+                reason("gone", false, "unreachable"),
+            ]
+        );
+        // A job without requests waits for the worker to empty.
+        let alone = submit(&["--", "true"]);
+        let busy = worker(1, 1, 3, 0.0).blocker(&alone, 0).unwrap();
+        assert!(busy.text.starts_with("busy") && !busy.lasting);
+        // RAM, disk and VRAM free up later, unlike a missing GPU or CRIU.
+        let large = submit(&["--cpus", "1", "--memory", "12G", "--", "true"]);
+        let unfit = worker(0, 0, 8, 0.0).unfit(&large).unwrap();
+        assert_eq!(
+            (unfit.text.as_str(), unfit.lasting),
+            ("8.0 GiB RAM available, needs 12.0 GiB", false)
+        );
+        let gpu = submit(&["--gpu", "--", "true"]);
+        assert!(worker(0, 0, 8, 0.0).unfit(&gpu).unwrap().lasting);
+        let mut parked = worker(0, 0, 8, 0.0);
+        parked.accel = "nvidia".into();
+        assert!(!parked.unfit(&gpu).unwrap().lasting);
     }
 }

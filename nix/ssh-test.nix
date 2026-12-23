@@ -304,6 +304,17 @@ pkgs.testers.runNixOSTest {
         limit = "/sys/fs/cgroup/compute.slice/compute-*.service/workload/memory.max"
         worker2.wait_until_succeeds(f"grep -qx 67108864 {limit}", timeout=15)
         worker2.wait_until_succeeds(f"grep -qx completed {queue}/{selected}/result", timeout=30)
+        # The scheduler holds a job no worker can run and says why.
+        huge = alice("compute submit --cpus 64 --memory 64M --no-checkpoint -- true").strip()
+        worker1.succeed(tick)
+        status = alice(f"compute status {huge}")
+        t.assertIn("waiting for auto: no worker can run it", status)
+        t.assertIn("worker2: only 4 CPUs", status)
+        record = json.loads(alice(f"compute inspect --json {huge}"))
+        t.assertIn({"host": "worker2", "reason": "only 4 CPUs", "lasting": True}, record["waiting"])
+        # A dispatch pass may hold the job's lock for a moment.
+        cancel = shlex.quote(f"compute cancel {huge}")
+        client.wait_until_succeeds(f"su -l alice -c {cancel}", timeout=30)
 
     with subtest("mode changes adjust the quota of a running job"):
         alice("compute mode quiet")
@@ -437,7 +448,9 @@ pkgs.testers.runNixOSTest {
         # Neither worker can start it now, so the scheduler holds it.
         chosen = alice("compute submit --no-checkpoint -- true").strip()
         worker1.succeed(tick, tick, f"test ! -e {central}/{chosen}/assigned")
-        t.assertIn("waiting for auto", alice(f"compute status {chosen}"))
+        status = alice(f"compute status {chosen}")
+        t.assertIn("waiting for auto (worker1: busy, and a job without", status)
+        t.assertIn("worker2: paused", status)
         alice("compute resume --host worker2")
         worker1.wait_until_succeeds(f"grep -q ^worker2 {central}/{chosen}/assigned", timeout=45)
         alice(f"compute wait {chosen}")

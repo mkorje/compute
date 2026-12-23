@@ -28,15 +28,14 @@ Checked items track implementation. Hardware validation is tracked separately.
 |---:|---|---|
 | 1 | Deploy, then verify auseklis storage, signed closures, a wake cycle and a drain during an update on real hosts | §2, §5, §6, §8.1 |
 | 2 | Test interrupted handoffs, disk exhaustion mid-dump and the DMTCP hang seen on auseklis | §5, §7, §8.1 |
-| 3 | Explain why a job is waiting | §1 |
-| 4 | Budget host RAM for GPU parking and checkpoints | §8.2 |
-| 5 | Wait for VRAM on restore and retry transient failures | §7 |
-| 6 | Evict only enough jobs to relieve memory pressure | §8.3 |
-| 7 | Keep small jobs from starving large ones and rank workers by fit | §1 |
-| 8 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 9 | Arrays and dependencies | §4 |
-| 10 | Avoid repeated input transfers | §5, storage step 9 |
-| 11 | Preflight checkpoints, keep several generations and restore multi-process DMTCP jobs | §7 |
+| 3 | Budget host RAM for GPU parking and checkpoints | §8.2 |
+| 4 | Wait for VRAM on restore and retry transient failures | §7 |
+| 5 | Evict only enough jobs to relieve memory pressure | §8.3 |
+| 6 | Keep small jobs from starving large ones and rank workers by fit | §1 |
+| 7 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
+| 8 | Arrays and dependencies | §4 |
+| 9 | Avoid repeated input transfers | §5, storage step 9 |
+| 10 | Preflight checkpoints, keep several generations and restore multi-process DMTCP jobs | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
 between them. The scheduler now withdraws unstarted jobs on its own, so step 2
@@ -83,7 +82,7 @@ compute nodes
   at a time, so each one's pressure shows before the next starts.
 - [ ] Later, size jobs that omit `--cpus` or `--memory` from measured use
   instead of running them alone, so that a small job does not block others.
-- [ ] Explain why a job is waiting, including which request each worker
+- [x] Explain why a job is waiting, including which request each worker
   cannot satisfy and whether the constraint is temporary.
 - [ ] Rank eligible workers by resource fit as well as queue length and load.
   Test preserving scarce GPU capacity when a CPU job fits another worker.
@@ -332,13 +331,13 @@ when upgrading old queues. Phases 6 and 7 are future work.
 
 | Phase | Deliverable | Verification |
 |---|---|---|
-| 1 | Monitor usable bytes on the actual queue and scheduler filesystems | Report headroom after reserve in `compute nodes` |
-| 2 | Admit `--disk` requests, budget transfers and checkpoints, pause writers under pressure | Test low space at each boundary and resume after recovery |
-| 3 | Reclaim disposable data automatically | Protect uploads in progress, active jobs, last good pairs and uncollected results |
-| 4 | Native Btrfs work subvolumes, read-only paired snapshots and writable rollback | Test reboot, rotation and deletion in an isolated guest |
-| 5 | Optional kernel-enforced Btrfs quota | Bound storage without enabling quotas on an existing host filesystem automatically |
-| 6 | Investigate incremental process images and compression | Measure physical bytes, dump latency and full restore integrity across generations |
-| 7 | Explore incremental Btrfs send/receive for inputs, results and checkpoint replication | Validate the shared parent, isolate receive privileges, retain rsync fallback and test interrupted transfers |
+| 11 | Monitor usable bytes on the actual queue and scheduler filesystems | Report headroom after reserve in `compute nodes` |
+| 12 | Admit `--disk` requests, budget transfers and checkpoints, pause writers under pressure | Test low space at each boundary and resume after recovery |
+| 13 | Reclaim disposable data automatically | Protect uploads in progress, active jobs, last good pairs and uncollected results |
+| 14 | Native Btrfs work subvolumes, read-only paired snapshots and writable rollback | Test reboot, rotation and deletion in an isolated guest |
+| 15 | Optional kernel-enforced Btrfs quota | Bound storage without enabling quotas on an existing host filesystem automatically |
+| 16 | Investigate incremental process images and compression | Measure physical bytes, dump latency and full restore integrity across generations |
+| 17 | Explore incremental Btrfs send/receive for inputs, results and checkpoint replication | Validate the shared parent, isolate receive privileges, retain rsync fallback and test interrupted transfers |
 
 File snapshots share unchanged extents. Independently written process images
 still need a separate budget. Keep the last published pair until its

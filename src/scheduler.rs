@@ -46,6 +46,9 @@ fn eligible(target: &str) -> Result<Vec<String>> {
 }
 
 /// Marks a job whose inputs the scheduler drops once it starts.
+/// Why each eligible worker could not start a held job at the last pass:
+/// one line per worker with the host, 1 if the reason lasts, and the reason.
+pub const WAITING: &str = "waiting";
 pub const RELEASE: &str = "release_input";
 /// Marks a job whose inputs the scheduler has dropped.
 const RELEASED: &str = "input_released";
@@ -482,6 +485,14 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet) -> Result<()> {
         fleet.commit(&host, &job, input);
         Some(host)
     }) else {
+        let reasons: String = fleet
+            .explain(&job, &hosts, input)
+            .into_iter()
+            .map(|(h, r)| format!("{h} {} {}\n", u8::from(r.lasting), r.text))
+            .collect();
+        if read(dir, WAITING) != reasons {
+            publish(dir, WAITING, reasons.as_bytes())?;
+        }
         if wake == "1"
             && dir
                 .join("wake")
@@ -511,6 +522,10 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet) -> Result<()> {
         .spawn()?;
     // Pin before any bytes of the command can reach the worker.
     publish(dir, "assigned", format!("{host} {key}").as_bytes())?;
+    match fs::remove_file(dir.join(WAITING)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        other => other?,
+    }
     let mut pipe = child.stdin.take().unwrap();
     let sent = pipe
         .write_all(&(data.len() as u64).to_be_bytes())

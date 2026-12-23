@@ -266,17 +266,43 @@ pub fn progress(dir: &Path) -> String {
     line.trim().chars().take(80).collect()
 }
 
+/// Why each worker could not start a held job: host, whether the reason
+/// lasts, and the reason.
+pub fn waiting(dir: &Path) -> Vec<(String, bool, String)> {
+    read(dir, crate::scheduler::WAITING)
+        .lines()
+        .filter_map(|line| {
+            let (host, rest) = line.split_once(' ')?;
+            let (lasting, reason) = rest.split_once(' ')?;
+            Some((host.into(), lasting == "1", reason.into()))
+        })
+        .collect()
+}
+
+fn held(dir: &Path) -> String {
+    let target = read(dir, "route");
+    let target = target.split_whitespace().next().unwrap_or("worker");
+    let reasons = waiting(dir);
+    if reasons.is_empty() {
+        return format!("waiting for {target}");
+    }
+    let list = reasons
+        .iter()
+        .map(|(host, _, reason)| format!("{host}: {reason}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if reasons.iter().all(|(_, lasting, _)| *lasting) {
+        format!("waiting for {target}: no worker can run it ({list})")
+    } else {
+        format!("waiting for {target} ({list})")
+    }
+}
+
 pub fn state(dir: &Path, gpu: bool) -> String {
     let report = progress(dir);
     let state = match phase(dir, gpu) {
         "assigned" => format!("assigned to {} ({})", host(dir), read(dir, "progress")),
-        "waiting" => format!(
-            "waiting for {}",
-            read(dir, "route")
-                .split_whitespace()
-                .next()
-                .unwrap_or("worker")
-        ),
+        "waiting" => held(dir),
         phase @ ("running" | "paused") if !report.is_empty() => format!("{phase}: {report}"),
         "running" => "running / recovering".into(),
         "waiting_for_disk" => "waiting for disk space".into(),
@@ -405,6 +431,17 @@ pub fn inspect(id: &str, json: bool) -> Result<()> {
     ] {
         fields.push((key, number(&d, key).to_string()));
     }
+    let waiting: Vec<_> = waiting(&d)
+        .iter()
+        .map(|(host, lasting, reason)| {
+            format!(
+                r#"{{"host":{},"reason":{},"lasting":{lasting}}}"#,
+                quote(host),
+                quote(reason)
+            )
+        })
+        .collect();
+    fields.push(("waiting", format!("[{}]", waiting.join(","))));
     if json {
         println!(
             "{{{}}}",
@@ -663,6 +700,26 @@ mod tests {
         assert!(fifo.unwrap().success());
         assert_eq!(progress(&dir), "");
         assert!(queue::read_job_file(&report).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_held_job_says_why_each_worker_cannot_start_it() {
+        let dir = std::env::temp_dir().join(format!("compute-held-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("route"), "auto 0").unwrap();
+        assert_eq!(held(&dir), "waiting for auto");
+        let waiting = dir.join(crate::scheduler::WAITING);
+        fs::write(&waiting, "a 0 3 CPUs free, needs 4\nb 1 only 2 CPUs\n").unwrap();
+        assert_eq!(
+            held(&dir),
+            "waiting for auto (a: 3 CPUs free, needs 4; b: only 2 CPUs)"
+        );
+        fs::write(&waiting, "b 1 only 2 CPUs\n").unwrap();
+        assert_eq!(
+            held(&dir),
+            "waiting for auto: no worker can run it (b: only 2 CPUs)"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

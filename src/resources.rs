@@ -32,6 +32,11 @@ pub fn size(value: &str) -> Result<u64> {
         .ok_or_else(|| "size overflow".into())
 }
 
+/// BYTES in GiB with one decimal, for explanations.
+pub fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
 /// A worker owns one delegated service subtree. Move the child before exec
 /// so allocations from the workload, its helpers and restored tasks count.
 pub struct Budget {

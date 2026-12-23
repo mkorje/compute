@@ -107,6 +107,13 @@ wins, then the lowest load per CPU. Each dispatch pass probes every worker
 once and counts the jobs it assigns against that worker's free capacity.
 A job that still waits unstarted two minutes after delivery, while another
 eligible worker could start it, is withdrawn and placed again.
+`compute status ID` explains a held job with each eligible worker's first
+unmet condition, such as `waiting for auto (meness: 3 CPUs free, needs 4;
+auseklis: unreachable)`. Free CPUs, RAM, VRAM and disk, pauses, drains and
+reachability can change. If every worker lacks enough CPUs, a GPU or CRIU,
+status says no worker can run it, and the job waits until you cancel it or
+the fleet changes. `compute inspect --json` lists the same reasons under
+`waiting`, each with `lasting` set for those that do not change.
 Use `compute submit --host desktop --wake --gpu -- ./train` to request wake
 when no worker can start the job. Only unreachable workers are woken. Wake
 attempts are spaced at least five minutes apart per job.

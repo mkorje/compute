@@ -1051,11 +1051,32 @@ impl Capacity {
     /// Whether a job with this request, needing NEEDED bytes of disk, can
     /// start now. A job without CPU or memory requests runs alone.
     pub fn admits(&self, r: &crate::resources::Request, needed: u64) -> bool {
-        needed < self.disk
-            && (self.running == 0 || (r.cpus > 0 && r.memory > 0 && !(r.gpu && self.gpu)))
-            && (r.gpu || self.slots > 0)
-            && r.memory <= self.memory
-            && r.cpus <= self.room(r.gpu)
+        self.shortfall(r, needed).is_none()
+    }
+
+    /// Why a job with this request cannot start now, if it cannot.
+    pub fn shortfall(&self, r: &crate::resources::Request, needed: u64) -> Option<String> {
+        use crate::resources::gib;
+        let room = self.room(r.gpu);
+        Some(if needed >= self.disk {
+            format!(
+                "{} of disk space free, needs {}",
+                gib(self.disk),
+                gib(needed)
+            )
+        } else if self.running > 0 && (r.cpus == 0 || r.memory == 0) {
+            "busy, and a job without --cpus and --memory runs alone".into()
+        } else if r.gpu && self.gpu {
+            "GPU in use".into()
+        } else if !r.gpu && self.slots == 0 {
+            "running maxJobs jobs".into()
+        } else if r.memory > self.memory {
+            format!("{} RAM free, needs {}", gib(self.memory), gib(r.memory))
+        } else if r.cpus > room {
+            format!("{room} CPUs free, needs {}", r.cpus)
+        } else {
+            return None;
+        })
     }
 
     /// Count an admitted job as started. Workers count the jobs waiting
@@ -1568,10 +1589,32 @@ mod tests {
             (4, 3 << 30, 90, 1, 0)
         );
         // maxJobs is reached for CPU jobs, but the GPU has its own service.
-        assert!(!free.admits(&cpu.request, 10));
+        let full = free.shortfall(&cpu.request, 10);
+        assert_eq!(full.as_deref(), Some("running maxJobs jobs"));
         assert!(free.admits(&gpu.request, 10));
         free.commit(&gpu.request, 10);
-        assert!(free.gpu && !free.admits(&gpu.request, 10));
+        let taken = free.shortfall(&gpu.request, 10);
+        assert_eq!(taken.as_deref(), Some("GPU in use"));
+        free.slots = 1;
+        let ram = free.shortfall(
+            &submission(&["--cpus", "1", "--memory", "4G", "--", "true"])
+                .unwrap()
+                .request,
+            10,
+        );
+        assert_eq!(ram.as_deref(), Some("2.0 GiB RAM free, needs 4.0 GiB"));
+        let cpus = free.shortfall(
+            &submission(&["--cpus", "4", "--memory", "1G", "--", "true"])
+                .unwrap()
+                .request,
+            10,
+        );
+        assert_eq!(cpus.as_deref(), Some("3 CPUs free, needs 4"));
+        let disk = free.shortfall(&cpu.request, 80);
+        assert_eq!(
+            disk.as_deref(),
+            Some("0.0 GiB of disk space free, needs 0.0 GiB")
+        );
         // A job without requests takes everything.
         let alone = submission(&["--", "true"]).unwrap();
         let mut idle = Capacity {
