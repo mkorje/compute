@@ -26,7 +26,7 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Repeat the drain during an update on laima with the clock fix, and make room on auseklis | §5, §8.1 |
+| 1 | Repeat the drain during an update on laima with the clock fix | §5 |
 | 2 | Extend interruption tests to pinned, paused, retried and checkpointed handoffs and to a full disk during collection | §5, §8.1 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
 | 4 | Arrays and dependencies | §4 |
@@ -400,11 +400,12 @@ including when both roles share a filesystem.
   after cleanup without rerunning a job.
 - [ ] Reclaim abandoned partial checkpoint generations after a crash. Never
   delete the published pair or use age alone to classify in-flight writes.
-- [ ] Make room on auseklis before large runs. The queue shares the root
+- [x] Make room on auseklis before large runs. The queue shares the root
   filesystem, which was 95% full on 2026-12-23 with 27 GB free, so the
-  worker advertised 18 GiB after its 8 GiB reserve. The separate data
-  volume was also nearly full at an earlier check. Recheck free space
-  before moving the queue.
+  worker advertised 18 GiB after its 8 GiB reserve. Later that day it had
+  51 GB free and advertised 42.8 GiB. The separate data volume was also
+  nearly full at an earlier check. Recheck free space before moving the
+  queue.
 
 ### 8.2. Host RAM for GPU parking and checkpoints · critical
 
