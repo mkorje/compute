@@ -185,8 +185,10 @@ sibling dotfiles input.
   with a hardware-backed key. Keep the GPU available for Frigate and AI.
   Selection probes use BatchMode, so a key that prompts for a PIN makes a
   worker look unreachable. Check this before relying on automatic placement.
-- auseklis is the desktop. The user confirmed enp7s0 reports
-  `Supports Wake-on: pumbg` and `Wake-on: g`. A real wake cycle is untested.
+- auseklis is the desktop. The user confirmed its LAN interface, now lan0,
+  reports `Supports Wake-on: pumbg` and `Wake-on: g`. On 2026-12-23
+  `--wake` woke it from sleep and from hibernation, which waits for the
+  LUKS passphrase. It hibernates two hours after suspending.
   Tailscale was stopped on the desktop. A relay on meness can broadcast
   on the LAN. The laptop aizsaule uses the OPNsense subnet route and is client-only.
   Verify connectivity and SSH aliases before assuming access.

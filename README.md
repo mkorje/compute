@@ -127,7 +127,9 @@ the fleet changes. `compute inspect --json` lists the same reasons under
 Use `compute submit --host desktop --wake --gpu -- ./train` to request wake
 when no worker can start the job. Only unreachable workers are woken. Wake
 attempts are spaced at least five minutes apart per job.
-`compute wake desktop` sends one packet immediately.
+`compute wake desktop` sends one packet immediately. A worker that wakes
+from hibernation or power off with an encrypted disk waits for its
+passphrase, and the job waits with it.
 
 Persist the following directories on impermanent machines, each with mode
 0700 and the indicated owner and group:

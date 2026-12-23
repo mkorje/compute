@@ -26,7 +26,7 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Verify a wake cycle and a drain during an update on real hosts, and make room on auseklis | §5, §6, §8.1 |
+| 1 | Repeat the drain during an update on laima with the clock fix, and make room on auseklis | §5, §8.1 |
 | 2 | Extend interruption tests to pinned, paused, retried and checkpointed handoffs and to a full disk during collection | §5, §8.1 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
 | 4 | Arrays and dependencies | §4 |
@@ -268,7 +268,16 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [ ] Add hardware CPU power limits. The current quiet profile limits CPU time.
 - [x] Send a Wake-on-LAN packet through a configured relay.
 - [x] Integrate automatic wake with submission.
-- [ ] Verify a real wake cycle.
+- [x] Verify a real wake cycle. On 2026-12-23 jobs submitted from
+  aizsaule with `--wake` woke auseklis from sleep and from hibernation. From
+  sleep its link was up 2 seconds after resume and the queue started 2
+  seconds later. Hibernation resumes only after someone enters the LUKS
+  passphrase at the console, and auseklis hibernates two hours after it
+  suspends, so only the first two hours allow an unattended wake.
+- [ ] Decide whether auseklis should accept unattended wakes after it
+  hibernates, through a longer `HibernateDelaySec`, TPM2 unlocking or an
+  SSH unlock in the initrd. Each weakens the disk encryption or the power
+  saving, so this is the owner's choice.
 - [ ] Track who woke a machine. Only return it to sleep after remote work if compute woke it and nobody has started using it.
 - [x] Offer idle-only execution based on the local seat's logind idle hint.
 - [ ] Add overnight scheduling windows.
