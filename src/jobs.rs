@@ -3,7 +3,7 @@ use crate::queue::{self, publish};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -405,15 +405,23 @@ pub fn checkpoint(dir: &Path) -> (u64, Option<SystemTime>) {
     let task = dir.join("compute/jobs/task");
     let current = task.join("current");
     let images = if current.exists() { current } else { task };
+    let files: Vec<PathBuf> = if crate::snapshot::generational(&images).unwrap_or(false) {
+        crate::snapshot::newest(&images).unwrap_or_default()
+    } else {
+        fs::read_dir(images)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|file| file.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "dmtcp" || e == "img"))
+            .collect()
+    };
     let mut bytes = 0;
     let mut newest = None;
-    for file in fs::read_dir(images).into_iter().flatten().flatten() {
-        let path = file.path();
-        if path.extension().is_some_and(|e| e == "dmtcp" || e == "img") {
-            bytes = u64::saturating_add(bytes, size(&path));
-            if let Ok(m) = file.metadata().and_then(|m| m.modified()) {
-                newest = newest.max(Some(m));
-            }
+    for path in files {
+        bytes = u64::saturating_add(bytes, size(&path));
+        if let Ok(m) = path.symlink_metadata().and_then(|m| m.modified()) {
+            newest = newest.max(Some(m));
         }
     }
     (bytes, newest)

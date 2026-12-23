@@ -94,7 +94,7 @@ pub fn parking(dir: &Path, r: &crate::resources::Request) -> u64 {
 }
 
 // Shared by x86, Arm, RISC-V and PowerPC.
-const O_NONBLOCK: i32 = 0o4000;
+pub const O_NONBLOCK: i32 = 0o4000;
 
 /// Open a regular file in a job directory. A job can plant a symlink or a
 /// FIFO there, and controls and the drain run outside the job's sandbox, so

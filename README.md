@@ -208,15 +208,15 @@ The default configuration runs one queued CPU job at a time. Checkpointing defau
 A planned stop or reboot first requests a fresh checkpoint, while power loss
 recovers the last saved one. An interruption before the first checkpoint can
 leave the job failed.
-compute restores a DMTCP job only if it had a single process at the
-checkpoint. A child process, such as a command run by a shell script, a
-build or Python's `subprocess` or `multiprocessing`, makes that checkpoint
-and every later one unusable, even if the child is brief. The job log says
-so at the first such checkpoint. A pause then suspends the job in memory
-at once and manual checkpoints fail. A stop or reboot fails the job, or
-rolls a paired job back to its last single-process snapshot. DMTCP's
-periodic checkpoints continue. Submit such jobs with `--criu` on workers
-that enable it, or with `--no-checkpoint`.
+A DMTCP checkpoint holds every process of the job, such as the commands a
+shell script runs or the workers of Python's `subprocess` and
+`multiprocessing`, and a restore brings back exactly those. Each checkpoint
+keeps its images in a directory of its own, so an exited child's image is
+never restored, and older checkpoints go once a newer one is complete. If
+a process dies while writing its image, as on a full disk, compute ends the
+whole job, which resumes from its last complete checkpoint. A job that
+started under a version of compute from before this restores only while
+it has a single process.
 A restored DMTCP job's monotonic and boot clocks continue from its last
 checkpoint, as if no time had passed. A sleep or timeout that it was in
 resumes where it stopped, even though the host's clocks restart at boot.
@@ -831,7 +831,7 @@ The worker keeps an uncollected result until the scheduler acknowledges it.
 ## Checkpoint the working directory
 
 For a queue on Btrfs or another filesystem with reflink support, opt in with
-`services.compute.worker.snapshotWork = true;`. This applies to new single-process
+`services.compute.worker.snapshotWork = true;`. This applies to new
 DMTCP jobs and CRIU jobs, including CUDA. Ordinary foreground commands and jobs submitted with
 `--no-checkpoint` are unaffected.
 

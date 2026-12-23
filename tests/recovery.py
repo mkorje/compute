@@ -1,5 +1,6 @@
 """Exercise the packaged DMTCP hook on a reflink-capable filesystem."""
 
+import ctypes
 import os
 from pathlib import Path
 import resource
@@ -124,46 +125,31 @@ def test_clocks(executable, root):
         assert all(0 < step < 5 for step in steps), lines
 
 
-def test_several_processes(executable, root):
-    """compute restores one DMTCP process, so a job with a child cannot be saved."""
+def test_child_processes(executable, root):
+    """A job restores with every child it had at the checkpoint, and no exited one."""
     os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
     (root / "pending").mkdir()
+    # The shell forks a short-lived sleep at every step besides its Python child.
+    family = (
+        f'{sys.executable} -c "$1" & i=0; while [ $i -lt 30 ]; do'
+        " i=$((i+1)); echo $i >> shell; sleep 0.2; done; wait"
+    )
     job_id = subprocess.check_output(
-        [executable, "worker", "submit", "--interval", "1", "--", "sh", "-c", "sleep 600 & wait"],
+        [executable, "worker", "submit", "--", "sh", "-c", family, "sh", WORKLOAD.replace("STEPS", "40")],
         text=True,
     ).strip()
-    job = root / job_id
-    runtime = root / "runtime"
-    runtime.mkdir()
-    env = dict(os.environ, COMPUTE_RUNTIME=str(runtime))
-    process = subprocess.Popen(
-        [executable, "queue-drain"], env=env, start_new_session=True
-    )
-    try:
-        deadline = time.monotonic() + 20
-        while not (job / "compute/jobs/task/multiprocess").exists():
-            if process.poll() is not None or time.monotonic() >= deadline:
-                raise RuntimeError((job / "log").read_text())
-            time.sleep(0.1)
-        started = time.monotonic()
-        request = subprocess.run(
-            [executable, "checkpoint-active"], env=env, capture_output=True, text=True, timeout=30
-        )
-        assert request.returncode != 0, request
-        assert "more than one process" in request.stderr, request
-        # Without the marker this waited 60 seconds for a usable image.
-        assert time.monotonic() - started < 5
-    finally:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-    log = (job / "log").read_text()
-    assert log.count("now has more than one process") == 1, log
-    assert "could not save snapshot" not in log, log
-    subprocess.run([executable, "queue-drain"], check=True, timeout=30)
-    log = (job / "log").read_text()
-    assert (job / "result").read_text().startswith("failed"), log
-    assert "cannot resume: the job had more than one process" in log, log
+    job, task = root / job_id, root / job_id / "compute/jobs/task"
+    log = lambda: (job / "log").read_text()
+    interrupt(executable, job, root / "first", "shell")
+    interrupt(executable, job, root / "second", "shell")
+    # A restore starts from one checkpoint and keeps no other.
+    assert len(list(task.glob("generation-*"))) <= 2, log()
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    assert (job / "work/shell").read_text().splitlines() == list(map(str, range(1, 31))), log()
+    assert (job / "work/numbers").read_text().splitlines() == list(map(str, range(40))), log()
+    for message in ("more than one process", "could not save snapshot", "no confirmed"):
+        assert message not in log(), log()
 
 
 def wait(what, condition, timeout=30):
@@ -223,6 +209,52 @@ def test_failed_dump(executable, root):
     assert log().count("manual checkpoint complete") == 1, log()
     assert "manual checkpoint failed: the job ended while writing" in log(), log()
     assert not list(task.glob("*.temp")), log()
+
+
+def test_lost_child_image(executable, root):
+    """A job whose child dies writing its image resumes from its last complete pair."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    family = (
+        f'{sys.executable} -c "$1" & i=0; while [ $i -lt 30 ]; do'
+        " i=$((i+1)); echo $i >> shell; sleep 0.2; done; wait"
+    )
+    workload = WORKLOAD.replace("STEPS", "40") + "# lost-child-test\n"
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", "sh", "-c", family, "sh", workload], text=True
+    ).strip()
+    job, task = root / job_id, root / job_id / "compute/jobs/task"
+    log = lambda: (job / "log").read_text()
+    runtime = root / "runtime"
+    runtime.mkdir()
+    env = dict(os.environ, COMPUTE_RUNTIME=str(runtime))
+    drain = subprocess.Popen([executable, "queue-drain"], env=env, start_new_session=True)
+    try:
+        wait("the job", lambda: (runtime / "port").exists())
+        wait("the child", lambda: (job / "work/numbers").exists())
+        checkpoint = [executable, "worker", "checkpoint", job_id]
+        subprocess.run(checkpoint, check=True)
+        wait("the first pair", lambda: "manual checkpoint complete" in log())
+        # Only the child's next image fails, and the shell's completes.
+        (pid,) = [
+            int(proc.name)
+            for proc in Path("/proc").glob("[0-9]*")
+            if is_workload(proc, b"lost-child-test")
+        ]
+        resource.prlimit(pid, resource.RLIMIT_FSIZE, (4096, 4096))
+        subprocess.run(checkpoint, check=True)
+        wait("the lost image", lambda: "ended while writing its checkpoint image" in log(), timeout=60)
+        drain.wait(timeout=60)
+    finally:
+        if drain.poll() is None:
+            os.killpg(drain.pid, signal.SIGKILL)
+        drain.wait()
+    assert drain.returncode == 0, log()
+    assert (job / "result").read_text() == "completed", log()
+    assert (job / "work/shell").read_text().splitlines() == list(map(str, range(1, 31))), log()
+    assert (job / "work/numbers").read_text().splitlines() == list(map(str, range(40))), log()
+    assert log().count("ended while writing a checkpoint") == 1, log()
+    assert not list(task.glob("**/*.temp")), log()
 
 
 def test_memory_eviction(executable, root):
@@ -301,6 +333,10 @@ def test_memory_eviction(executable, root):
 
 
 if __name__ == "__main__":
+    # nix develop turns off address space randomization, without which a
+    # program that a DMTCP job runs crashes as it starts. Workers keep it.
+    libc = ctypes.CDLL(None)
+    libc.personality(libc.personality(0xFFFFFFFF) & ~0x0040000)
     # Jobs cannot write to /tmp when the queue lives there, and DMTCP needs
     # it. Snapshots need a reflink-capable filesystem.
     base = os.environ.get("COMPUTE_TEST_DIR") or os.path.expanduser("~/.cache")
@@ -310,8 +346,10 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
         test_clocks(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
-        test_several_processes(sys.argv[1], Path(tmp))
+        test_child_processes(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
         test_failed_dump(sys.argv[1], Path(tmp))
+    with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
+        test_lost_child_image(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
         test_memory_eviction(sys.argv[1], Path(tmp))

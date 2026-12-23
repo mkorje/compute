@@ -1,19 +1,26 @@
 { pkgs, module }:
 let
   python = pkgs.lib.getExe pkgs.python3;
-  # Appends consecutive integers until released. Pairing an image with the
-  # wrong working tree leaves a gap or a duplicate line. Its monotonic clock
+  # Appends consecutive integers until released, and so does a child it
+  # starts, so every checkpoint holds two processes. Pairing images with the
+  # wrong working tree leaves a gap or a duplicate line. The monotonic clock
   # must never run backwards, even when the guest's restarts lower.
   queued = pkgs.writeText "queued.py" ''
-    import os, sys, time
+    import os, subprocess, sys, time
+    child = sys.argv[2:] == ["child"]
+    if not child:
+        helper = subprocess.Popen([sys.executable, __file__, sys.argv[1], "child"])
     i = 0
     while not os.path.exists(sys.argv[1]):
-        with open("numbers", "a") as output:
+        with open("children" if child else "numbers", "a") as output:
             print(i, file=output)
-        with open("clocks", "a") as output:
-            print(time.monotonic(), file=output)
+        if not child:
+            with open("clocks", "a") as output:
+                print(time.monotonic(), file=output)
         i += 1
         time.sleep(0.1)
+    if not child:
+        sys.exit(helper.wait())
   '';
   # Reports what a queued job can reach outside its own directory.
   probe = pkgs.writeText "probe.py" ''
@@ -140,9 +147,7 @@ pkgs.testers.runNixOSTest {
 
 
     def pair():
-        return worker.succeed(
-            f"readlink {task}/current && stat -L -c %i {task}/current/image.dmtcp"
-        )
+        return worker.succeed(f"readlink {task}/current && stat -L -c %i {task}/current/*.dmtcp")
 
 
     def as_tester(command):
@@ -202,6 +207,7 @@ pkgs.testers.runNixOSTest {
         t.assertNotIn("XDG_STATE_HOME", environment)
         as_tester(f"compute worker checkpoint {job_id}")
         worker.wait_until_succeeds(f"grep -q 'manual checkpoint complete' {job}/log", timeout=60)
+        worker.succeed(f"test $(ls {task}/current/*.dmtcp | wc -l) = 2")
         worker.succeed(f"nix-store -q --roots ${queued} | grep -F {job}/roots/")
         worker.succeed(f"nix-store -q --roots ${python} | grep -F {job}/roots/")
 
@@ -249,14 +255,14 @@ pkgs.testers.runNixOSTest {
             worker.succeed(f"btrfs filesystem sync {queue}")
             limit = int(worker.succeed(f"cat {group}/max_referenced"))
             used = int(worker.succeed(f"cat {group}/referenced"))
-            image = int(worker.succeed(f"stat -L -c %s {task}/current/image.dmtcp"))
+            image = sum(map(int, worker.succeed(f"stat -L -c %s {task}/current/*.dmtcp").split()))
             reserve = min(limit // 20, 64 << 20)
             # Leave room for the checkpoint's own disk check, then use up the
             # rest of the quota once the next periodic dump has begun.
             worker.succeed(
                 f"fallocate -l {limit - used - reserve - image - (2 << 20)} {filler}",
                 f"btrfs filesystem sync {queue}",
-                f"timeout 30 sh -c 'until ls {task}/*.temp; do :; done' > /dev/null 2>&1"
+                f"timeout 30 sh -c 'until ls {task}/generation-*/*.temp; do :; done' > /dev/null 2>&1"
                 f" && dd if=/dev/zero of={filler}2 bs=64k 2> /dev/null || true",
             )
             try:
@@ -274,9 +280,15 @@ pkgs.testers.runNixOSTest {
         worker.fail("pgrep -u tester -f ${queued}")
         worker.succeed("systemctl is-active compute-queue.service", f"test ! -e {job}/result")
         worker.succeed(f"rm -f {filler} {filler}2", f"btrfs filesystem sync {queue}")
-        worker.wait_until_succeeds(
-            f"grep -q 'ended while writing a checkpoint' {job}/log", timeout=30
-        )
+        # If a process other than the job's first ended, the others wait
+        # half a minute for its image before the job ends.
+        try:
+            worker.wait_until_succeeds(
+                f"grep -q 'ended while writing a checkpoint' {job}/log", timeout=90
+            )
+        except Exception:
+            print(worker.execute(f"tail -n 20 {job}/log; ls -la {task}/generation-*")[1])
+            raise
         count = wait_for_lines(count + 20)
 
     with subtest("a planned shutdown checkpoints the running job"):
@@ -312,12 +324,18 @@ pkgs.testers.runNixOSTest {
         output = worker.succeed(f"cat {numbers}").split()
         t.assertGreaterEqual(len(output), count)
         t.assertEqual(output, [str(i) for i in range(len(output))])
+        # The child starts a moment after its parent.
+        children = worker.succeed(f"cat {job}/work/children").split()
+        t.assertGreaterEqual(len(children), len(output) - 10)
+        t.assertEqual(children, [str(i) for i in range(len(children))])
         clocks = [float(value) for value in worker.succeed(f"cat {job}/work/clocks").split()]
         t.assertEqual(clocks, sorted(clocks))
         worker.succeed(f"test -s {task}/clock")
         worker.fail(f"grep -q \"'s clocks\" {job}/log")
         worker.fail(f"find {job}/work -name 'extra*' -o -name blocker | grep .")
-        worker.fail(f"ls {task}/*.temp")
+        worker.fail(f"find {task} -name '*.temp' | grep .")
+        # Superseded checkpoints, with any exited process's image, are gone.
+        worker.succeed(f"test $(find {task} -maxdepth 1 -name 'generation-*' | wc -l) -le 1")
         t.assertIn(f"{job_id}  completed", worker.succeed("runuser -u tester -- compute worker status"))
         worker.succeed(f"test ! -e {job}/roots", f"test ! -e {task}/roots")
         worker.fail(f"grep -q 'not protected' {job}/log")

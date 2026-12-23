@@ -1,5 +1,6 @@
 // DMTCP calls PRECHECKPOINT with application threads stopped, before it
-// writes the image, and RESUME with the new image installed.
+// writes the image, and RESUME with the new image installed. Every process
+// of the job runs these hooks.
 // Keep filesystem operations outside the checkpointed address space.
 #define _GNU_SOURCE
 #include <version.h>
@@ -29,12 +30,45 @@ static int write_all(int fd, const char *data, size_t len) {
     return 0;
 }
 
+#define GENERATION "generation-"
+
+// The job's DMTCP directory. Each checkpoint's images go in a generation
+// directory inside it, which then holds exactly the processes alive at that
+// checkpoint, so an exited child's image is never restored.
+static int job_dir(char *out, size_t size) {
+    const char *dir = dmtcp_get_ckpt_dir();
+    const char *slash = strrchr(dir, '/');
+    size_t len = strlen(dir);
+    if (slash != NULL && strncmp(slash + 1, GENERATION, strlen(GENERATION)) == 0) {
+        len = (size_t)(slash - dir);
+    }
+    if (len == 0 || len >= size) {
+        return -1;
+    }
+    memcpy(out, dir, len);
+    out[len] = '\0';
+    return 0;
+}
+
+// DMTCP numbers checkpoints across restarts, so a restored job continues
+// after the generation it came from.
+static void enter_generation(const char *dir) {
+    char generation[PATH_MAX];
+    int len = snprintf(generation, sizeof(generation), "%s/" GENERATION "%u", dir,
+                       dmtcp_get_generation());
+    if (len <= 0 || (size_t)len >= sizeof(generation)) {
+        fprintf(stderr, "compute: cannot name the checkpoint's directory: path too long\n");
+        return;
+    }
+    dmtcp_set_ckpt_dir(generation);
+}
+
 // Record the clocks that the image's absolute deadlines refer to. No thread
 // of the job can read a later time before the image is written, so the
 // record bounds them, and compute restores the job's clocks from it. It is
-// durable before the image, and a failure keeps an earlier record.
-static void record_clocks(void) {
-    const char *dir = dmtcp_get_ckpt_dir();
+// durable before the image, and a failure keeps an earlier record. Each
+// process writes its own temporary file, and any record will do.
+static void record_clocks(const char *dir) {
     char path[PATH_MAX], temp[PATH_MAX], text[96];
     struct timespec monotonic, boottime;
     if (clock_gettime(CLOCK_MONOTONIC, &monotonic) != 0 ||
@@ -46,7 +80,7 @@ static void record_clocks(void) {
                             (long long)monotonic.tv_sec, monotonic.tv_nsec,
                             (long long)boottime.tv_sec, boottime.tv_nsec);
     int path_len = snprintf(path, sizeof(path), "%s/clock", dir);
-    int temp_len = snprintf(temp, sizeof(temp), "%s/clock.new", dir);
+    int temp_len = snprintf(temp, sizeof(temp), "%s/clock.%s.new", dir, dmtcp_get_uniquepid_str());
     if (text_len <= 0 || (size_t)text_len >= sizeof(text) || path_len <= 0 ||
         (size_t)path_len >= sizeof(path) || temp_len <= 0 || (size_t)temp_len >= sizeof(temp)) {
         fprintf(stderr, "compute: cannot record the job's clocks: path too long\n");
@@ -76,9 +110,9 @@ static void record_clocks(void) {
     }
 }
 
-// A paired job waits until compute has copied its working tree.
-static void confirm_snapshot(void) {
-    const char *dir = dmtcp_get_ckpt_dir();
+// A paired job waits until compute has copied its working tree. Every
+// process waits, so none can change the tree before the copy.
+static void confirm_snapshot(const char *dir) {
     char paired[PATH_MAX];
     int paired_len = snprintf(paired, sizeof(paired), "%s/paired", dir);
     if (paired_len <= 0 || (size_t)paired_len >= sizeof(paired) || access(paired, F_OK) != 0) {
@@ -104,16 +138,26 @@ static void confirm_snapshot(void) {
 }
 
 static void on_event(DmtcpEvent_t event, DmtcpEventData_t *data) {
+    char dir[PATH_MAX];
+    if (event != DMTCP_EVENT_PRECHECKPOINT && event != DMTCP_EVENT_RESUME) {
+        return;
+    }
+    if (job_dir(dir, sizeof(dir)) != 0) {
+        fprintf(stderr, "compute: cannot find the job's checkpoint directory\n");
+        return;
+    }
     if (event == DMTCP_EVENT_PRECHECKPOINT) {
-        record_clocks();
-    } else if (event == DMTCP_EVENT_RESUME) {
-        confirm_snapshot();
+        enter_generation(dir);
+        record_clocks(dir);
+    } else {
+        confirm_snapshot(dir);
     }
 }
 
 static DmtcpPluginDescriptor_t plugin = {
     DMTCP_PLUGIN_API_VERSION, DMTCP_PACKAGE_VERSION,
-    "compute", "compute", "", "Record the job's clocks and pair its files with each image",
+    "compute", "compute", "",
+    "Keep each checkpoint's images apart, record the job's clocks and pair its files with them",
     on_event
 };
 DMTCP_DECL_PLUGIN(plugin)

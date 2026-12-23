@@ -27,12 +27,11 @@ Checked items track implementation. Hardware validation is tracked separately.
 | Order | Next milestone | Where |
 |---:|---|---|
 | 1 | Check whether CRIU jobs hang after a reboot, like DMTCP jobs did | §7 |
-| 2 | Restore multi-process DMTCP jobs | §7 |
-| 3 | Return a worker that compute woke to sleep, unless someone used it | §6 |
-| 4 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 5 | Arrays and dependencies | §4 |
-| 6 | Avoid repeated input transfers | §5, storage step 9 |
-| 7 | Preflight checkpoints and keep several generations | §7 |
+| 2 | Return a worker that compute woke to sleep, unless someone used it | §6 |
+| 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
+| 4 | Arrays and dependencies | §4 |
+| 5 | Avoid repeated input transfers | §5, storage step 9 |
+| 6 | Preflight checkpoints and keep several generations | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
 between them. The scheduler withdraws unstarted jobs and the worker now
@@ -307,19 +306,25 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   CRIU's capabilities do not reach into one.
 - [x] Detect a DMTCP checkpoint with more than one process, refuse checkpoint
   requests without waiting and explain the failure in the job log.
-- [ ] Restore multi-process DMTCP jobs. Image names persist across
-  checkpoints, so an exited child's image stays beside the live ones. Find
-  each generation's set from DMTCP's restart script or its unique-ckpt
-  plugin, pass every image to `dmtcp_restart` and pair all of them with the
-  working tree. Then retire the image of a child that has since exited.
+- [x] Restore multi-process DMTCP jobs. The hook puts each checkpoint's
+  images in a generation directory, so a set holds exactly the processes
+  alive at that checkpoint. compute restores and pairs the newest whole
+  set and retires older ones. The coordinator lets the other processes
+  continue without one that died writing its image, so compute then ends
+  the job, which resumes from its last whole set. `tests/recovery.py`
+  interrupts a shell with a Python child and loses only the child's image,
+  and `nix/vm-test.nix` takes a two-process job through crashes, a failed
+  dump and reboots. Jobs started under an older hook still restore only
+  with one process.
 - [ ] Capture the DMTCP hang seen on auseklis on 2026-12-22 if it recurs.
   A shell loop's forked child stalled as a periodic checkpoint began, and
   the job stopped without failing. Fifteen fast-forking trials with
   one-second checkpoints and six that cycled pause and resume all
   completed, and the journal kept no job log. Save the job log, `ps` and
-  the coordinator's state next time. The first multi-process image already
-  stops periodic checkpoints. The drain had also kept each dump's exited
-  compressor as a zombie until the job ended, and now collects them.
+  the coordinator's state next time. Multi-process jobs now keep their
+  periodic checkpoints, so watch for it. The drain had also kept each
+  dump's exited compressor as a zombie until the job ended, and now
+  collects them.
   DMTCP 4.1.1 acknowledges `dmtcp_command --interval` but keeps the old
   interval.
 - [x] Pair CRIU images with the working tree, captured after each dump

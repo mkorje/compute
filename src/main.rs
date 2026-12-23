@@ -297,11 +297,6 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             } else {
                 // The drain decides from a file the job can edit.
                 caps::clear()?;
-                // Discard what a failed dump left, so that the drain cannot
-                // mistake a later failure of the job itself for another.
-                for partial in snapshot::partial_images(&dir)? {
-                    fs::remove_file(partial)?;
-                }
                 let paired = dir.join("paired").exists();
                 // A paired job can still roll back to its last single-process pair.
                 if dir.join(snapshot::MULTIPROCESS).exists()
@@ -318,14 +313,18 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                             .into(),
                     );
                 }
-                let image = if paired {
+                let images = if paired {
                     let manager = open_snapshots()?;
-                    let image = manager.restore()?;
+                    let images = manager.restore()?;
                     snapshots = Some(manager);
-                    image
+                    images
                 } else {
-                    snapshot::single_image(&dir)?
+                    snapshot::restore_point(&dir)?
                 };
+                // Discard what other checkpoints and a failed dump left, so
+                // that the drain cannot mistake a later failure of the job
+                // itself for another.
+                snapshot::tidy(&dir, &images[0])?;
                 use std::os::unix::ffi::OsStringExt;
                 let cwd = OsString::from_vec(fs::read(dir.join("cwd"))?);
                 // The restored job takes this working directory, and the
@@ -343,7 +342,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                     })
                     .arg("--ckptdir")
                     .arg(&dir)
-                    .arg(image);
+                    .args(images);
             }
         }
         _ => return Err(HELP.into()),

@@ -1,7 +1,7 @@
 //! Coordinate systemd's ExecStop with the DMTCP or CRIU job in this unit.
 use std::env;
 use std::error::Error;
-use std::fs::{self, File};
+use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,17 +39,22 @@ pub fn registered(runtime: &Path) -> bool {
     runtime.join("port").exists() || runtime.join("criu").exists()
 }
 
-fn image(dir: &Path) -> std::io::Result<Option<(PathBuf, u64)>> {
+/// The newest complete checkpoint in DIR, with an identity that changes
+/// with every new one.
+fn newest(dir: &Path) -> std::io::Result<Option<(Vec<PathBuf>, u64)>> {
     if !dir.try_exists()? {
         return Ok(None);
     }
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "dmtcp") {
-            return Ok(Some((path.clone(), path.metadata()?.ino())));
-        }
+    let images = crate::snapshot::newest(dir)?;
+    let Some(first) = images.first() else {
+        return Ok(None);
+    };
+    // The job's supervisor retires older generations meanwhile.
+    match first.symlink_metadata() {
+        Ok(metadata) => Ok(Some((images, metadata.ino()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    Ok(None)
 }
 
 /// ExecStop: keep the drain from starting more work, then save the running job.
@@ -110,10 +115,13 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
     crate::storage::checkpoint(&images)?;
     let port = fs::read_to_string(&port_file)?.trim().parse::<u16>()?;
     let mut dir = images.clone();
-    if dir.join("paired").exists() {
+    let paired = dir.join("paired").exists();
+    if paired {
         dir.push("current");
     }
-    let previous = image(&dir)?;
+    let identity =
+        |newest: &Option<(Vec<PathBuf>, u64)>| newest.as_ref().map(|(i, ino)| (i[0].clone(), *ino));
+    let previous = identity(&newest(&dir)?);
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut accepted = false;
     let mut refusal = String::new();
@@ -132,18 +140,20 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
         if several() {
             return Err(SEVERAL.into());
         }
-        // The coordinator acknowledges before its writer renames the temporary image.
-        let current = image(&dir)?;
-        if current != previous
-            && let Some((path, _)) = current
+        // The coordinator acknowledges before its writers rename the temporary images.
+        let current = newest(&dir)?;
+        if identity(&current) != previous
+            && let Some((images, _)) = current
         {
-            // An unpaired image directory holds every process. A paired slot
-            // only ever holds one image.
-            if crate::snapshot::single_image(&dir).is_err() {
+            // An older hook writes every process's image into an unpaired job's
+            // directory, where an exited child's image looks like a live one.
+            if !paired && images.len() > 1 && !crate::snapshot::generational(&dir)? {
                 return Err(SEVERAL.into());
             }
-            File::open(path)?.sync_all()?;
-            File::open(dir)?.sync_all()?;
+            // Pairing already made a paired slot durable.
+            if !paired {
+                crate::snapshot::sync_images(&dir, &images)?;
+            }
             return Ok(());
         }
         if Instant::now() >= deadline {

@@ -41,14 +41,23 @@ practical and ordinary commands such as `compute status` over SSH.
   signals and abstract sockets. The drain enters the ruleset last before
   exec, after the cgroup move, and picks a CRIU job's PID range first,
   since /proc is read-only inside. Jobs fail without Landlock.
-- src/main.rs launches or resumes single-process DMTCP jobs for the drain
-  through the internal queue-task verb. Every job goes through the queue,
-  so compute never runs one outside the worker sandbox. src/snapshot.rs
-  marks the first checkpoint with several images, after which requests fail
-  at once and a resume fails unless a paired rollback exists. DMTCP syncs
-  compressed images, but compute must sync its own job metadata before
-  launch. DMTCP ends a job whose image it cannot finish, as on a full
-  disk, so a partial image at exit resumes the job from the last one.
+- src/main.rs launches or resumes DMTCP jobs for the drain through the
+  internal queue-task verb. Every job goes through the queue, so compute
+  never runs one outside the worker sandbox. src/hook.c, loaded into every
+  process of a DMTCP job, puts each checkpoint's images in a generation
+  directory, since image names persist and an exited child's image would
+  otherwise look live. DMTCP renames a generation's images together, so a
+  finished image and no partial one mean a whole set, and DMTCP numbers
+  generations on across restores. src/snapshot.rs restores the newest
+  whole set, removes the rest before a restore and retires older sets once
+  a newer one is durable. Jobs started under an older hook still write
+  every image into the job's directory, where several images mean an
+  unrestorable checkpoint. DMTCP syncs compressed images, but compute must
+  sync its own job metadata before launch. DMTCP ends a job whose image it
+  cannot finish, as on a full disk, so a partial image at exit resumes the
+  job from the last one. The coordinator lets the other processes continue
+  without one that died writing its image, so compute ends the job when a
+  partial image outlasts its finished siblings.
   src/shutdown.rs requests a fresh image before planned stops.
   An image keeps absolute monotonic deadlines, but the clock restarts at
   boot. src/hook.c records the job's clocks before each image, and
@@ -164,10 +173,13 @@ The last test needs a short reflink-capable path outside /tmp, by default
 ~/.cache or COMPUTE_TEST_DIR, a compatible
 Python runtime and local DMTCP sockets. It simulates two interruptions in
 an isolated queue and a restore after a reboot, which needs unprivileged
-user namespaces, then checks that a job with a child process fails fast. The flake check builds generated units and the package,
+user namespaces. It then interrupts a shell with a Python child twice,
+and makes only the child's next image fail. nix develop turns off address
+randomization, which crashes programs that a DMTCP job runs, so the test
+turns it back on. The flake check builds generated units and the package,
 then boots nix/vm-test.nix with KVM. That test puts the queue on Btrfs and
 covers path activation, planned stops, a failed snapshot,
-a forced crash and a planned reboot. Run it alone with
+a forced crash and a planned reboot, with a job of two processes. Run it alone with
 `nix build -L .#checks.x86_64-linux.vm`. nix/ssh-test.nix boots a client
 and two workers to cover staging, fetching and automatic selection over
 real SSH. It also transfers a signed client-only Nix package with an

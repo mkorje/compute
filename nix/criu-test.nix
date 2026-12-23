@@ -257,7 +257,7 @@ pkgs.testers.runNixOSTest {
             f"compute worker submit --interval 2 -- ${python} ${counting} {queue}/never"
         ).strip()
         worker.wait_until_succeeds(
-            f"ls {queue}/{flipped}/compute/jobs/task/*.dmtcp", timeout=60
+            f"ls {queue}/{flipped}/compute/jobs/task/generation-*/*.dmtcp", timeout=60
         )
         as_tester("compute worker pause")
         worker.wait_until_succeeds(
