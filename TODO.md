@@ -26,16 +26,18 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Repeat the drain during an update on laima with the clock fix | §5 |
-| 2 | Extend interruption tests to pinned, paused, retried and checkpointed handoffs and to a full disk during collection | §5, §8.1 |
-| 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 4 | Arrays and dependencies | §4 |
-| 5 | Avoid repeated input transfers | §5, storage step 9 |
-| 6 | Preflight checkpoints, keep several generations and restore multi-process DMTCP jobs | §7 |
+| 1 | Extend interruption tests to pinned, paused, retried and checkpointed handoffs and to a full disk during collection | §5, §8.1 |
+| 2 | Check whether CRIU jobs hang after a reboot, like DMTCP jobs did | §7 |
+| 3 | Restore multi-process DMTCP jobs | §7 |
+| 4 | Return a worker that compute woke to sleep, unless someone used it | §6 |
+| 5 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
+| 6 | Arrays and dependencies | §4 |
+| 7 | Avoid repeated input transfers | §5, storage step 9 |
+| 8 | Preflight checkpoints and keep several generations | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
 between them. The scheduler withdraws unstarted jobs and the worker now
-evicts jobs for memory on its own, so step 2 guards both against duplicate
+evicts jobs for memory on its own, so step 1 guards both against duplicate
 or lost jobs. Add regression tests with each change. Notifications, power policies, migration and
 workload-specific helpers remain on the broader roadmap below.
 
@@ -251,12 +253,15 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   copy proves it came, so the scheduler can place the job again.
 - [ ] Cover pinned, paused, retrying and checkpointed jobs across the same
   interruptions.
-- [ ] Exercise maintenance on a real worker. On 2026-12-23 laima drained,
+- [x] Exercise maintenance on a real worker. On 2026-12-23 laima drained,
   checkpointed its DMTCP job when it rebooted into a new build and resumed
   the job after boot. The job then waited in a sleep it had begun before
   the reboot, since its image kept an absolute monotonic deadline and the
   clock restarts at boot. Restored DMTCP jobs now continue their clocks.
-  Repeat the test once that is deployed.
+  The repeated test passed the same day. A five-minute job wrote every
+  step once, and its monotonic clock ran on from the previous boot's
+  4,820 seconds while laima had been up for 90. laima also started only
+  its one drain.
 - [ ] Integrate scheduled updates with draining, checkpointing at the
   shutdown deadline and resuming after boot. Preserve manual pauses and
   report jobs that cannot survive reboot.
