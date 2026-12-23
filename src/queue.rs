@@ -625,8 +625,9 @@ pub fn draining(root: &Path) -> bool {
     root.join("draining").exists()
 }
 
-// A retry reruns in the job's own working tree, so it stays with its worker.
-fn begun(dir: &Path) -> bool {
+/// Whether a job has run here. A retry reruns in the job's own working
+/// tree, so it stays with its worker.
+pub fn begun(dir: &Path) -> bool {
     dir.join("started").exists() || dir.join("retries").exists()
 }
 

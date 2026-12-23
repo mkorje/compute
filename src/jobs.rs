@@ -262,6 +262,9 @@ pub fn phase(dir: &Path, gpu: bool) -> &'static str {
     }
     if dir.join("started").exists() {
         "running"
+    } else if dir.join("retries").exists() {
+        // Between attempts, in the working tree of the last one.
+        "retrying"
     } else {
         "queued"
     }
@@ -346,6 +349,9 @@ pub fn state(dir: &Path, gpu: bool) -> String {
         }
         phase @ ("running" | "paused") if !report.is_empty() => format!("{phase}: {report}"),
         "running" => "running / recovering".into(),
+        // A job that has run cannot move, so its scheduler must not read
+        // this as a job still waiting to start.
+        "waiting_for_disk" if queue::begun(dir) => "waiting for disk space to continue".into(),
         "waiting_for_disk" => "waiting for disk space".into(),
         phase if !dir.join("result").exists() => phase.into(),
         _ => return read(dir, "result"),

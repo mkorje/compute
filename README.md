@@ -455,7 +455,7 @@ the JSON form also has these fields:
 
 | Field | Meaning |
 |---|---|
-| `state` | `waiting` or `assigned` on the scheduler, then `queued`, `running`, `paused`, `waiting_for_disk` or `cancelling`. Finally `completed`, `failed`, `failed_to_start`, `timed_out`, `interrupted` or `cancelled` |
+| `state` | `waiting` or `assigned` on the scheduler, then `queued`, `running`, `retrying` between automatic retries, `paused`, `waiting_for_disk` or `cancelling`. Finally `completed`, `failed`, `failed_to_start`, `timed_out`, `interrupted` or `cancelled` |
 | `exit_code`, `signal` | The command's exit status and any signal that ended it, or null |
 | `oom` | `{"scope":"limit","limit_bytes":N}` or `{"scope":"host"}` after an out-of-memory kill, or null |
 | `started`, `host` | Whether the job ever started, and the worker it was assigned to |

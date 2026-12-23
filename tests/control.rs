@@ -791,6 +791,43 @@ fn missing_scheduler_never_falls_back_to_a_worker() {
 }
 
 #[test]
+fn a_job_between_retries_says_so() {
+    let q = Queue::new("retrying");
+    let (flaky, flaky_dir) = q.submit(&[
+        "--retries",
+        "1",
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        "echo ran >> count; until test -e fail; do sleep 0.1; done; test $(wc -l < count) -ge 2",
+    ]);
+    let drain = q.drain();
+    wait_for("first attempt", || flaky_dir.join("started").exists());
+    let (_, urgent_dir) = q.submit(&[
+        "--priority",
+        "high",
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        "until test -e finish; do sleep 0.1; done",
+    ]);
+    // The failed attempt frees the drain, which starts the urgent job first.
+    fs::write(flaky_dir.join("work/fail"), "").unwrap();
+    wait_for("urgent job", || urgent_dir.join("started").exists());
+    // A scheduler would otherwise try to move it as a job still waiting to start.
+    let status = String::from_utf8(q.run(&["status", &flaky]).stdout).unwrap();
+    assert!(status.contains("retrying"), "{status}");
+    let info = String::from_utf8(q.run(&["inspect", "--json", &flaky]).stdout).unwrap();
+    assert!(info.contains(r#""state":"retrying""#), "{info}");
+    fs::write(urgent_dir.join("work/finish"), "").unwrap();
+    exits(drain);
+    assert_eq!(read(&flaky_dir.join("result")), "completed");
+    assert_eq!(read(&flaky_dir.join("work/count")).lines().count(), 2);
+}
+
+#[test]
 fn disk_pressure_blocks_admission_and_suspends_without_dumping() {
     use std::os::unix::fs::PermissionsExt;
     let q = Queue::new("disk");
@@ -801,7 +838,7 @@ fn disk_pressure_blocks_admission_and_suspends_without_dumping() {
         .unwrap();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("disk space"));
-    let (_, dir) = q.submit(&[
+    let (id, dir) = q.submit(&[
         "--no-checkpoint",
         "--",
         "sh",
@@ -823,13 +860,11 @@ fn disk_pressure_blocks_admission_and_suspends_without_dumping() {
     .unwrap();
     fs::set_permissions(&stat, fs::Permissions::from_mode(0o755)).unwrap();
     let low = q.0.join("low");
+    let path = format!("{}:{}", q.0.display(), std::env::var("PATH").unwrap());
     let drain = q
         .compute(&["queue-drain"])
         .env("LOW", &low)
-        .env(
-            "PATH",
-            format!("{}:{}", q.0.display(), std::env::var("PATH").unwrap()),
-        )
+        .env("PATH", &path)
         .spawn()
         .unwrap();
     wait_for("start", || dir.join("started").exists());
@@ -839,6 +874,19 @@ fn disk_pressure_blocks_admission_and_suspends_without_dumping() {
             .unwrap_or_default()
             .contains("disk reserve")
     });
+    // A scheduler moves only jobs that wait to start, so a job that has
+    // run says something else.
+    let status = q
+        .compute(&["status", &id])
+        .env("LOW", &low)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        status.contains("waiting for disk space to continue"),
+        "{status}"
+    );
     fs::write(dir.join("work/finish"), "").unwrap();
     sleep(Duration::from_millis(300));
     assert!(!dir.join("result").exists());

@@ -412,7 +412,8 @@ const STUCK: Duration = Duration::from_secs(120);
 
 // The eligible worker that could start the job now, if it has waited
 // unstarted on HOST for too long. That worker's share is counted for the
-// rest of this pass.
+// rest of this pass. A worker reports a job that has run there in other
+// words, such as retrying, since it would refuse to give that job up.
 fn stuck(
     dir: &Path,
     id: &str,
