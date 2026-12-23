@@ -522,6 +522,36 @@ fn an_interrupted_delivery_is_discarded_only_with_evidence() {
 }
 
 #[test]
+fn orphans_that_exit_are_collected_while_the_job_runs() {
+    let q = Queue::new("orphans");
+    // Each subshell exits at once, so its sleep becomes the drain's orphan.
+    let job = "for i in 1 2 3; do (sleep 0.1 &); done; touch started; \
+               while ! test -f release; do sleep 0.05; done";
+    let (_, dir) = q.submit(&["--no-checkpoint", "--", "sh", "-c", job]);
+    let drain = q.drain();
+    let zombies = || {
+        let mut found = 0;
+        for task in fs::read_dir(format!("/proc/{}/task", drain.id())).unwrap() {
+            let children = fs::read_to_string(task.unwrap().path().join("children")).unwrap();
+            for pid in children.split_whitespace() {
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                found += usize::from(
+                    stat.rsplit_once(") ")
+                        .is_some_and(|(_, s)| s.starts_with('Z')),
+                );
+            }
+        }
+        found
+    };
+    wait_for("the job", || dir.join("work/started").exists());
+    sleep(Duration::from_secs(2));
+    let left = zombies();
+    fs::write(dir.join("work/release"), "").unwrap();
+    exits(drain);
+    assert_eq!(left, 0, "exited orphans were left uncollected");
+}
+
+#[test]
 fn one_wait_follows_several_jobs() {
     let q = Queue::new("waits");
     let (ok, _) = q.submit(&["--no-checkpoint", "--", "true"]);

@@ -1017,6 +1017,7 @@ fn watch(
         }
         if Instant::now() >= probe {
             probe = Instant::now() + Duration::from_secs(1);
+            supervise::reap_orphans(child.id())?;
             if let Some(shortfall) = crate::pressure::shortfall()
                 && let Err(err) = choose_victims(root, shortfall)
             {

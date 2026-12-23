@@ -32,7 +32,8 @@ practical and ordinary commands such as `compute status` over SSH.
   as the configured login user. Pause and cancel are marker files, so they
   need no systemd privileges. src/supervise.rs makes the drain a child
   subreaper so that they reach daemonized processes such as DMTCP's
-  coordinator. Jobs can plant symlinks in their own directory, so open
+  coordinator. The drain collects orphans that exit while the job runs,
+  such as DMTCP's image compressors. Jobs can plant symlinks in their own directory, so open
   job files with open_job_file and replace them with publish. sshd reads
   only the module's keys for the dedicated accounts.
 - src/landlock.rs confines each queued job's writes to its job directory,

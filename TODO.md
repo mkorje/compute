@@ -281,11 +281,16 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   each generation's set from DMTCP's restart script or its unique-ckpt
   plugin, pass every image to `dmtcp_restart` and pair all of them with the
   working tree. Then retire the image of a child that has since exited.
-- [ ] Investigate a DMTCP hang on auseklis on 2026-12-22. A shell loop's
-  forked child stalled as a periodic checkpoint began, and the job stopped
-  without failing. Consider stopping periodic checkpoints once a job is
-  known to be unrestorable. DMTCP 4.1.1 acknowledges `dmtcp_command
-  --interval` but keeps the old interval.
+- [ ] Capture the DMTCP hang seen on auseklis on 2026-12-22 if it recurs.
+  A shell loop's forked child stalled as a periodic checkpoint began, and
+  the job stopped without failing. Fifteen fast-forking trials with
+  one-second checkpoints and six that cycled pause and resume all
+  completed, and the journal kept no job log. Save the job log, `ps` and
+  the coordinator's state next time. The first multi-process image already
+  stops periodic checkpoints. The drain had also kept each dump's exited
+  compressor as a zombie until the job ended, and now collects them.
+  DMTCP 4.1.1 acknowledges `dmtcp_command --interval` but keeps the old
+  interval.
 - [x] Pair CRIU images with the working tree, captured after each dump
   before tasks resume.
 - [x] Keep a parked job suspended when VRAM is insufficient. Show the
