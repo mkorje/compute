@@ -294,7 +294,7 @@ pub fn store(
         }
     }
     fs::create_dir(&dir)?;
-    let native = route.is_none() && crate::btrfs::use_native(&root)?;
+    let native = crate::btrfs::use_native(&root)?;
     if let Some(token) = upload {
         if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid upload token".into());
@@ -303,7 +303,9 @@ pub fn store(
         if !source.symlink_metadata()?.is_dir() {
             return Err("missing upload directory".into());
         }
-        if native {
+        if route.is_some() && crate::btrfs::native(&source)? {
+            fs::rename(source, dir.join("work"))?;
+        } else if native {
             crate::btrfs::create(&dir.join("work"), Some(&source))?;
         } else {
             fs::rename(source, dir.join("work"))?;
@@ -312,6 +314,14 @@ pub fn store(
         crate::btrfs::create(&dir.join("work"), None)?;
     } else {
         fs::create_dir(dir.join("work"))?;
+    }
+    // Scheduler inputs are never executed here. Keep them immutable until
+    // clean, including after collection renames work to submitted.
+    if route.is_some() && native {
+        let staging = dir.join("staging");
+        fs::rename(dir.join("work"), &staging)?;
+        crate::btrfs::snapshot(&staging, &dir.join("work"), true)?;
+        crate::btrfs::remove(&staging)?;
     }
     if let Some(env) = job.environment {
         if let Err(error) = crate::nix::prepare(&dir, &env, &args) {

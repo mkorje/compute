@@ -424,7 +424,11 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             // Collection may still hold the lock briefly after publishing the result.
             let lock = File::open(&d)?;
             lock.lock()?;
-            let token = crate::transfer::stage(queue::DEFAULT_ROOT, None, &d.join("work"))?;
+            let token = if queue::scheduling() {
+                crate::scheduler::clone_input(&d)?
+            } else {
+                crate::transfer::stage(queue::DEFAULT_ROOT, None, &d.join("work"))?
+            };
             let command = queue::read_job_file(&d.join("command"))?;
             let id = if queue::scheduling() {
                 let target = read(&d, "target");

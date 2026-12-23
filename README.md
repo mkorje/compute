@@ -342,8 +342,7 @@ including suspension in memory. Enforcement occurs in the supervisor loop
 and can be delayed during pauses or checkpoints. Durations accept integer
 seconds or s, m, h and d suffixes. The default has no deadline or retries.
 Automatic retries restart failed commands under the same ID in the existing
-working tree. Manual retry creates a new job from the terminal job's final
-working tree and original command. Use retries only when replay is safe.
+working tree. Manual retry creates a new scheduler job from the pristine submitted inputs and original command. The scheduler snapshots those inputs read-only on supported Btrfs mounts. No client upload is needed. Use retries only when replay is safe.
 External side effects are not rolled back. Store dependencies must still
 exist on the worker for manual retry.
 

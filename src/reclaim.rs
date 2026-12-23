@@ -38,7 +38,7 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
                     now,
                 )
             {
-                fs::remove_dir_all(entry.path())?;
+                crate::btrfs::remove(&entry.path())?;
             }
         }
     }

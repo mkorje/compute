@@ -32,7 +32,9 @@ fn subvolume() -> Command {
 }
 
 fn inherit(cmd: &mut Command) -> &mut Command {
-    if let Some(group) = crate::resources::policy("qgroup").filter(|s| !s.is_empty()) {
+    if !crate::queue::scheduling()
+        && let Some(group) = crate::resources::policy("qgroup").filter(|s| !s.is_empty())
+    {
         cmd.arg("-i").arg(group);
     }
     cmd
@@ -133,10 +135,12 @@ fn deletable(root: &Path) -> io::Result<bool> {
 // Called at allocation under the pending lock, in the submitting worker
 // account. Probe on the actual queue mount, including quota inheritance.
 pub fn use_native(root: &Path) -> io::Result<bool> {
-    match crate::resources::policy("diskBackend").as_deref() {
-        Some("btrfs") => return Ok(true),
-        Some("auto") => {}
-        _ => return Ok(false),
+    if !crate::queue::scheduling() {
+        match crate::resources::policy("diskBackend").as_deref() {
+            Some("btrfs") => return Ok(true),
+            Some("auto") => {}
+            _ => return Ok(false),
+        }
     }
     if !deletable(root)? {
         return Ok(false);
@@ -160,7 +164,11 @@ pub fn use_native(root: &Path) -> io::Result<bool> {
 }
 
 pub fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
-    let policy = crate::resources::policy("diskBackend");
+    let policy = if crate::queue::scheduling() {
+        None
+    } else {
+        crate::resources::policy("diskBackend")
+    };
     let copy = |mode: &str| {
         run(Command::new("cp")
             .args(["-a", mode, "--"])

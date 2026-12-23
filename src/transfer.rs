@@ -60,6 +60,12 @@ fn copy(source: &OsStr, destination: &OsStr, local: Option<&Path>) -> Result<()>
     Ok(())
 }
 
+pub fn upload_token() -> Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
 pub fn stage(root: &str, host: Option<&OsStr>, input: &Path) -> Result<String> {
     let input = input.canonicalize()?;
     if !input.is_dir() {
@@ -68,9 +74,7 @@ pub fn stage(root: &str, host: Option<&OsStr>, input: &Path) -> Result<String> {
     if host.is_none() && queue::root().canonicalize()?.starts_with(&input) {
         return Err("input directory contains the worker queue".into());
     }
-    let mut bytes = [0; 16];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let token = format!("{:032x}", u128::from_be_bytes(bytes));
+    let token = upload_token()?;
     let dest = location(root, host, &format!(".upload-{token}"))?;
     let bytes = crate::jobs::size(&input);
     if let Some(host) = host {

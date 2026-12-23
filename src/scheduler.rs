@@ -44,6 +44,32 @@ fn eligible(target: &str) -> Result<Vec<String>> {
     Ok(list)
 }
 
+// Collection renames the pristine tree before installing results. Jobs
+// cancelled before dispatch still have the pristine tree in work.
+pub fn clone_input(dir: &Path) -> Result<String> {
+    let mut source = dir.join("submitted");
+    if !source.try_exists()? {
+        if dir.join("assigned").exists() {
+            return Err("missing original inputs".into());
+        }
+        source = dir.join("work");
+    }
+    if !source.symlink_metadata()?.is_dir() {
+        return Err("invalid original inputs".into());
+    }
+    let root = queue::root();
+    let lock = crate::reclaim::upload_lock(&root)?;
+    lock.lock_shared()?;
+    let token = crate::transfer::upload_token()?;
+    let dest = root.join(format!(".upload-{token}"));
+    if crate::btrfs::native(&source)? {
+        crate::btrfs::snapshot(&source, &dest, true)?;
+    } else {
+        crate::btrfs::copy_tree(&source, &dest)?;
+    }
+    Ok(token)
+}
+
 pub fn hold(data: &[u8], input: Option<&str>, target: &str, wake: bool) -> Result<String> {
     eligible(target)?;
     queue::store(data, input, Some((target, wake)), None)
@@ -305,7 +331,7 @@ pub fn clean(id: &str) -> Result<()> {
             eprintln!("{id}: the copy on {host} remains until its retention removes it");
         }
     }
-    fs::remove_dir_all(&dir)?;
+    crate::btrfs::remove(&dir)?;
     Ok(())
 }
 

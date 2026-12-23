@@ -443,6 +443,6 @@ Keep old queues recoverable and leave quota provisioning explicit.
 - [x] 3. Allocate native workspaces for every new worker job, including plain and GPU commands. Exercise cleanup. Cargo queue tests passed. Added plain-job inode check to the Btrfs VM.
 - [x] 4. Pair CRIU and GPU process images with a consistent work tree, including rollback across reboots. Restore regression passed. Guest reboot tests in progress, physical GPU unverified.
 - [x] 5. Manage checkpoint space automatically. Protect the last good pair and reclaim obsolete generations. Rotation, interrupted dump cleanup and failed clone regressions pass.
-- [ ] 6. Preserve pristine inputs and support clean retries without uploading them again.
+- [x] 6. Preserve pristine inputs and support clean retries without uploading them again. Tested original data after modifying results. Automatic attempts keep their existing work tree.
 - [ ] 7. Collect running results from a stable read-only snapshot and clean up after failed transfers.
 - [ ] 8. Fork jobs from shared inputs with independent writable workspaces and scheduler IDs.

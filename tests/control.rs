@@ -388,7 +388,12 @@ fn scheduler_owns_ids_and_holds_work() {
     hub(&["pause", &id]);
     hub(&["resume", &id]);
     assert!(hub(&["cancel", &id]).contains("cancelled"));
+    fs::rename(dir.join("work"), dir.join("submitted")).unwrap();
+    fs::write(dir.join("submitted/data"), "original").unwrap();
+    fs::create_dir(dir.join("work")).unwrap();
+    fs::write(dir.join("work/data"), "modified").unwrap();
     let next = hub(&["retry", &id]);
+    assert_eq!(read(&q.0.join(&next).join("work/data")), "original");
     assert_ne!(next, id);
     assert_eq!(read(&q.0.join(&next).join("route")), "desktop 0");
     assert_eq!(hub(&["clean", &id]), id);
