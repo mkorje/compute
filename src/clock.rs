@@ -155,7 +155,7 @@ impl Namespaces {
         }))
     }
 
-    /// Run between fork and exec, before Landlock hides /proc. The program
+    /// Run between fork and exec, before entering Landlock. The program
     /// starts in the new namespaces as the same user, without capabilities.
     /// Where the kernel allows no user namespace, the job keeps the host's
     /// clocks. It neither allocates nor takes locks.

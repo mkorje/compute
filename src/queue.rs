@@ -837,6 +837,18 @@ pub fn confine(dir: &Path, checkpointed: bool, criu: bool) -> io::Result<crate::
         .collect();
     paths.push(env::current_exe()?);
     paths.push(dir.join("environment.bash"));
+    // libcuda names its threads through /proc/self/task, and the driver's
+    // checkpoint API finds a process's CUDA state by those names. Where
+    // /proc hides processes the job cannot trace, as on the worker service,
+    // the job's Landlock domain hides every process outside the job, and
+    // root owns the system's own settings. Elsewhere a job could change
+    // the settings of every process of the queue's user, so /proc stays
+    // read-only.
+    let (updatable, proc): (&[&Path], _) = if proc_hides_others() {
+        (&[Path::new("/proc")], None)
+    } else {
+        (&[], Some("/proc"))
+    };
     let mut readable: Vec<_> = [
         "/nix/store",
         "/nix/var/nix/profiles",
@@ -845,7 +857,6 @@ pub fn confine(dir: &Path, checkpointed: bool, criu: bool) -> io::Result<crate::
         "/lib",
         "/lib64",
         "/etc",
-        "/proc",
         "/sys",
         "/run/current-system",
         "/run/opengl-driver",
@@ -856,8 +867,9 @@ pub fn confine(dir: &Path, checkpointed: bool, criu: bool) -> io::Result<crate::
     ]
     .map(Path::new)
     .to_vec();
+    readable.extend(proc.map(Path::new));
     readable.extend(paths.iter().map(|p| p.as_path()));
-    for path in writable.iter().chain(&readable) {
+    for path in writable.iter().chain(updatable).chain(&readable) {
         if let Ok(path) = path.canonicalize()
             && queue.starts_with(path)
         {
@@ -868,7 +880,34 @@ pub fn confine(dir: &Path, checkpointed: bool, criu: bool) -> io::Result<crate::
     // the job shares its domain, since CRIU cannot restore one. Listing
     // reveals names, not contents.
     let listable: &[&Path] = if criu { &[Path::new("/")] } else { &[] };
-    crate::landlock::Sandbox::new(&writable, &readable, listable)
+    crate::landlock::Sandbox::new(&writable, updatable, &readable, listable)
+}
+
+/// Whether /proc hides the processes that this one cannot trace, as under
+/// ProtectProc=invisible.
+fn proc_hides_others() -> bool {
+    fs::read_to_string("/proc/self/mountinfo").is_ok_and(|mounts| hides_others(&mounts))
+}
+
+fn hides_others(mounts: &str) -> bool {
+    // The last mount on /proc is the visible one. Its superblock options
+    // follow the filesystem type and source.
+    mounts
+        .lines()
+        .rfind(|line| line.split(' ').nth(4) == Some("/proc"))
+        .and_then(|line| line.split_once(" - "))
+        .is_some_and(|(_, rest)| {
+            let mut fields = rest.split(' ');
+            fields.next() == Some("proc")
+                && fields.nth(1).is_some_and(|options| {
+                    options.split(',').any(|option| {
+                        matches!(
+                            option.strip_prefix("hidepid="),
+                            Some("noaccess" | "invisible" | "ptraceable" | "1" | "2" | "4")
+                        )
+                    })
+                })
+        })
 }
 
 // Everything needed to run a claimed job that has been marked started.
@@ -2010,6 +2049,22 @@ mod tests {
     fn submission(args: &[&str]) -> Result<Submission> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         decode(&submit(&args)?.job.encode())
+    }
+
+    #[test]
+    fn proc_writes_need_a_proc_that_hides_other_processes() {
+        let mount = |options: &str| {
+            format!(
+                "1 2 0:5 / /sys rw - sysfs sysfs rw\n40 74 0:44 / /proc rw,nosuid shared:18 - proc proc {options}\n"
+            )
+        };
+        assert!(hides_others(&mount("rw,hidepid=invisible")));
+        assert!(hides_others(&mount("rw,hidepid=2")));
+        assert!(!hides_others(&mount("rw")));
+        assert!(!hides_others(&mount("rw,hidepid=off")));
+        // Only the last mount on /proc is visible.
+        let covered = mount("rw,hidepid=invisible") + "50 40 0:60 / /proc rw - proc proc rw\n";
+        assert!(!hides_others(&covered));
     }
 
     #[test]

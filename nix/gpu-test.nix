@@ -17,7 +17,18 @@ let
     time.sleep(180)
   '';
   counter = pkgs.writeText "counter.py" ''
+    import threading
     import time
+
+    # Name a thread as libcuda does, which ignores a failure. The test
+    # driver then finds this process.
+    helper = threading.Thread(target=time.sleep, args=(3600,), daemon=True)
+    helper.start()
+    try:
+        with open(f"/proc/self/task/{helper.native_id}/comm", "w") as comm:
+            comm.write("cuda-test")
+    except OSError:
+        pass
     for step in range(1, 301):
         print(step, flush=True)
         time.sleep(0.1)

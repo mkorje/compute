@@ -96,10 +96,18 @@ compute-keeper uses to continue the job's clocks:
 ```sh
 caps="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE CAP_SYS_ADMIN CAP_SYS_TIME"
 sudo systemd-run --uid="$USER" --pipe --wait --collect --same-dir \
-  -p NoNewPrivileges=yes \
+  -p NoNewPrivileges=yes -p ProtectProc=invisible \
   -p AmbientCapabilities="$caps" -p CapabilityBoundingSet="$caps" \
-  "$PWD/result-cuda/bin/cuda-experiment" 100 criu compute
+  "$PWD/result-cuda/bin/cuda-experiment" 100 criu pause compute
 ```
+
+`ProtectProc=invisible` matches the worker service. libcuda names its
+threads by writing `/proc/self/task/TID/comm` and ignores a failure, and
+the driver's checkpoint API finds a process's CUDA state through those
+threads. With `/proc` read-only, as in a compute job between 2026-12-22
+and 2026-12-24, the driver reports the job as not using CUDA, and a pause
+releases nothing. compute lets a job write `/proc` only where `/proc`
+hides the processes it cannot trace.
 
 On auseklis both arms passed. In the compute arm the job held no
 capabilities. The queue stopped it after 31 of 100 steps, as ExecStop
@@ -133,8 +141,8 @@ the worker service. A GPU restore after a real reboot is untested.
 
 ## In-memory pause
 
-Run `nix run .#cuda-experiment -- 100 pause` as an ordinary user.
-This arm uses the CRIU supervisor with an hour-long dump interval. It
+Run the `pause` arm as in the command above. It needs no capabilities,
+only `ProtectProc=invisible`. This arm uses the CRIU supervisor with an hour-long dump interval. It
 requires the driver's checkpoint API but performs no CRIU dump. While the
 counter is stopped, the test inspects its device mappings and descriptors.
 Querying the stopped process with cuCheckpointProcessGetState can hang.

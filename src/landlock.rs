@@ -64,9 +64,14 @@ fn check(result: c_long) -> io::Result<c_long> {
 
 impl Sandbox {
     /// Allow writes only beneath the directories in WRITABLE that exist,
-    /// reads and execution beneath READABLE too, and only listing beneath
-    /// LISTABLE.
-    pub fn new(writable: &[&Path], readable: &[&Path], listable: &[&Path]) -> io::Result<Self> {
+    /// writes to existing files beneath UPDATABLE, reads and execution
+    /// beneath READABLE too, and only listing beneath LISTABLE.
+    pub fn new(
+        writable: &[&Path],
+        updatable: &[&Path],
+        readable: &[&Path],
+        listable: &[&Path],
+    ) -> io::Result<Self> {
         // SAFETY: a null attribute with this flag only queries the ABI.
         let abi = check(unsafe {
             syscall(
@@ -108,6 +113,11 @@ impl Sandbox {
         for (path, access) in writable
             .iter()
             .map(|p| (p, handled))
+            .chain(
+                updatable
+                    .iter()
+                    .map(|p| (p, handled & (READ | WRITE_FILE | TRUNCATE))),
+            )
             .chain(readable.iter().map(|p| (p, READ)))
             .chain(listable.iter().map(|p| (p, LIST)))
         {
@@ -187,6 +197,7 @@ mod tests {
         fs::write(root.join("secret"), "hidden").unwrap();
         let sandbox = match Sandbox::new(
             &[&inside],
+            &[Path::new("/proc")],
             &[
                 Path::new("/nix/store"),
                 Path::new("/usr"),
@@ -204,7 +215,7 @@ mod tests {
         let mut child = Command::new("sh");
         child
             .arg("-c")
-            .arg("echo ok > inside/file && ! echo no > outside && ! mv inside moved && ls | grep -qx secret && ! cat secret")
+            .arg("echo ok > inside/file && ! echo no > outside && ! mv inside moved && ls | grep -qx secret && ! cat secret && echo renamed > /proc/self/comm && ! echo no > /proc/new")
             .current_dir(&root);
         // SAFETY: enter only makes system calls.
         unsafe { child.pre_exec(move || sandbox.enter()) };

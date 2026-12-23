@@ -40,8 +40,14 @@ practical and ordinary commands such as `compute status` over SSH.
 - src/landlock.rs confines each queued job's writes to its job directory,
   the runtime directory, temporary directories and /dev, and scopes its
   signals and abstract sockets. The drain enters the ruleset last before
-  exec, after the cgroup move, and picks a CRIU job's PID range first,
-  since /proc is read-only inside. Jobs fail without Landlock.
+  exec, after the cgroup move, and picks a CRIU job's PID range first.
+  libcuda names its threads through /proc, and the CUDA checkpoint API
+  finds a process by those threads, so a job may write existing /proc
+  files, but only where /proc hides processes it cannot trace, as with
+  the worker's ProtectProc=invisible. Elsewhere it could change other
+  processes of the queue's user, so /proc stays read-only and GPU parking
+  finds no CUDA. nix/fake-cuda.c checks the names too. Jobs fail without
+  Landlock.
 - src/main.rs launches or resumes DMTCP jobs for the drain through the
   internal queue-task verb. Every job goes through the queue, so compute
   never runs one outside the worker sandbox. src/hook.c, loaded into every
@@ -63,7 +69,7 @@ practical and ordinary commands such as `compute status` over SSH.
   An image keeps absolute monotonic deadlines, but the clock restarts at
   boot. src/hook.c records the job's clocks before each image, and
   src/clock.rs restores it in user and time namespaces that continue them.
-  The drain sets the offsets before Landlock hides /proc. For CRIU jobs,
+  The drain sets the offsets before it enters Landlock. For CRIU jobs,
   compute-keeper's warden records the clocks before each dump, and the
   keeper starts a restore's warden in a time namespace that continues
   them. That takes CAP_SYS_ADMIN and CAP_SYS_TIME, which wardens drop.

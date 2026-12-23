@@ -24,15 +24,19 @@ descendants, and the counter is CRIU's sibling. The restore keeps only
 CAP_CHECKPOINT_RESTORE. It recreates the counter as CRIU's child, which this
 script adopts as a subreaper. CRIU restores capabilities from the image, so
 pre-resume.sh kills any restored task that holds one before it runs. The
-counter and toggle receive no capabilities. Grant them to a transient unit
-that runs as you:
+counter and toggle receive no capabilities. The compute arm also needs
+CAP_SYS_ADMIN and CAP_SYS_TIME, which compute-keeper uses to continue a
+restored job's clocks. The pause and compute arms need /proc to hide other
+processes, as on the worker service, since only then can a job name its
+threads, which the driver needs. Grant all of this to a transient unit that
+runs as you:
 
   nix build .#cuda-experiment --out-link result-cuda
+  caps="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE CAP_SYS_ADMIN CAP_SYS_TIME"
   sudo systemd-run --uid="$USER" --pipe --wait --collect --same-dir \
-    -p NoNewPrivileges=yes \
-    -p AmbientCapabilities="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE" \
-    -p CapabilityBoundingSet="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE" \
-    "$PWD/result-cuda/bin/cuda-experiment" 100 criu compute
+    -p NoNewPrivileges=yes -p ProtectProc=invisible \
+    -p AmbientCapabilities="$caps" -p CapabilityBoundingSet="$caps" \
+    "$PWD/result-cuda/bin/cuda-experiment" 100 criu pause compute
 """
 
 import ctypes
@@ -320,17 +324,31 @@ def holds_gpu(pid):
             any(os.readlink(fd).startswith("/dev/nvidia") for fd in (proc / "fd").iterdir()))
 
 
+def hides_processes():
+    for line in reversed(Path("/proc/self/mountinfo").read_text().splitlines()):
+        fields = line.split(" - ")
+        if line.split()[4] == "/proc" and len(fields) == 2:
+            return any(option.startswith("hidepid=") and option != "hidepid=off"
+                       for option in fields[1].split()[2].split(","))
+    return False
+
+
 def run_compute(build, steps, pause=False):
     report = {"arm": "pause" if pause else "compute", "passed": False}
     if not pause and CRIU_CAPS & ~capabilities(kind="CapAmb"):
         report["error"] = "needs ambient CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE"
         return report
+    if not hides_processes():
+        report["error"] = "needs /proc to hide other processes, as with ProtectProc=invisible"
+        return report
     work = Path(tempfile.mkdtemp(prefix="cuda-compute-"))
     queue, runtime = work / "queue", work / "run"
     (queue / "pending").mkdir(parents=True)
     runtime.mkdir()
-    # Like the worker service. The binaries find the driver themselves.
-    env = dict(os.environ, COMPUTE_QUEUE_DIR=str(queue), COMPUTE_RUNTIME=str(runtime))
+    # Like the worker service, but without the host's monitor. The binaries
+    # find the driver themselves.
+    env = dict(os.environ, COMPUTE_QUEUE_DIR=str(queue), COMPUTE_RUNTIME=str(runtime),
+               COMPUTE_CAPACITY="")
     env.pop("LD_LIBRARY_PATH", None)
     drains = []
 

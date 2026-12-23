@@ -49,11 +49,21 @@ let
     except PermissionError:
         print("drain protected")
     try:
-        open("/proc/self/oom_score_adj", "w").write("-1000")
-        print("proc writable")
+        open(f"/proc/{os.getppid()}/oom_score_adj", "w").write("1000")
+        print("drain's proc writable")
+    except OSError:
+        print("drain's proc hidden")
+    try:
+        with open("/proc/self/oom_score_adj", "w") as score:
+            score.write("-1000")
+        print("oom score lowered")
     except PermissionError:
-        print("proc protected")
+        pass
     print("oom score", open("/proc/self/oom_score_adj").read().strip())
+    # As libcuda names its threads, which the CUDA checkpoint API needs.
+    with open("/proc/self/comm", "w") as comm:
+        comm.write("renamed")
+    print("comm", open("/proc/self/comm").read().strip())
     readable = {
         "home": "/home/tester/notes",
         "unlisted": "/srv/private/notes",
@@ -381,8 +391,9 @@ pkgs.testers.runNixOSTest {
             "cgroup protected",
             "own job protected",
             "drain protected",
-            "proc protected",
+            "drain's proc hidden",
             "oom score 1000",
+            "comm renamed",
             "home hidden",
             "unlisted hidden",
             "listed visible",
