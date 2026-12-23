@@ -522,13 +522,14 @@ fn deferred(dir: &Path) -> bool {
 }
 
 /// Remove an unstarted delivery from the queue, so that its scheduler can
-/// place it elsewhere: while this worker drains, or once it has failed to
-/// start the job. The pending lock orders this against claims and
-/// cancellation. A paused job stays until it is resumed.
-pub fn withdraw(id: &str) -> Result<bool> {
+/// place it elsewhere: while this worker drains, once it has failed to
+/// start the job, or when the scheduler REQUESTED it for another worker.
+/// The pending lock orders this against claims and cancellation. A paused
+/// job stays until it is resumed.
+pub fn withdraw(id: &str, requested: bool) -> Result<bool> {
     let root = root();
     let dir = root.join(id);
-    if !draining(&root) && !dir.join("unstartable").exists() {
+    if !requested && !draining(&root) && !dir.join("unstartable").exists() {
         return Ok(false);
     }
     let pending = File::open(root.join("pending"))?;
@@ -978,7 +979,7 @@ const LAST_START: &str = "last-start";
 /// What running jobs leave free for the next job on this worker. Claims and
 /// the scheduler's probes share this calculation, and a claim repeats it
 /// under the pending lock because a probe can go stale.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Capacity {
     /// Cores no running job holds.
     pub cpus: usize,
@@ -990,6 +991,22 @@ pub struct Capacity {
     pub running: usize,
     /// A running job holds the GPU.
     pub gpu: bool,
+    /// Further CPU jobs that maxJobs allows.
+    pub slots: usize,
+}
+
+impl Default for Capacity {
+    fn default() -> Self {
+        Self {
+            cpus: 0,
+            withheld: 0,
+            memory: 0,
+            disk: 0,
+            running: 0,
+            gpu: false,
+            slots: usize::MAX,
+        }
+    }
 }
 
 impl Capacity {
@@ -1014,8 +1031,37 @@ impl Capacity {
     pub fn admits(&self, r: &crate::resources::Request, needed: u64) -> bool {
         needed < self.disk
             && (self.running == 0 || (r.cpus > 0 && r.memory > 0 && !(r.gpu && self.gpu)))
+            && (r.gpu || self.slots > 0)
             && r.memory <= self.memory
             && r.cpus <= self.room(r.gpu)
+    }
+
+    /// Count an admitted job as started. Workers count the jobs waiting
+    /// to start, and the scheduler each job it assigns before the next
+    /// probe.
+    pub fn commit(&mut self, r: &crate::resources::Request, needed: u64) {
+        self.running += 1;
+        self.disk = self.disk.saturating_sub(needed);
+        if r.gpu {
+            self.gpu = true;
+        } else {
+            self.slots = self.slots.saturating_sub(1);
+        }
+        // A job that made no requests leaves nothing for others.
+        if r.cpus == 0 || r.memory == 0 {
+            (self.cpus, self.memory) = (0, 0);
+        }
+        self.cpus = self.cpus.saturating_sub(r.cpus);
+        self.memory = self.memory.saturating_sub(r.memory);
+    }
+}
+
+/// The order in which queued jobs start: high, normal, then low priority.
+pub fn rank(dir: &Path) -> u8 {
+    match crate::jobs::read(dir, "priority").as_str() {
+        "high" => 0,
+        "low" => 2,
+        _ => 1,
     }
 }
 
@@ -1053,6 +1099,7 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
     let mut running = 0;
     let mut gpu = false;
     let mut exclusive = false;
+    let mut slots = crate::resources::max_jobs();
     let mut idle = Vec::new();
     for id in ids(&pending)? {
         let dir = root.join(&id);
@@ -1074,6 +1121,9 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
                 running += 1;
                 exclusive |= r.cpus == 0 || r.memory == 0;
                 gpu |= r.gpu;
+                if !r.gpu {
+                    slots = slots.saturating_sub(1);
+                }
                 requested += r.memory;
                 disk = disk.saturating_sub(needed);
                 for cpu in
@@ -1115,15 +1165,36 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
         disk,
         running,
         gpu,
+        slots,
     };
     Ok((capacity, cores, idle))
 }
 
-/// This worker's free capacity, as a claim would see it now.
+// Whether a drain for SLOT, or any drain without one, would start the job.
+fn ready(dir: &Path, job: &Submission, slot: Option<&str>, draining: bool) -> bool {
+    slot.is_none_or(|s| (s == "gpu") == job.request.gpu)
+        && ["result", "cancel", "paused", "unstartable"]
+            .iter()
+            .all(|name| !dir.join(name).exists())
+        && (!draining || begun(dir))
+        && !deferred(dir)
+}
+
+/// What this worker has left for new jobs, after its running jobs and the
+/// queued jobs that it would start next.
 pub fn capacity(root: &Path) -> Result<Capacity> {
     let guard = File::open(root.join("pending"))?;
     guard.lock()?;
-    Ok(survey(root)?.0)
+    let (mut capacity, _, mut idle) = survey(root)?;
+    let draining = draining(root);
+    idle.retain(|j| ready(&root.join(&j.id), &j.job, None, draining));
+    idle.sort_by_cached_key(|j| rank(&root.join(&j.id)));
+    for job in idle {
+        if capacity.admits(&job.job.request, job.needed) {
+            capacity.commit(&job.job.request, job.needed);
+        }
+    }
+    Ok(capacity)
 }
 
 fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
@@ -1142,12 +1213,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         let dir = root.join(&id);
         if dir.join("result").exists() || dir.join("cancel").exists() {
             finish(root, &id, "cancelled")?;
-        } else if slot.is_none_or(|s| (s == "gpu") == job.request.gpu)
-            && !dir.join("paused").exists()
-            && (!draining || begun(&dir))
-            && !dir.join("unstartable").exists()
-            && !deferred(&dir)
-        {
+        } else if ready(&dir, &job, slot, draining) {
             waiting.push((id, job.request, needed));
         }
         drop(lock);
@@ -1163,13 +1229,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     if capacity.running > 0 && now.saturating_sub(last) < RAMP.as_millis() {
         return Ok(None);
     }
-    waiting.sort_by_cached_key(|(id, _, _)| {
-        match crate::jobs::read(&root.join(id), "priority").as_str() {
-            "high" => 0,
-            "low" => 2,
-            _ => 1,
-        }
-    });
+    waiting.sort_by_cached_key(|(id, _, _)| rank(&root.join(id)));
     for (id, r, needed) in waiting {
         if !capacity.admits(&r, needed) {
             continue;
@@ -1457,6 +1517,7 @@ mod tests {
             disk: u64::MAX,
             running: 1,
             gpu: true,
+            slots: 1,
         };
         // A running GPU job does not hold back the first CPU job.
         assert!(busy.admits(&cpu.request, 0));
@@ -1465,6 +1526,40 @@ mod tests {
         assert!(!busy.admits(&cpu.request, 0));
         assert!(busy.admits(&gpu.request, 0));
         assert_eq!((busy.room(false), busy.room(true)), (1, 3));
+    }
+
+    #[test]
+    fn a_committed_job_takes_its_share_and_a_slot() {
+        let cpu = submission(&["--cpus", "2", "--memory", "1G", "--", "true"]).unwrap();
+        let gpu = submission(&["--gpu", "--cpus", "1", "--memory", "1G", "--", "true"]).unwrap();
+        let mut free = Capacity {
+            cpus: 6,
+            memory: 4 << 30,
+            disk: 100,
+            slots: 1,
+            ..Capacity::default()
+        };
+        assert!(free.admits(&cpu.request, 10));
+        free.commit(&cpu.request, 10);
+        assert_eq!(
+            (free.cpus, free.memory, free.disk, free.running, free.slots),
+            (4, 3 << 30, 90, 1, 0)
+        );
+        // maxJobs is reached for CPU jobs, but the GPU has its own service.
+        assert!(!free.admits(&cpu.request, 10));
+        assert!(free.admits(&gpu.request, 10));
+        free.commit(&gpu.request, 10);
+        assert!(free.gpu && !free.admits(&gpu.request, 10));
+        // A job without requests takes everything.
+        let alone = submission(&["--", "true"]).unwrap();
+        let mut idle = Capacity {
+            cpus: 6,
+            memory: 4 << 30,
+            disk: 100,
+            ..Capacity::default()
+        };
+        idle.commit(&alone.request, 0);
+        assert_eq!((idle.cpus, idle.memory), (0, 0));
     }
 
     #[test]

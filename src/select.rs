@@ -3,6 +3,7 @@ use crate::{
     queue::{Capacity, Submission},
     resources,
 };
+use std::collections::HashMap;
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -37,7 +38,7 @@ impl Load {
         let mut disk = None;
         let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
             (None, None, None, false);
-        let mut withheld = 0;
+        let (mut withheld, mut slots) = (0, usize::MAX);
         let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
         for field in line.split_whitespace() {
             match field.split_once('=')? {
@@ -53,6 +54,7 @@ impl Load {
                 ("running", value) => running = value.parse().ok(),
                 ("free_cpus", value) => free_cpus = value.parse().ok(),
                 ("withheld_cpus", value) => withheld = value.parse().ok()?,
+                ("free_slots", value) => slots = value.parse().ok()?,
                 ("free_memory", value) => free_memory = value.parse().ok(),
                 ("gpu_running", value) => gpu_running = value == "1",
                 ("arch", v) => arch = v.into(),
@@ -84,6 +86,7 @@ impl Load {
                     disk: disk?,
                     running: running?,
                     gpu: gpu_running,
+                    slots,
                 })
             })(),
         })
@@ -116,14 +119,25 @@ impl Load {
     }
 
     /// Whether the worker could start the job now, with INPUT bytes staged.
+    /// An older worker that reports no capacity must be idle.
     fn startable(&self, job: &Submission, input: u64) -> bool {
         let needed = crate::storage::budget(job).saturating_add(input);
         !self.paused
             && !self.draining
-            && self
-                .free
-                .as_ref()
-                .is_some_and(|free| free.admits(&job.request, needed))
+            && self.fits(job).is_ok()
+            && match &self.free {
+                Some(free) => free.admits(&job.request, needed),
+                None => self.queued == 0 && self.disk.is_none_or(|n| n > needed),
+            }
+    }
+
+    /// Count a job assigned to this worker until the next probe.
+    fn commit(&mut self, job: &Submission, input: u64) {
+        self.queued += 1;
+        if let Some(free) = &mut self.free {
+            let needed = crate::storage::budget(job).saturating_add(input);
+            free.commit(&job.request, needed);
+        }
     }
 }
 
@@ -201,8 +215,14 @@ pub fn report() -> Result<()> {
     } else {
         vram
     };
+    // A worker without maxJobs has no slot limit.
+    let slots = if free.slots == usize::MAX {
+        String::new()
+    } else {
+        format!(" free_slots={}", free.slots)
+    };
     println!(
-        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={}",
+        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={}{slots}",
         // Older schedulers skip a draining worker as paused.
         u8::from(paused || draining),
         u8::from(draining),
@@ -231,24 +251,64 @@ fn probe(host: &str) -> Option<Load> {
         .then(|| Load::parse(String::from_utf8_lossy(&output.stdout).trim()))?
 }
 
-/// Prefer a worker that can start the job now, then the shortest queue,
+/// Among workers that can start the job now, prefer the shortest queue,
 /// then the idlest machine per CPU, then list order.
-fn choose(
-    candidates: &[(String, Option<Load>)],
-    startable: impl Fn(&Load) -> bool,
-) -> Option<&str> {
+fn choose<'a>(
+    candidates: impl IntoIterator<Item = (&'a str, &'a Load)>,
+    job: &Submission,
+    input: u64,
+) -> Option<&'a str> {
     candidates
-        .iter()
-        .filter_map(|(host, load)| {
-            Some((host, load.as_ref().filter(|l| !l.paused && !l.draining)?))
-        })
+        .into_iter()
+        .filter(|(_, load)| load.startable(job, input))
         .min_by(|(_, a), (_, b)| {
-            startable(b)
-                .cmp(&startable(a))
-                .then(a.queued.cmp(&b.queued))
+            a.queued
+                .cmp(&b.queued)
                 .then(a.per_cpu().total_cmp(&b.per_cpu()))
         })
-        .map(|(host, _)| host.as_str())
+        .map(|(host, _)| host)
+}
+
+/// Worker probes shared by one dispatch pass. Each assignment counts
+/// against its worker until the next pass probes again.
+#[derive(Default)]
+pub struct Fleet(HashMap<String, Option<Load>>);
+
+impl Fleet {
+    fn probe(&mut self, hosts: &[String]) {
+        let missing: Vec<String> = hosts
+            .iter()
+            .filter(|h| !self.0.contains_key(*h))
+            .cloned()
+            .collect();
+        self.0.extend(candidates(&missing));
+    }
+
+    /// The worker among HOSTS that should start the job now, if any.
+    pub fn place(&mut self, job: &Submission, hosts: &[String], input: u64) -> Option<String> {
+        self.probe(hosts);
+        let loads = hosts
+            .iter()
+            .filter_map(|h| Some((h.as_str(), self.0.get(h)?.as_ref()?)));
+        choose(loads, job, input).map(str::to_owned)
+    }
+
+    /// Count a job assigned to HOST until the next pass.
+    pub fn commit(&mut self, host: &str, job: &Submission, input: u64) {
+        if let Some(Some(load)) = self.0.get_mut(host) {
+            load.commit(job, input);
+        }
+    }
+
+    /// The HOSTS that did not answer a probe.
+    pub fn unreachable(&mut self, hosts: &[String]) -> Vec<String> {
+        self.probe(hosts);
+        hosts
+            .iter()
+            .filter(|h| matches!(self.0.get(*h), Some(None)))
+            .cloned()
+            .collect()
+    }
 }
 
 fn candidates(hosts: &[String]) -> Vec<(String, Option<Load>)> {
@@ -333,18 +393,6 @@ pub fn nodes(hosts: &[String], json: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn schedule(job: &Submission, hosts: &[String], input: u64) -> Option<String> {
-    let mut candidates = candidates(hosts);
-    for (_, load) in &mut candidates {
-        *load = load.take().filter(|l| {
-            l.fits(job).is_ok()
-                && l.disk
-                    .is_none_or(|n| n > input.saturating_add(crate::storage::budget(job)))
-        });
-    }
-    choose(&candidates, |load| load.startable(job, input)).map(str::to_owned)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,10 +426,11 @@ mod tests {
         );
         assert_eq!(Load::parse("queued=2 paused=0 cpus=16"), None);
         assert_eq!(Load::parse("queued=2 paused=0 cpus=0 load=1"), None);
-        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 gpu_running=1 withheld_cpus=2";
+        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 gpu_running=1 withheld_cpus=2 free_slots=3";
         let free = Capacity {
             cpus: 5,
             withheld: 2,
+            slots: 3,
             memory: 4096,
             disk: 900,
             running: 2,
@@ -390,71 +439,104 @@ mod tests {
         assert_eq!(Load::parse(report).unwrap().free, Some(free));
     }
 
+    fn submit(args: &[&str]) -> Submission {
+        let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
+        crate::queue::submit(&args).unwrap().job
+    }
+
+    // An older worker with QUEUED jobs, which reports no free capacity.
+    fn legacy(queued: usize) -> Load {
+        let mut worker = load(queued, false, 8, 0.0).unwrap();
+        worker.memory = 8 << 30;
+        worker
+    }
+
+    // A worker with QUEUED jobs, RUNNING of them started, and FREE cores.
+    fn worker(queued: usize, running: usize, free: usize, per_cpu: f64) -> Load {
+        let mut worker = legacy(queued);
+        worker.load = per_cpu * 8.;
+        worker.free = Some(Capacity {
+            cpus: free,
+            memory: 2 << 30,
+            disk: u64::MAX,
+            running,
+            ..Capacity::default()
+        });
+        worker
+    }
+
     #[test]
-    fn prefers_a_worker_that_can_start_the_job_now() {
-        let submit = |args: &[&str]| {
-            let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
-            crate::queue::submit(&args).unwrap().job
-        };
+    fn holds_a_job_until_a_worker_can_start_it() {
         let job = submit(&["--cpus", "2", "--memory", "1G", "--", "true"]);
-        let worker = |queued, running, cpus| {
-            let mut load = load(queued, false, 8, 0.0).unwrap();
-            load.free = Some(Capacity {
-                cpus,
-                memory: 2 << 30,
-                disk: u64::MAX,
-                running,
-                ..Capacity::default()
-            });
-            load
+        let full = worker(1, 1, 1, 0.0);
+        let (idle, busy) = (legacy(0), legacy(1));
+        let spare = worker(2, 2, 4, 0.0);
+        // Busy cores outweigh a shorter queue.
+        let pick = |workers: &[(&'static str, &Load)]| {
+            choose(workers.iter().copied(), &job, 0).map(str::to_owned)
         };
-        // Busy cores outweigh a shorter queue, and an older worker's
-        // capacity is unknown.
-        let candidates = vec![
-            ("full".to_owned(), Some(worker(1, 1, 1))),
-            ("legacy".to_owned(), load(0, false, 8, 0.0)),
-            ("spare".to_owned(), Some(worker(2, 2, 4))),
-        ];
-        assert_eq!(choose(&candidates, |l| l.startable(&job, 0)), Some("spare"));
+        let full_or_spare = pick(&[("full", &full), ("spare", &spare)]);
+        assert_eq!(full_or_spare.as_deref(), Some("spare"));
+        assert_eq!(pick(&[("full", &full)]), None);
+        // An older worker reports no capacity, so it must be idle.
+        let full_or_legacy = pick(&[("full", &full), ("legacy", &idle)]);
+        assert_eq!(full_or_legacy.as_deref(), Some("legacy"));
+        assert_eq!(pick(&[("legacy", &busy)]), None);
         // A job without requests waits for an idle worker.
         let alone = submit(&["--", "true"]);
-        assert!(!worker(0, 1, 4).startable(&alone, 0));
-        assert!(worker(0, 0, 8).startable(&alone, 0));
+        assert!(!worker(0, 1, 4, 0.0).startable(&alone, 0));
+        assert!(worker(0, 0, 8, 0.0).startable(&alone, 0));
+    }
+
+    #[test]
+    fn a_dispatch_pass_counts_each_assignment() {
+        let job = submit(&["--cpus", "2", "--memory", "512M", "--", "true"]);
+        let hosts = ["a".to_owned(), "b".to_owned()];
+        let mut fleet = Fleet(HashMap::from([
+            ("a".to_owned(), Some(worker(0, 0, 3, 0.0))),
+            ("b".to_owned(), None),
+        ]));
+        assert_eq!(fleet.place(&job, &hosts, 0).as_deref(), Some("a"));
+        fleet.commit("a", &job, 0);
+        assert_eq!(fleet.place(&job, &hosts, 0), None);
+        assert_eq!(fleet.unreachable(&hosts), ["b"]);
+        let small = submit(&["--cpus", "1", "--memory", "512M", "--", "true"]);
+        assert_eq!(fleet.place(&small, &hosts, 0).as_deref(), Some("a"));
+        // maxJobs leaves no slot for another CPU job.
+        if let Some(Some(a)) = fleet.0.get_mut("a") {
+            a.free.as_mut().unwrap().slots = 0;
+        }
+        assert_eq!(fleet.place(&small, &hosts, 0), None);
     }
 
     #[test]
     fn prefers_short_queues_then_idle_cpus_then_list_order() {
-        let pick = |candidates: Vec<(&str, Option<Load>)>| {
-            let candidates: Vec<_> = candidates
+        let job = submit(&["--cpus", "1", "--memory", "1M", "--", "true"]);
+        let pick = |workers: Vec<(&'static str, Option<Load>)>| {
+            let workers: Vec<_> = workers
                 .into_iter()
-                .map(|(host, load)| (host.to_owned(), load))
+                .filter_map(|(host, load)| Some((host, load?)))
                 .collect();
-            choose(&candidates, |_| false).map(str::to_owned)
+            choose(workers.iter().map(|(h, l)| (*h, l)), &job, 0).map(str::to_owned)
         };
-        let busy = pick(vec![
-            ("a", load(1, false, 4, 0.0)),
-            ("b", load(0, false, 4, 3.0)),
-        ]);
+        let open = |queued, cpus, load: f64| {
+            let mut worker = worker(queued, 0, cpus, 0.0);
+            (worker.cpus, worker.load) = (cpus, load);
+            Some(worker)
+        };
+        let busy = pick(vec![("a", open(1, 4, 0.0)), ("b", open(0, 4, 3.0))]);
         assert_eq!(busy.as_deref(), Some("b"));
-        let idle = pick(vec![
-            ("a", load(0, false, 4, 2.0)),
-            ("b", load(0, false, 16, 2.0)),
-        ]);
+        let idle = pick(vec![("a", open(0, 4, 2.0)), ("b", open(0, 16, 2.0))]);
         assert_eq!(idle.as_deref(), Some("b"));
-        let tie = pick(vec![
-            ("a", load(0, false, 4, 0.0)),
-            ("b", load(0, false, 4, 0.0)),
-        ]);
+        let tie = pick(vec![("a", open(0, 4, 0.0)), ("b", open(0, 4, 0.0))]);
         assert_eq!(tie.as_deref(), Some("a"));
-        let skip = pick(vec![
-            ("a", None),
-            ("b", load(3, true, 4, 0.0)),
-            ("c", load(9, false, 1, 5.0)),
-        ]);
+        let mut paused = open(3, 4, 0.0);
+        paused.as_mut().unwrap().paused = true;
+        let skip = pick(vec![("a", None), ("b", paused), ("c", open(9, 1, 5.0))]);
         assert_eq!(skip.as_deref(), Some("c"));
-        let mut draining = load(0, false, 4, 0.0);
+        let mut draining = open(0, 4, 0.0);
         draining.as_mut().unwrap().draining = true;
-        let drained = pick(vec![("a", draining), ("b", load(2, false, 4, 1.0))]);
+        let drained = pick(vec![("a", draining), ("b", open(2, 4, 1.0))]);
         assert_eq!(drained.as_deref(), Some("b"));
         assert_eq!(pick(vec![("a", None)]), None);
     }

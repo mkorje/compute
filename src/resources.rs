@@ -321,6 +321,13 @@ pub fn spare(free: usize, total: usize, other: f64, reserve: f64) -> usize {
     (spare.max(0.).round() as usize).min(free)
 }
 
+/// The most CPU jobs that run at once, or no limit without a policy.
+pub fn max_jobs() -> usize {
+    policy("maxJobs")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(usize::MAX)
+}
+
 /// The percentage of cores that further jobs leave for other work.
 pub fn cpu_reserve() -> f64 {
     policy("cpuReserve")

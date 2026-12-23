@@ -342,6 +342,34 @@ fn probes_report_what_running_jobs_leave_free() {
     let report = || String::from_utf8(q.run(&["load"]).stdout).unwrap();
     let idle = report();
     assert!(idle.contains(" running=0 free_cpus="), "{idle}");
+    let field = |report: &str, name: &str| -> usize {
+        let value = report.split_whitespace().find_map(|f| f.strip_prefix(name));
+        value.and_then(|v| v.parse().ok()).expect(name)
+    };
+    let cores = field(&idle, "free_cpus=");
+    // A queued job that a drain would start counts before it starts.
+    let small = [
+        "--cpus",
+        "1",
+        "--memory",
+        "1M",
+        "--no-checkpoint",
+        "--",
+        "true",
+    ];
+    let (waiting, _) = q.submit(&small);
+    let limited = q
+        .compute(&["load"])
+        .env("COMPUTE_CAPACITY", "maxJobs=2")
+        .output();
+    let limited = String::from_utf8(limited.unwrap().stdout).unwrap();
+    assert_eq!(field(&limited, "running="), 1, "{limited}");
+    assert_eq!(field(&limited, "free_cpus="), cores - 1, "{limited}");
+    assert_eq!(field(&limited, "free_slots="), 1, "{limited}");
+    // A paused one does not.
+    q.run(&["pause", &waiting]);
+    assert_eq!(field(&report(), "running="), 0);
+    q.run(&["cancel", &waiting]);
     let gate = "touch started; while ! test -f finish; do sleep 0.05; done";
     let (_, dir) = q.submit(&["--no-checkpoint", "--", "sh", "-c", gate]);
     let drain = q.drain();

@@ -305,6 +305,7 @@ in
         }
         automatic=${if policy.enable then "1" else "0"}
         cpuReserve=${toString policy.reserveCpuPercent}
+        maxJobs=${toString cfg.worker.maxJobs}
         mode=${policy.mode}
         gpu=${if cfg.worker.gpu.enable then "1" else "0"}
         criu=${if cfg.worker.criu.enable then "1" else "0"}

@@ -146,7 +146,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     if matches!(
         first.to_str(),
-        Some("queue-deliver" | "queue-poll" | "queue-ack")
+        Some("queue-deliver" | "queue-poll" | "queue-withdraw" | "queue-ack")
     ) {
         let id = args.next().ok_or(HELP)?;
         let key = args.next().ok_or(HELP)?;

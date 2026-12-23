@@ -26,16 +26,15 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Assign jobs only when a worker can start them | §1 |
-| 2 | Drop the scheduler's input copy once a job starts | §5 |
-| 3 | Verify worker draining during maintenance and interrupted handoffs | §5 |
-| 4 | Budget host RAM for GPU parking and checkpoints | §8.2 |
-| 5 | Wait for VRAM on restore and retry transient failures | §7 |
-| 6 | Evict only enough jobs to relieve memory pressure | §8.3 |
-| 7 | Measure desktop responsiveness and server workloads under contention | §8.6 |
-| 8 | Adjust CPU quotas gradually | §8.4 |
-| 9 | Improve GPU contention detection using hardware measurements | §8.5 |
-| 10 | Restore multi-process DMTCP jobs | §7 |
+| 1 | Drop the scheduler's input copy once a job starts | §5 |
+| 2 | Verify worker draining during maintenance and interrupted handoffs | §5 |
+| 3 | Budget host RAM for GPU parking and checkpoints | §8.2 |
+| 4 | Wait for VRAM on restore and retry transient failures | §7 |
+| 5 | Evict only enough jobs to relieve memory pressure | §8.3 |
+| 6 | Measure desktop responsiveness and server workloads under contention | §8.6 |
+| 7 | Adjust CPU quotas gradually | §8.4 |
+| 8 | Improve GPU contention detection using hardware measurements | §8.5 |
+| 9 | Restore multi-process DMTCP jobs | §7 |
 
 Protecting filesystems from exhaustion (§8.1), including disk requests in
 placement, proceeds in parallel. Add regression tests with each change. Arrays, migration, power policies and
@@ -84,11 +83,14 @@ compute nodes
   cannot satisfy and whether the constraint is temporary.
 - [ ] Rank eligible workers by resource fit as well as queue length and load.
   Test preserving scarce GPU capacity when a CPU job fits another worker.
-- [ ] Assign a job only when a worker can start it now and hold it
+- [x] Assign a job only when a worker can start it now and hold it
   centrally otherwise. Subtract each assignment from the probed capacity
   within a dispatch pass. Withdraw a job left unstarted while another worker
   could run it, using the confirmed withdrawal protocol in §5. Respect
-  explicit host constraints.
+  explicit host constraints. Workers count the queued jobs they would
+  start next, and `worker.maxJobs`, in what they report free.
+- [ ] Keep small jobs from starving a large or exclusive job that waits
+  for a whole worker, for example by reserving the next worker to free up.
 
 Target output with illustrative capacity after reserves and commitments
 

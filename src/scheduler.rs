@@ -122,8 +122,8 @@ pub fn worker(action: &str, id: &str, key: &str, host: Option<&str>) -> Result<(
     if read(&dir, "delivery") != key {
         return Err("missing or mismatched delivery receipt".into());
     }
-    if action == "queue-poll" {
-        queue::withdraw(id)?;
+    if matches!(action, "queue-poll" | "queue-withdraw") {
+        queue::withdraw(id, action == "queue-withdraw")?;
     }
     if dir.join("result").exists() {
         if action == "queue-ack" {
@@ -148,8 +148,9 @@ pub fn worker(action: &str, id: &str, key: &str, host: Option<&str>) -> Result<(
     Ok(())
 }
 
-fn collect(dir: &Path, id: &str, host: &str, key: &str) -> Result<()> {
-    let response = ssh(host).args(["queue-poll", id, key]).output()?;
+// VERB is queue-poll, or queue-withdraw to ask for an unstarted job back.
+fn collect(dir: &Path, id: &str, host: &str, key: &str, verb: &str) -> Result<()> {
+    let response = ssh(host).args([verb, id, key]).output()?;
     if !response.status.success() {
         return Err("worker unavailable or receipt missing, keeping assignment".into());
     }
@@ -189,7 +190,7 @@ fn collect(dir: &Path, id: &str, host: &str, key: &str) -> Result<()> {
 /// Handbacks after failed starts before the scheduler gives up on a job.
 const START_HANDBACKS: usize = 3;
 
-// The worker can no longer start the job, so the next tick places it again.
+// The worker returned the job unstarted, so dispatch places it again.
 // Its copy is removed afterwards, or replaced by a later delivery. A worker
 // that failed to start the job is recorded once per delivery.
 fn hand_back(
@@ -228,7 +229,7 @@ fn hand_back(
         }
     }
     File::open(dir)?.sync_all()?;
-    eprintln!("{id}: returned by draining worker {host}");
+    eprintln!("{id}: returned by {host}");
     let _ = ssh(host)
         .args(["worker-control", id, key, "clean", id])
         .stdout(Stdio::null())
@@ -251,19 +252,83 @@ fn untried(hosts: Vec<String>, failed: &[&str]) -> Option<Vec<String>> {
     Some(if fresh.is_empty() { hosts } else { fresh })
 }
 
-fn dispatch(dir: &Path, id: &str) -> Result<()> {
+// The workers that may take the job, or None once it failed to start too
+// often.
+fn candidates(dir: &Path, target: &str) -> Result<Option<Vec<String>>> {
+    let failures = read(dir, "start_handbacks");
+    let failed: Vec<&str> = failures
+        .lines()
+        .filter_map(|l| l.split(' ').next())
+        .collect();
+    Ok(untried(eligible(target)?, &failed))
+}
+
+/// How long a delivered job may wait unstarted before another worker that
+/// could start it takes it over. Several jobs delivered together start a
+/// few seconds apart.
+const STUCK: Duration = Duration::from_secs(120);
+
+// The eligible worker that could start the job now, if it has waited
+// unstarted on HOST for too long. That worker's share is counted for the
+// rest of this pass.
+fn stuck(
+    dir: &Path,
+    id: &str,
+    host: &str,
+    target: &str,
+    fleet: &mut select::Fleet,
+) -> Result<Option<String>> {
+    if dir.join("paused").exists()
+        || queue::paused(&queue::root())
+        || !matches!(
+            read(dir, "progress").as_str(),
+            "queued" | "waiting for disk space"
+        )
+        || dir
+            .join("assigned")
+            .metadata()?
+            .modified()?
+            .elapsed()
+            .ok()
+            .is_none_or(|t| t < STUCK)
+    {
+        return Ok(None);
+    }
+    let Some(mut others) = candidates(dir, target)? else {
+        return Ok(None);
+    };
+    others.retain(|h| h != host);
+    let job = queue::decode(&fs::read(dir.join("command"))?)?;
+    let input = read(dir, "input_bytes").parse().unwrap_or(0);
+    let Some(other) = fleet.place(&job, &others, input) else {
+        return Ok(None);
+    };
+    fleet.commit(&other, &job, input);
+    eprintln!("{id}: still waiting on {host} while {other} can start it, withdrawing");
+    Ok(Some(other))
+}
+
+fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet) -> Result<()> {
     let route = read(dir, "route");
     let Some((target, wake)) = route.split_once(' ') else {
         return Ok(());
     };
     let assigned = read(dir, "assigned");
+    // The worker that takes over a withdrawn job. The worker it left still
+    // looks able to start it, so the next pass could choose it again.
+    let mut successor = None;
     if let Some((host, key)) = assigned.split_once(' ') {
         if !eligible(host)?.iter().any(|s| s == host) {
             return Err("assigned worker removed".into());
         }
         token(key)?;
         if !dir.join("result").exists() {
-            collect(dir, id, host, key)?;
+            successor = stuck(dir, id, host, target, fleet)?;
+            let verb = match successor {
+                Some(_) => "queue-withdraw",
+                None => "queue-poll",
+            };
+            collect(dir, id, host, key, verb)?;
         }
         if dir.join("result").exists() {
             crate::roots::release(dir)?;
@@ -277,7 +342,9 @@ fn dispatch(dir: &Path, id: &str) -> Result<()> {
             }
             fs::remove_file(dir.join("route"))?;
         }
-        return Ok(());
+        if successor.is_none() || dir.join("assigned").exists() {
+            return Ok(());
+        }
     }
     if dir.join("result").exists() {
         fs::remove_file(dir.join("route"))?;
@@ -287,12 +354,7 @@ fn dispatch(dir: &Path, id: &str) -> Result<()> {
     if dir.join("paused").exists() || queue::paused(&queue::root()) {
         return Ok(());
     }
-    let failures = read(dir, "start_handbacks");
-    let failed: Vec<&str> = failures
-        .lines()
-        .filter_map(|l| l.split(' ').next())
-        .collect();
-    let Some(hosts) = untried(eligible(target)?, &failed) else {
+    let Some(hosts) = candidates(dir, target)? else {
         let error = read(dir, "start_error");
         queue::conclude(dir, &format!("failed to start ({error})"))?;
         crate::roots::release(dir)?;
@@ -304,8 +366,13 @@ fn dispatch(dir: &Path, id: &str) -> Result<()> {
     let mut job = queue::decode(&data)?;
     job.meta.priority = read(dir, "priority");
     let data = job.encode();
-    let Some(host) = select::schedule(&job, &hosts, read(dir, "input_bytes").parse().unwrap_or(0))
-    else {
+    let input = read(dir, "input_bytes").parse().unwrap_or(0);
+    // Hold the job here until a worker can start it.
+    let Some(host) = successor.or_else(|| {
+        let host = fleet.place(&job, &hosts, input)?;
+        fleet.commit(&host, &job, input);
+        Some(host)
+    }) else {
         if wake == "1"
             && dir
                 .join("wake")
@@ -315,9 +382,9 @@ fn dispatch(dir: &Path, id: &str) -> Result<()> {
                 .and_then(|m| m.elapsed().ok())
                 .is_none_or(|t| t >= Duration::from_secs(300))
         {
-            for h in &hosts {
-                if Path::new("/etc/compute/wake").join(h).exists() {
-                    crate::wake::send(h)?;
+            for h in fleet.unreachable(&hosts) {
+                if Path::new("/etc/compute/wake").join(&h).exists() {
+                    crate::wake::send(&h)?;
                 }
             }
             publish(dir, "wake", b"")?;
@@ -354,11 +421,8 @@ pub fn tick() -> Result<()> {
     let root = queue::root();
     let mut jobs = queue::ids(&root)?;
     jobs.retain(|id| root.join(id).join("route").exists());
-    jobs.sort_by_cached_key(|id| match read(&root.join(id), "priority").as_str() {
-        "high" => 0,
-        "low" => 2,
-        _ => 1,
-    });
+    jobs.sort_by_cached_key(|id| queue::rank(&root.join(id)));
+    let mut fleet = select::Fleet::default();
     for id in jobs {
         let dir = root.join(&id);
         let Ok(lock) = File::open(&dir) else {
@@ -367,7 +431,7 @@ pub fn tick() -> Result<()> {
         if lock.try_lock().is_err() {
             continue;
         }
-        if let Err(e) = dispatch(&dir, &id) {
+        if let Err(e) = dispatch(&dir, &id, &mut fleet) {
             eprintln!("{id}: {e}");
             publish(&dir, "progress", e.to_string().as_bytes())?;
         }

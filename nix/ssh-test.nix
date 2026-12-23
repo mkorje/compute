@@ -99,6 +99,10 @@ pkgs.testers.runNixOSTest {
 
     queue = "/var/lib/compute-queue"
     central = "/var/lib/compute-scheduler"
+    tick = "systemctl start compute-dispatch.service"
+    # Stopping worker2's slots leaves delivered jobs waiting there.
+    paths = "compute-queue.path compute-slot-2.path"
+    drains = f"{paths} compute-queue.service compute-slot-2.service"
 
 
     def alice(command):
@@ -282,14 +286,19 @@ pkgs.testers.runNixOSTest {
         worker1.succeed(f"test -e {queue}/paused", f"test ! -e {central}/paused")
         t.assertIn("worker1 paused", alice("compute nodes"))
         hold = "sh -c 'while ! test -e finish; do sleep 1; done'"
-        first = alice(f"compute submit --cpus 4 --memory 32M --no-checkpoint -- {hold}").strip()
-        worker2.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=45)
+        worker2.succeed(f"systemctl stop {drains}")
+        first = alice(f"compute submit --cpus 1 --memory 32M --no-checkpoint -- {hold}").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/pending/{first}", timeout=45)
         moved = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- echo moved").strip()
         worker2.wait_until_succeeds(f"test -e {queue}/pending/{moved}", timeout=45)
+        # One slot starts the first job, and the second waits behind it.
+        worker2.succeed("systemctl start compute-queue.path")
+        worker2.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=45)
+        worker2.succeed(f"test ! -e {queue}/{moved}/started")
         alice("compute resume --host worker1")
         alice("compute drain worker2")
         worker1.wait_until_succeeds(f"grep -q ^worker1 {central}/{moved}/assigned", timeout=45)
-        worker1.succeed("journalctl -u compute-dispatch.service | grep -F 'returned by draining worker worker2'")
+        worker1.succeed(f"journalctl -u compute-dispatch.service | grep -F '{moved}: returned by worker2'")
         worker2.succeed(f"test ! -e {queue}/{moved}")
         alice(f"compute wait {moved}")
         t.assertEqual("moved", alice(f"compute logs {moved}").strip())
@@ -303,6 +312,7 @@ pkgs.testers.runNixOSTest {
         t.assertIn("worker2 drained", alice("compute nodes"))
         alice("compute resume --host worker2")
         t.assertIn("worker2 online", alice("compute nodes"))
+        worker2.succeed(f"systemctl start {paths}")
 
     with subtest("a copy left behind by a handback is replaced when the job returns"):
         # As if the scheduler stopped after clearing the assignment.
@@ -312,16 +322,14 @@ pkgs.testers.runNixOSTest {
             f"sed 's|command=\"[^\"]*\"|command=\"${refuseClean}\"|' /root/keys > {keys}",
         )
         alice("compute pause --host worker1")
-        first = alice(f"compute submit --cpus 4 --memory 32M --no-checkpoint -- {hold}").strip()
-        worker2.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=45)
+        worker2.succeed(f"systemctl stop {drains}")
         back = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- echo back").strip()
         worker2.wait_until_succeeds(f"test -e {queue}/pending/{back}", timeout=45)
         alice("compute drain worker2")
         worker1.wait_until_succeeds(f"test ! -e {central}/{back}/assigned", timeout=45)
         worker2.succeed(f"grep -qx withdrawn {queue}/{back}/result", f"test -e {queue}/{back}/collected")
         t.assertIn("waiting for auto", alice(f"compute status {back}"))
-        worker2.succeed(f"cp /root/keys {keys}", f"touch {queue}/{first}/work/finish")
-        alice(f"compute wait {first}")
+        worker2.succeed(f"cp /root/keys {keys}", f"systemctl start {paths}")
         alice("compute resume --host worker2")
         worker1.wait_until_succeeds(f"grep -q ^worker2 {central}/{back}/assigned", timeout=45)
         alice(f"compute wait {back}")
@@ -330,21 +338,40 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a job one worker cannot start runs on another"):
         alice("compute pause --host worker1")
-        first = alice(f"compute submit --cpus 4 --memory 32M --no-checkpoint -- {hold}").strip()
-        worker2.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=45)
+        worker2.succeed(f"systemctl stop {drains}")
         stuck = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- echo ran").strip()
         worker2.wait_until_succeeds(f"test -e {queue}/pending/{stuck}", timeout=45)
         # A directory where the log belongs stops worker2 starting the job.
         worker2.succeed(f"mkdir {queue}/{stuck}/log")
         alice("compute resume --host worker1")
-        worker2.succeed(f"touch {queue}/{first}/work/finish")
+        worker2.succeed(f"systemctl start {paths}")
         worker1.wait_until_succeeds(f"grep -q ^worker1 {central}/{stuck}/assigned", timeout=90)
         worker1.succeed("journalctl -u compute-dispatch.service | grep -F 'worker2 could not start it'")
         alice(f"compute wait {stuck}")
         record = alice(f"compute inspect --json {stuck}")
         t.assertIn('"state":"completed"', record)
         t.assertIn('"start_error":"Is a directory (os error 21)","host":"worker1"', record)
-        alice(f"compute wait {first}")
+
+    with subtest("a job left waiting on one worker moves to another that can start it"):
+        alice("compute pause --host worker1")
+        worker2.succeed(f"systemctl stop {drains}")
+        late = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- echo late").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/pending/{late}", timeout=45)
+        alice("compute resume --host worker1")
+        worker1.wait_until_succeeds(f"grep -qx queued {central}/{late}/progress", timeout=30)
+        worker1.succeed(f"test -e {central}/{late}/assigned")
+        # As if it had waited unstarted for several minutes.
+        worker1.succeed(f"touch -d '-5 min' {central}/{late}/assigned")
+        worker1.wait_until_succeeds(f"grep -q ^worker1 {central}/{late}/assigned", timeout=45)
+        worker1.succeed(
+            "journalctl -u compute-dispatch.service"
+            f" | grep -F '{late}: still waiting on worker2 while worker1 can start it'"
+        )
+        # The scheduler removed the copy that never started.
+        worker2.succeed(f"test ! -e {queue}/{late}")
+        alice(f"compute wait {late}")
+        t.assertEqual("late", alice(f"compute logs {late}").strip())
+        worker2.succeed(f"systemctl start {paths}")
 
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute submit --host worker1 --no-checkpoint -- sleep 600").strip()
@@ -356,9 +383,13 @@ pkgs.testers.runNixOSTest {
         )
         t.assertIn("completed", alice(f"compute status {chosen}"))
         worker2.succeed("runuser -u compute-worker -- compute worker pause")
+        # Neither worker can start it now, so the scheduler holds it.
         chosen = alice("compute submit --no-checkpoint -- true").strip()
-        worker1.wait_until_succeeds(f"grep -q ^worker1 {central}/{chosen}/assigned", timeout=45)
-        alice("compute resume")
+        worker1.succeed(tick, tick, f"test ! -e {central}/{chosen}/assigned")
+        t.assertIn("waiting for auto", alice(f"compute status {chosen}"))
+        alice("compute resume --host worker2")
+        worker1.wait_until_succeeds(f"grep -q ^worker2 {central}/{chosen}/assigned", timeout=45)
+        alice(f"compute wait {chosen}")
 
     with subtest("a durable scheduler waits for an offline worker and collects once"):
         worker1.succeed("systemctl stop compute-dispatch.timer compute-dispatch.service")
@@ -370,7 +401,6 @@ pkgs.testers.runNixOSTest {
             "--no-checkpoint -- sh -c 'echo once >> runs; cat input; sleep 3'"
         ).strip()
         held = named
-        tick = "systemctl start compute-dispatch.service"
         worker1.succeed(tick, f"test ! -e {central}/{held}/assigned", f"test -e {central}/{held}/wake")
         worker1.succeed("journalctl -u compute-dispatch.service | grep -F 'Sent Wake-on-LAN packet for worker2'")
         t.assertIn("waiting for worker2", alice(f"compute status {named}"))
@@ -392,14 +422,16 @@ pkgs.testers.runNixOSTest {
         worker1.succeed("systemctl start compute-dispatch.timer")
         worker2.succeed("systemctl stop sshd.service")
         chosen = alice("compute submit --no-checkpoint -- true").strip()
-        worker1.wait_until_succeeds(f"grep -q ^worker1 {central}/{chosen}/assigned", timeout=45)
+        worker1.succeed(tick, tick, f"test ! -e {central}/{chosen}/assigned")
         overview = alice("compute status")
         t.assertIn(f"{busy}  assigned to worker1", overview)
+        t.assertIn(f"{chosen}  waiting for auto", overview)
         t.assertIn("worker2 unreachable", alice("compute nodes"))
         t.assertIn("remains until its retention", alice(f"compute clean {named} 2>&1"))
         worker1.succeed(f"test ! -e {central}/{named}")
         worker2.succeed(f"test -e {queue}/{named}/collected")
         t.assertIn("cancelled", alice(f"compute cancel {busy}"))
+        worker1.wait_until_succeeds(f"grep -q ^worker1 {central}/{chosen}/assigned", timeout=45)
         worker1.wait_until_succeeds(
             f"grep -qx completed {queue}/{chosen}/result", timeout=60
         )
