@@ -115,6 +115,7 @@ fn jobs_write_only_inside_their_own_directory() {
     let script = "echo ok > inside && ! echo ok > ../beside && ! cat ../command && ! cat ../../secret && ! cat link && ! ls ../.. \
         && ! echo forged > ../../mode && ! echo forged > ../../pending/forged \
         && ! kill -0 $PPID && ! echo $(cat /proc/self/oom_score_adj) > /proc/self/oom_score_adj \
+        && [ \"$HOME\" -ef ../home ] && mkdir -p \"$HOME/.cache\" && echo cached > \"$HOME/.cache/entry\" \
         && touch confined";
     let (_, dir) = queue.submit(&["--no-checkpoint", "--", "sh", "-c", script]);
     fs::write(queue.0.join("secret"), "hidden").unwrap();
@@ -127,6 +128,7 @@ fn jobs_write_only_inside_their_own_directory() {
         read(&dir.join("log"))
     );
     assert!(dir.join("work/confined").exists());
+    assert_eq!(read(&dir.join("home/.cache/entry")), "cached\n");
     assert!(!dir.join("beside").exists());
     assert!(!queue.0.join("mode").exists());
     assert!(!queue.0.join("pending/forged").exists());

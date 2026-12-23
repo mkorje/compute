@@ -54,6 +54,10 @@ let
         print(name, "visible" if os.path.exists(path) else "hidden")
     open("/srv/shared/notes").read()
     print("init", "visible" if os.path.exists("/proc/1/stat") else "hidden")
+    home = os.environ["HOME"]
+    os.makedirs(f"{home}/.cache/probe")
+    open(f"{home}/.cache/probe/entry", "w").write("cached")
+    print("job home", "writable" if os.path.samefile(home, "../home") else home)
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -179,6 +183,9 @@ pkgs.testers.runNixOSTest {
             root_id = worker.succeed(f"btrfs inspect-internal rootid {path}").strip()
             worker.succeed(f"btrfs qgroup show -p {queue} | grep -E '^0/{root_id} +.*1/42'")
         count = wait_for_lines(20)
+        environment = worker.succeed("tr '\\0' '\\n' < /proc/$(pgrep -nf '[q]ueued.py')/environ")
+        t.assertIn(f"HOME={job}/home\n", environment)
+        t.assertNotIn("XDG_STATE_HOME", environment)
         as_tester(f"compute worker checkpoint {job_id}")
         worker.wait_until_succeeds(f"grep -q 'manual checkpoint complete' {job}/log", timeout=60)
         worker.succeed(f"nix-store -q --roots ${queued} | grep -F {job}/roots/")
@@ -296,7 +303,9 @@ pkgs.testers.runNixOSTest {
             "listed visible",
             "daemon hidden",
             "init hidden",
+            "job home writable",
         ])
+        worker.succeed(f"grep -qx cached {queue}/{probed}/home/.cache/probe/entry")
         worker.succeed(f"test ! -e {queue}/mode")
 
     with subtest("cancelling stops a checkpointed job and its coordinator"):

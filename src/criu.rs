@@ -52,7 +52,11 @@ pub fn pick_high_pid() {
 pub fn launch(dir: &Path, job: Vec<OsString>) -> Result<ExitStatus> {
     supervise::adopt_orphans()?;
     let mut command = Command::new("nice");
-    command.args(["-n", "19"]).args(job).stdin(Stdio::null());
+    command
+        .args(["-n", "19"])
+        .args(job)
+        .env_remove("XDG_STATE_HOME")
+        .stdin(Stdio::null());
     // SAFETY: both only make system calls. CRIU dumps a whole session, so
     // the job leads its own rather than sharing the worker's.
     unsafe {

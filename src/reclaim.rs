@@ -64,7 +64,7 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
             &["received"]
         } else if dir.join("delivery").is_file() && dir.join("collected").is_file() {
             // Retain the receipt so a lost acknowledgement can be retried.
-            &["compute", "work"]
+            &["compute", "work", "home"]
         } else {
             continue;
         };

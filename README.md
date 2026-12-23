@@ -147,6 +147,10 @@ compute submit --no-checkpoint -- ffmpeg -i /srv/input.mp4 output.mkv
 Install the executable on the worker's system PATH or use an absolute path.
 Arguments are transferred over SSH as data. Use worker files or stage inputs with `--input`. Each job starts in `/var/lib/compute-queue/ID/work`, which also
 holds relative outputs. Standard input is closed. Logs combine stdout and stderr.
+HOME is the job's own writable `ID/home`, so tools can keep caches and
+settings there. It survives restores and automatic retries but is neither
+fetched nor rolled back with the work tree. A worker reclaims it with the
+work tree after collection when disk space runs low.
 
 Jobs start from an empty, read-only root directory. It holds only the Nix
 store, `/etc`, the system profile, `/bin`, `/usr/bin`, the queue, private
@@ -171,7 +175,7 @@ ruleset that allows writes only beneath the job's directory, the worker's
 runtime directory, the service's private `/tmp` and `/var/tmp`, and `/dev`.
 A job cannot change the queue's markers, other jobs, its own limits or the
 `/proc` settings of any process. Since Linux 6.12 it also cannot signal processes outside the job,
-such as the drain. Landlock blocks reading, executing and listing sibling files. Plain jobs can write only inside work and runtime, temporary and device paths. Checkpointed jobs share their own job directory with their checkpoint engine. File metadata may still be visible. Workers need a kernel with Landlock
+such as the drain. Landlock blocks reading, executing and listing sibling files. Plain jobs can write only inside work, home and runtime, temporary and device paths. Checkpointed jobs share their own job directory with their checkpoint engine. File metadata may still be visible. Workers need a kernel with Landlock
 enabled, as NixOS kernels are by default. Elsewhere jobs fail to start.
 
 A systemd path unit activates the worker when jobs arrive and after boot.

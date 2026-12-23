@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -525,7 +526,13 @@ fn note(dir: &Path, message: &str) {
 fn confine(dir: &Path, checkpointed: bool) -> io::Result<crate::landlock::Sandbox> {
     let runtime = crate::shutdown::runtime();
     let work = dir.join("work");
-    let mut writable = vec![if checkpointed { dir } else { &work }, Path::new("/dev")];
+    let home = dir.join("home");
+    let mut writable = vec![Path::new("/dev")];
+    if checkpointed {
+        writable.push(dir);
+    } else {
+        writable.extend([&*work, &home]);
+    }
     let queue = dir.parent().unwrap().canonicalize()?;
     for tmp in [Path::new("/tmp"), Path::new("/var/tmp")] {
         if !queue.starts_with(tmp) {
@@ -649,6 +656,16 @@ fn prepare(
     if let Some(env) = environment {
         crate::nix::wrap(dir, &env, &mut args);
     }
+    // Tools keep caches and settings here across restores and retries.
+    let home = dir.join("home");
+    match fs::DirBuilder::new().mode(0o700).create(&home) {
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        other => other?,
+    }
+    // Landlock follows symlinks, so never grant a replaced home.
+    if !home.symlink_metadata()?.is_dir() {
+        return Err("the job's home is not a directory".into());
+    }
     let state = dir.join("compute/jobs/task");
     let mut command = if interval == 0 {
         if dir.join("started").exists() {
@@ -677,6 +694,7 @@ fn prepare(
         }
         cmd
     };
+    command.env("HOME", &home);
     request.apply(&mut command, cores)?;
     let budget = crate::resources::Budget::attach(&mut command, request.memory, request.cpus)?;
     // Only the CRIU supervisor keeps a CRIU worker's capabilities.

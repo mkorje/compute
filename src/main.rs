@@ -193,7 +193,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         .ok_or("queue-task runs only inside a worker's queue")?
         .to_owned();
     let mut command = Command::new("nice");
-    command.args(["-n", "19"]);
+    // The job keeps its state in its home, like a job without checkpoints.
+    command.args(["-n", "19"]).env_remove("XDG_STATE_HOME");
     let lock;
     let mut snapshots = None;
     // Some(job) launches with CRIU, and Some(None) resumes with CRIU.

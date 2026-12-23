@@ -164,7 +164,7 @@ compute clean --older-than 30d
   or for the first of them with `--any`.
 - [ ] Show one line of job-reported progress, written to
   `$COMPUTE_PROGRESS`, in `compute status`.
-- [ ] Give each job a writable home inside its job directory.
+- [x] Give each job a writable home inside its job directory.
 
 ```text
 Job             simulation-42
