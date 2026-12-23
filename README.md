@@ -483,7 +483,7 @@ Use `compute pause --gpu` to keep a job in RAM and release supported CUDA
 contexts without requesting a disk checkpoint. Resume with `compute resume`.
 The request is asynchronous. Check `compute logs ID` for "released GPU state
 to host memory". If the driver refuses, the CPU threads still pause and the
-log records the failure. A failed restore fails the job.
+log records the failure.
 
 Parking and CRIU dumps move a job's VRAM into host memory. The worker
 measures each GPU job's VRAM every two seconds and keeps that much host
@@ -495,7 +495,14 @@ stop but its state stays on the device, and `compute status` shows
 `paused, GPU state on the device` with the shortfall. The worker retries
 every five seconds while the pause lasts. A dump that does not fit is
 skipped, and a planned stop then falls back as for any failed checkpoint.
-The worker also needs enough free VRAM to restore parked state.
+
+Parked state, and the state of a restored CRIU image, returns to the
+device only when it has free VRAM for the job's footprint. Until then the
+job stays stopped in host memory, and `compute status` shows `GPU state in
+host memory` with the reason. If the driver runs out of memory while
+restoring, the worker stops the job again and retries with backoff, up to
+every 30 seconds. Other driver errors fail the job. A waiting job can be
+cancelled, and a planned stop saves it as it is.
 
 This mode supports CUDA jobs submitted with `--criu` or `--no-checkpoint`.
 DMTCP jobs suspend their CPU processes only. A planned shutdown still requests

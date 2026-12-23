@@ -28,13 +28,12 @@ Checked items track implementation. Hardware validation is tracked separately.
 |---:|---|---|
 | 1 | Deploy, then verify auseklis storage, signed closures, a wake cycle and a drain during an update on real hosts | §2, §5, §6, §8.1 |
 | 2 | Test interrupted handoffs, disk exhaustion mid-dump and the DMTCP hang seen on auseklis | §5, §7, §8.1 |
-| 3 | Wait for VRAM on restore and retry transient failures | §7 |
-| 4 | Evict only enough jobs to relieve memory pressure | §8.3 |
-| 5 | Keep small jobs from starving large ones and rank workers by fit | §1 |
-| 6 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 7 | Arrays and dependencies | §4 |
-| 8 | Avoid repeated input transfers | §5, storage step 9 |
-| 9 | Preflight checkpoints, keep several generations and restore multi-process DMTCP jobs | §7 |
+| 3 | Evict only enough jobs to relieve memory pressure | §8.3 |
+| 4 | Keep small jobs from starving large ones and rank workers by fit | §1 |
+| 5 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
+| 6 | Arrays and dependencies | §4 |
+| 7 | Avoid repeated input transfers | §5, storage step 9 |
+| 8 | Preflight checkpoints, keep several generations and restore multi-process DMTCP jobs | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
 between them. The scheduler now withdraws unstarted jobs on its own, so step 2
@@ -284,7 +283,7 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   --interval` but keeps the old interval.
 - [x] Pair CRIU images with the working tree, captured after each dump
   before tasks resume.
-- [ ] Keep a parked job suspended when VRAM is insufficient. Show the
+- [x] Keep a parked job suspended when VRAM is insufficient. Show the
   reason in `compute status`, retry transient allocation failures with
   backoff and surface permanent restore errors. Test cancellation while
   waiting and successful restoration when memory becomes available.

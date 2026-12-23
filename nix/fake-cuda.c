@@ -31,11 +31,18 @@ int cuCheckpointProcessCheckpoint(int pid, void *args) {
     return fclose(file);
 }
 
+// While this file exists, restoring fails as if VRAM had run out.
 int cuCheckpointProcessRestore(int pid, void *args) {
+    if (access("/etc/compute-test-oom", F_OK) == 0) return 2;
     FILE *file = fopen(STATE, "r");
     if (!file) return 1;
     int saved;
     int valid = fscanf(file, "%d", &saved) == 1 && saved == pid;
     fclose(file);
     return valid ? unlink(STATE) : 1;
+}
+
+int cuGetErrorName(int error, const char **text) {
+    *text = error == 2 ? "CUDA_ERROR_OUT_OF_MEMORY" : "CUDA_ERROR_UNKNOWN";
+    return 0;
 }

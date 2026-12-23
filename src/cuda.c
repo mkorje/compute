@@ -76,15 +76,24 @@ int main(int argc, char **argv) {
         return 3;
     }
 
+    CUresult (*get_state)(int, int *) = symbol("cuCheckpointProcessGetState");
     if (strcmp(argv[1], "resume") == 0) {
         int ok = 1;
         for (int i = 0; i < count; i++) {
-            ok &= resume(pids[i]);
+            int state;
+            // A retry skips processes that an earlier attempt resumed.
+            if (get_state(pids[i], &state) == 0 && state == RUNNING) {
+                continue;
+            }
+            if (get_state(pids[i], &state) == 0 && state == LOCKED) {
+                ok &= call("cuCheckpointProcessUnlock", pids[i], 0);
+            } else {
+                ok &= resume(pids[i]);
+            }
         }
         return ok ? 0 : 1;
     }
 
-    CUresult (*get_state)(int, int *) = symbol("cuCheckpointProcessGetState");
     int done = 0;
     for (int i = 0; i < count; i++) {
         int state;

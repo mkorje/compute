@@ -79,7 +79,7 @@ pkgs.testers.runNixOSTest {
             fi
             ;;
           *compute-apps*) cat /etc/compute-test-apps 2>/dev/null || true;;
-          *uuid*) echo "GPU-test, 8192";;
+          *uuid*) echo "GPU-test, $(cat /etc/compute-test-free 2>/dev/null || echo 8192)";;
           *) echo "8192, 98, 90.25, 61.5, 85, 0";;
         esac
       ''
@@ -175,6 +175,7 @@ pkgs.testers.runNixOSTest {
 
     mib = 1 << 20
     apps = "/etc/compute-test-apps"
+    free = "/etc/compute-test-free"
     ${lib.optionalString (!hardware) ''
       with subtest("GPU state stays on the device until host memory can take it"):
           # The test driver reports 64 GiB of VRAM for the job, beyond the guest's RAM.
@@ -236,10 +237,34 @@ pkgs.testers.runNixOSTest {
           worker.fail(f"test -e {plain}/parked-pid")
           worker.succeed(f"echo \"$(head -n 1 {procs}), 100\" > {apps}")
           wait(f"test -e {plain}/parked-pid")
+
+      with subtest("parked GPU state waits for VRAM and retries a driver that runs out"):
+          # 600 MiB free leaves 88 MiB beyond the 512 MiB reserve, short of 100 MiB.
+          worker.succeed(f"echo 600 > {free}")
           user("resume")
+          wait(f"runuser -u tester -- compute worker status {plain_id} | grep -q 'GPU state in host memory (needs 0.1 GiB of VRAM'")
+          worker.succeed(f"test -e {plain}/parked-pid")
+          worker.succeed("touch /etc/compute-test-oom", f"rm {free}")
+          wait(f"grep -q CUDA_ERROR_OUT_OF_MEMORY {plain}/gpu_wait")
+          worker.succeed(f"test -e {plain}/parked-pid", "rm /etc/compute-test-oom")
           wait(f"grep -qx completed {plain}/result")
           worker.fail(f"test -e {plain}/parked-pid")
-          worker.succeed(f"rm {apps}")
+          worker.fail(f"test -e {plain}/gpu_wait")
+
+      with subtest("a job waiting for VRAM can be cancelled"):
+          second_id = user("submit --gpu --cpus 1 --memory 128M --no-checkpoint -- ${command}")
+          second = f"{root}/{second_id}"
+          wait(f"grep -qx 10 {second}/log")
+          worker.succeed(f"echo \"$(head -n 1 {procs}), 100\" > {apps}")
+          wait(f"grep -qx {100 * mib} {second}/vram_bytes")
+          user("pause --gpu")
+          wait(f"test -e {second}/parked-pid")
+          worker.succeed(f"echo 600 > {free}")
+          user("resume")
+          wait(f"test -e {second}/gpu_wait")
+          user(f"cancel {second_id}")
+          wait(f"grep -qx cancelled {second}/result")
+          worker.succeed(f"rm {free} {apps}")
     ''}
   '';
 }

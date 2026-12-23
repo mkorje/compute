@@ -332,6 +332,12 @@ pub fn state(dir: &Path, gpu: bool) -> String {
     let state = match phase(dir, gpu) {
         "assigned" => format!("assigned to {} ({})", host(dir), read(dir, "progress")),
         "waiting" => held(dir),
+        phase @ ("running" | "paused") if !read(dir, queue::GPU_WAIT).is_empty() => {
+            format!(
+                "{phase}, GPU state in host memory ({})",
+                read(dir, queue::GPU_WAIT)
+            )
+        }
         "paused" if !read(dir, queue::GPU_HELD).is_empty() => {
             format!(
                 "paused, GPU state on the device ({})",

@@ -70,7 +70,7 @@ pub fn launch(dir: &Path, job: Vec<OsString>) -> Result<ExitStatus> {
     let pid = command.spawn()?.id();
     // CRIU restores the same PID, which resume needs to find the job.
     queue::publish(dir, "pid", pid.to_string().as_bytes())?;
-    supervise_job(dir, pid)
+    supervise_job(dir, pid, Vec::new())
 }
 
 /// Restore the job under DIR from its last image and supervise it.
@@ -104,12 +104,8 @@ pub fn resume(dir: &Path) -> Result<ExitStatus> {
         .into_iter()
         .filter(|pid| tree.contains(pid))
         .collect();
-    if let Err(err) = cuda("resume", &suspended) {
-        supervise::signal(&supervise::tree(pid)?, supervise::SIGKILL);
-        return Err(format!("cannot restore GPU state: {err}").into());
-    }
     eprintln!("compute: restored the job from its last CRIU checkpoint");
-    supervise_job(dir, pid)
+    supervise_job(dir, pid, suspended)
 }
 
 /// Ask the job's supervisor to save the job and stop it. Used by ExecStop
@@ -296,9 +292,81 @@ pub fn release_gpu(pid: u32, state: Option<&Path>, log: impl Fn(&str)) -> Vec<u3
     }
 }
 
-pub fn restore_gpu(pids: &[u32], state: Option<&Path>) -> Result<()> {
-    cuda_in("resume", pids, state).map_err(|err| format!("cannot resume GPU state: {err}"))?;
-    Ok(())
+/// Why parked GPU state cannot return to the device yet, if the worker
+/// can tell. The VRAM reserve stays free, so the monitor does not park the
+/// job again at once.
+fn vram_short(footprint: u64) -> Option<String> {
+    let (free, _) = crate::resources::gpu()?;
+    (free < footprint).then(|| {
+        use crate::resources::gib;
+        format!("needs {} of VRAM, {} free", gib(footprint), gib(free))
+    })
+}
+
+/// Return parked GPU state to the device once there is VRAM for FOOTPRINT
+/// bytes, retrying a driver that runs out of memory with backoff. RUN
+/// continues or stops the job's CPU threads, which stay stopped while the
+/// job waits. HOLD names a reason to keep waiting, such as a new pause.
+/// REPORT records why the job waits. Returns false without restoring if
+/// INTERRUPTED says to give up.
+pub fn return_gpu(
+    pids: &[u32],
+    state: Option<&Path>,
+    footprint: u64,
+    run: impl Fn(bool),
+    hold: impl Fn() -> Option<String>,
+    interrupted: impl Fn() -> bool,
+    report: impl Fn(Option<&str>),
+) -> Result<bool> {
+    let mut delay = Duration::from_secs(2);
+    loop {
+        if interrupted() {
+            report(None);
+            return Ok(false);
+        }
+        let why = match hold().or_else(|| vram_short(footprint)) {
+            Some(why) => why,
+            None if pids.is_empty() => {
+                run(true);
+                report(None);
+                return Ok(true);
+            }
+            None => {
+                run(true);
+                match cuda_in("resume", pids, state) {
+                    Ok(_) => {
+                        report(None);
+                        return Ok(true);
+                    }
+                    Err(err) if err.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY") => {
+                        run(false);
+                        format!("the driver could not restore it yet: {err}")
+                    }
+                    Err(err) => {
+                        report(None);
+                        return Err(format!("cannot resume GPU state: {err}").into());
+                    }
+                }
+            }
+        };
+        report(Some(&why));
+        let until = Instant::now() + delay;
+        while Instant::now() < until && !interrupted() && hold().is_none() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        delay = (delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// Record in the job directory why its GPU state waits in host memory.
+pub fn report_wait(job: &Path, why: Option<&str>) {
+    let _ = match why {
+        Some(why) => queue::publish(job, queue::GPU_WAIT, why.as_bytes()),
+        None => match fs::remove_file(job.join(queue::GPU_WAIT)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
 }
 
 fn read_pids(path: &Path) -> Result<Vec<u32>> {
@@ -439,8 +507,9 @@ fn mark(runtime: Option<&Path>, name: &str, text: &str) {
     }
 }
 
-// Checkpoint on schedule and on request until the job exits.
-fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
+// Checkpoint on schedule and on request until the job exits. RESTORED
+// lists the processes whose GPU state a restore left in host memory.
+fn supervise_job(dir: &Path, pid: u32, restored: Vec<u32>) -> Result<ExitStatus> {
     let interval = Duration::from_secs(fs::read_to_string(dir.join("interval"))?.trim().parse()?);
     let runtime = shutdown::runtime();
     let runtime = runtime.as_deref();
@@ -498,13 +567,51 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
             None
         }
     };
+    let report = |why: Option<&str>| {
+        if let Some(job) = &job {
+            report_wait(job, why);
+        }
+    };
+    // A restored job waits stopped for room on the device, or for a GPU
+    // pause to end. If the unit stops first, it is saved as it is.
+    let mut restoring = None;
+    if !restored.is_empty() {
+        let tree = supervise::tree(pid)?;
+        supervise::signal(&tree, supervise::SIGSTOP);
+        let result = return_gpu(
+            &restored,
+            None,
+            footprint(),
+            |run| {
+                let signal = if run {
+                    supervise::SIGCONT
+                } else {
+                    supervise::SIGSTOP
+                };
+                supervise::signal(&tree, signal);
+            },
+            || gpu_pause().then(|| "GPU paused".to_owned()),
+            stop_requested,
+            report,
+        );
+        supervise::signal(&tree, supervise::SIGCONT);
+        match result {
+            Ok(true) => {}
+            Ok(false) => restoring = Some(restored),
+            Err(err) => {
+                supervise::signal(&tree, supervise::SIGKILL);
+                shutdown::unregister();
+                return Err(err);
+            }
+        }
+    }
     loop {
         if let Some(status) = supervise::reap_until(pid) {
             shutdown::unregister();
             return Ok(status);
         }
         // ExecStop marks the unit as stopping. Pausing asks with "stop".
-        let mut parked = None;
+        let mut parked = restoring.take();
         if !stop_requested() && gpu_pause() {
             let tree = supervise::tree(pid)?;
             let mut pids = park();
@@ -523,19 +630,42 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
                 }
             }
             held(None);
+            // Parked state waits stopped in host memory until the device
+            // has room, unless the unit stops first.
+            let restored = match &pids {
+                Some(parked) if !stop_requested() => return_gpu(
+                    parked,
+                    None,
+                    footprint(),
+                    |run| {
+                        let signal = if run {
+                            supervise::SIGCONT
+                        } else {
+                            supervise::SIGSTOP
+                        };
+                        supervise::signal(&tree, signal);
+                    },
+                    || gpu_pause().then(|| "GPU paused".to_owned()),
+                    stop_requested,
+                    report,
+                ),
+                _ => Ok(false),
+            };
             supervise::signal(&tree, supervise::SIGCONT);
             due += started.elapsed();
-            if stop_requested() {
+            match restored {
+                Ok(true) => eprintln!("compute: resumed"),
                 // State still on the device is suspended by the dump itself.
-                parked = pids;
-                refused = false;
-            } else {
-                if let Err(err) = restore_gpu(&pids.unwrap_or_default(), None) {
+                Ok(false) if stop_requested() => {
+                    parked = pids;
+                    refused = false;
+                }
+                Ok(false) => eprintln!("compute: resumed"),
+                Err(err) => {
                     supervise::signal(&tree, supervise::SIGKILL);
                     shutdown::unregister();
                     return Err(err);
                 }
-                eprintln!("compute: resumed");
             }
         }
         let requested = parked.is_some() || stop_requested();

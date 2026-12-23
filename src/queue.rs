@@ -69,6 +69,8 @@ pub const PROGRESS: &str = "report";
 pub const VRAM_BYTES: &str = "vram_bytes";
 /// Why a parked GPU job's state stays on the device.
 pub const GPU_HELD: &str = "gpu_held";
+/// Why a GPU job's parked state waits in host memory to return.
+pub const GPU_WAIT: &str = "gpu_wait";
 
 /// The host memory to keep for parking a GPU job: what it requested or
 /// was seen to use on the device, whichever is larger.
@@ -1002,12 +1004,37 @@ fn pause_running(
         std::thread::sleep(Duration::from_millis(500));
     }
     let _ = fs::remove_file(dir.join(GPU_HELD));
-    supervise::signal_all(supervise::SIGCONT)?;
-    if let Err(err) = crate::criu::restore_gpu(&suspended.unwrap_or_default(), Some(dir)) {
-        supervise::kill_all(child)?;
-        return Err(err);
+    // Parked state waits in host memory, with the job stopped, until the
+    // device has room for it.
+    let footprint = crate::jobs::read(dir, VRAM_BYTES)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    let restored = crate::criu::return_gpu(
+        &suspended.unwrap_or_default(),
+        Some(dir),
+        footprint,
+        |run| {
+            let signal = if run {
+                supervise::SIGCONT
+            } else {
+                supervise::SIGSTOP
+            };
+            let _ = supervise::signal_all(signal);
+        },
+        || (paused(root) || dir.join("paused").exists()).then(|| "paused".to_owned()),
+        || dir.join("cancel").exists() || crate::shutdown::stopping(),
+        |why| crate::criu::report_wait(dir, why),
+    );
+    match restored {
+        Ok(true) => note(dir, "resumed"),
+        Ok(false) if dir.join("cancel").exists() => return cancel_running(dir, child).map(Some),
+        Ok(false) => supervise::signal_all(supervise::SIGCONT)?,
+        Err(err) => {
+            supervise::kill_all(child)?;
+            return Err(err);
+        }
     }
-    note(dir, "resumed");
     Ok(None)
 }
 
