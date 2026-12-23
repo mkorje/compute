@@ -101,7 +101,6 @@ pkgs.testers.runNixOSTest {
       worker.createUser = false;
       worker.user = "tester";
       worker.snapshotWork = true;
-      worker.storage.backend = "btrfs";
       worker.storage.quota = {
         group = "1/42";
         limitMiB = 192;

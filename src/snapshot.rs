@@ -27,17 +27,7 @@ fn clone_tree(source: &Path, target: &Path, readonly: bool) -> io::Result<()> {
     if crate::btrfs::native(source)? {
         return crate::btrfs::snapshot(source, target, readonly);
     }
-    let status = Command::new("cp")
-        .args(["-a", "--reflink=always", "--"])
-        .arg(source)
-        .arg(target)
-        .status()?;
-    if !status.success() {
-        return Err(io::Error::other(
-            "cannot clone work directory with reflinks",
-        ));
-    }
-    Ok(())
+    crate::btrfs::copy_tree(source, target)
 }
 
 /// Published in a DMTCP job's directory once a checkpoint spans several processes.

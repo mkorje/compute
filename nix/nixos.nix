@@ -81,7 +81,11 @@ in
       defaultText = lib.literalExpression "compute.packages.<system>.default";
       description = "The compute CLI used by the worker.";
     };
-    worker.snapshotWork = lib.mkEnableOption "paired reflink snapshots for checkpointed queue jobs";
+    worker.snapshotWork = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Pair checkpoint images with workspace snapshots.";
+    };
     worker.criu.enable = lib.mkEnableOption ''
       CRIU checkpoints for queued jobs submitted with --criu, which also keep
       CUDA state. The queue service receives CAP_CHECKPOINT_RESTORE and
@@ -167,11 +171,13 @@ in
     };
     worker.storage.backend = mkOption {
       type = types.enum [
+        "auto"
+        "copy"
         "reflink"
         "btrfs"
       ];
-      default = "reflink";
-      description = "Working tree backend for paired DMTCP jobs. Btrfs requires user_subvol_rm_allowed on the queue filesystem.";
+      default = "auto";
+      description = "Automatic selection tries Btrfs, reflinks, then checked copies. Btrfs requires user_subvol_rm_allowed on the queue filesystem.";
     };
     storage.reserveMiB = mkOption {
       type = types.nullOr types.ints.unsigned;

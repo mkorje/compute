@@ -287,7 +287,7 @@ services.compute.worker = {
 };
 ```
 
-Both options are independent. The default backend is `"reflink"`.
+Both options are independent. The default backend `"auto"` probes native snapshot support at allocation with the worker account. It falls back to reflinks and then space-checked copies. Explicit choices are `"btrfs"`, `"reflink"` and `"copy"`. Pairing defaults to enabled in NixOS.
 Native mode creates a work subvolume for each new paired DMTCP job.
 A saved generation has a read-only snapshot and a matching process image.
 Restore clones the snapshot writable. Older ordinary directories continue
