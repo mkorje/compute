@@ -81,8 +81,12 @@ practical and ordinary commands such as `compute status` over SSH.
   Only dumps keep CAP_SYS_PTRACE, which Yama requires because the job is
   CRIU's sibling. Restores recreate the job as CRIU's child for the warden,
   a subreaper, to adopt. The job can rewrite its recorded PID, so the
-  warden dumps only its own live child. A CRIU job's supervisor runs
-  outside Landlock, so compute refuses a job whose command and records
+  warden dumps only its own live child. A CRIU job's supervisor runs in a
+  Landlock domain of its own, since the job's symlinks could otherwise
+  lead its file operations into other jobs. There /proc hides the job's
+  processes and the CUDA driver refuses its requests, as a GPU experiment
+  on auseklis showed, so the warden lists and signals the job's processes
+  and runs the CUDA helper. compute refuses a job whose command and records
   disagree on whether it uses CRIU. CRIU restores image capabilities
   unchecked, so compute-keeper, run as the pre-resume script, kills
   restored processes that hold any. Jobs lead their own session and start

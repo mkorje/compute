@@ -730,7 +730,9 @@ the capabilities. The drain, the supervisors and the jobs run without any,
 so a bug in compute cannot reach them. For each CRIU job, the keeper starts
 a warden inside the job's sandbox, which starts, dumps and restores the job
 when its supervisor asks, and passes the capabilities to CRIU alone. The
-job cannot trace the warden, which holds capabilities that the job lacks.
+supervisor is confined like the job, in a sandbox of its own, so the warden
+also signals the job and moves its GPU state for it. The job cannot trace
+the warden, which holds capabilities that the job lacks.
 Restores run without CAP_SYS_PTRACE. A job can edit its own records, so the
 warden dumps only its own child, and the drain refuses a job whose records
 disagree on whether it uses CRIU. CRIU restores the capabilities recorded

@@ -15,7 +15,10 @@
 //! since Landlock lets it trace only processes in its own domain or below,
 //! and lets the job's parasite connect back only to sockets in the job's
 //! domain or below. The job cannot trace or read the warden, which holds
-//! capabilities that it lacks.
+//! capabilities that it lacks. The supervisor runs in a domain of its own,
+//! so the warden also lists and signals the job's processes and runs the
+//! CUDA helper on them: outside the job's domain, /proc hides them and the
+//! driver refuses requests.
 //!
 //! Both take every request to be hostile, so that a flaw in the drain or
 //! supervisor gains no more than the queue's user already has:
@@ -26,7 +29,8 @@
 //!   them from the image unchecked.
 //! - A dump covers only the job that the warden started or restored. That
 //!   stays its child, so its PID cannot pass to another process before the
-//!   warden collects it.
+//!   warden collects it. Signals and the CUDA helper reach only that job's
+//!   processes, and the helper runs without capabilities.
 //!
 //! CRIU also runs this program as its action script.
 use std::env;
@@ -194,6 +198,9 @@ fn ready<const N: usize>(sockets: [RawFd; N], timeout: c_int) -> io::Result<[boo
     Ok(entries.map(|entry| entry.revents != 0))
 }
 
+/// What the keeper passes on to the job's warden.
+const WARDEN_REQUESTS: [&[u8]; 5] = [b"dump", b"wait", b"tree", b"signal", b"cuda"];
+
 fn error(error: Box<dyn Error>) -> Vec<Vec<u8>> {
     vec![b"error".to_vec(), error.to_string().into_bytes()]
 }
@@ -285,7 +292,7 @@ impl Keeper {
         let result = match fields.split_first() {
             Some((op, rest)) if op == b"launch" => self.launch(rest, files),
             Some((op, rest)) if op == b"restore" => self.restore(rest, files),
-            Some((op, _)) if op == b"dump" || op == b"wait" => self.forward(&fields),
+            Some((op, _)) if WARDEN_REQUESTS.contains(&op.as_slice()) => self.forward(&fields),
             _ => Err(invalid("unknown")),
         };
         result.unwrap_or_else(error)
@@ -296,7 +303,8 @@ impl Keeper {
         let Some(warden) = &self.warden else {
             return match fields {
                 [op] if op == b"wait" => Ok(vec![b"idle".to_vec()]),
-                _ => Err("no running job to checkpoint".into()),
+                [op, ..] if op == b"dump" => Err("no running job to checkpoint".into()),
+                _ => Err("no running job".into()),
             };
         };
         let fields: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
@@ -437,9 +445,78 @@ impl Warden {
             Some((op, rest)) if op == b"restore" => self.restore(rest),
             Some((op, rest)) if op == b"dump" => self.dump(rest),
             Some((op, [])) if op == b"wait" => Ok(self.wait()),
+            Some((op, [])) if op == b"tree" => Ok(self.tree()),
+            Some((op, [signal])) if op == b"signal" => self.signal(signal),
+            Some((op, rest)) if op == b"cuda" => self.cuda(rest),
             _ => Err(invalid("unknown")),
         };
         result.unwrap_or_else(error)
+    }
+
+    /// The job's live processes, which only its own domain can see.
+    fn job_tree(&mut self) -> Vec<u32> {
+        self.live_job()
+            .and_then(|pid| supervise::tree(pid).ok())
+            .unwrap_or_default()
+    }
+
+    fn tree(&mut self) -> Vec<Vec<u8>> {
+        let mut reply = vec![b"pids".to_vec()];
+        reply.extend(
+            self.job_tree()
+                .iter()
+                .map(|pid| pid.to_string().into_bytes()),
+        );
+        reply
+    }
+
+    /// Stop, continue or kill the job's processes.
+    fn signal(&mut self, signal: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let signal = match signal {
+            b"stop" => supervise::SIGSTOP,
+            b"continue" => supervise::SIGCONT,
+            b"kill" => supervise::SIGKILL,
+            _ => return Err(invalid("signal")),
+        };
+        supervise::signal(&self.job_tree(), signal);
+        Ok(vec![b"signalled".to_vec()])
+    }
+
+    /// Run the CUDA helper with ACTION on those of the given PIDs that
+    /// belong to the job, keeping any state in STATE. The driver accepts
+    /// requests only from the job's Landlock domain.
+    fn cuda(&mut self, fields: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
+        let [action, state, pids @ ..] = fields else {
+            return Err(invalid("cuda fields"));
+        };
+        if action != b"suspend" && action != b"resume" {
+            return Err(invalid("cuda action"));
+        }
+        let Some(helper) = env::var_os("COMPUTE_CUDA_HELPER") else {
+            return Ok(vec![b"none".to_vec()]);
+        };
+        let tree = self.job_tree();
+        let mut command = Command::new(helper);
+        command.arg(OsStr::from_bytes(action));
+        for pid in pids {
+            let pid: u32 = std::str::from_utf8(pid)?.parse()?;
+            if tree.contains(&pid) {
+                command.arg(pid.to_string());
+            }
+        }
+        if !state.is_empty() {
+            command.env("XDG_STATE_HOME", OsStr::from_bytes(state));
+        }
+        command.stdin(Stdio::null());
+        // SAFETY: clear only makes system calls.
+        unsafe { command.pre_exec(caps::clear) };
+        let output = command.output()?;
+        Ok(vec![
+            b"ran".to_vec(),
+            output.status.into_raw().to_string().into_bytes(),
+            text(&output.stdout),
+            text(&output.stderr),
+        ])
     }
 
     fn reap(&mut self) {
@@ -592,16 +669,19 @@ fn criu(action: &str, images: &[u8]) -> Result<Command> {
     Ok(command)
 }
 
-fn done(output: &Output) -> Vec<Vec<u8>> {
-    let stderr = output
-        .stderr
+// A field cannot hold the protocol's separator.
+fn text(output: &[u8]) -> Vec<u8> {
+    output
         .iter()
         .map(|&b| if b == 0 { b' ' } else { b })
-        .collect();
+        .collect()
+}
+
+fn done(output: &Output) -> Vec<Vec<u8>> {
     vec![
         b"done".to_vec(),
         output.status.into_raw().to_string().into_bytes(),
-        stderr,
+        text(&output.stderr),
     ]
 }
 

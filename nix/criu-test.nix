@@ -82,7 +82,7 @@ pkgs.testers.runNixOSTest {
 
 
     def keeper(role="serve"):
-        return worker.succeed(f"pgrep -u tester -f 'compute-keeper --{role}'").strip()
+        return worker.succeed(f"pgrep -u tester -f 'compute-keeper(-wrapped)? --{role}'").strip()
 
 
     def parent(process):
@@ -93,14 +93,14 @@ pkgs.testers.runNixOSTest {
         # CRIU restored the job under its PID, as a child of this boot's warden.
         wait(
             f"parent=$(ps -o ppid= -p {pid} | tr -d ' ') && test -n \"$parent\""
-            " && test \"$parent\" = \"$(pgrep -u tester -f 'compute-keeper --warden')\""
+            " && test \"$parent\" = \"$(pgrep -u tester -f 'compute-keeper(-wrapped)? --warden')\""
         )
         t.assertEqual(caps(pid), none)
 
 
     def only_keepers_hold_capabilities():
         # The service may have stopped for want of work.
-        held = worker.execute("pgrep -u tester -f 'compute-keeper --(serve|warden)'")[1].split()
+        held = worker.execute("pgrep -u tester -f 'compute-keeper(-wrapped)? --(serve|warden)'")[1].split()
         for other in worker.execute("pgrep -u tester")[1].split():
             if other not in held:
                 t.assertEqual(caps(other), none, worker.succeed(f"ps -o args= -p {other} || true"))
@@ -277,6 +277,30 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"kill -0 {secret}")
         worker.fail("pgrep -u tester -f ${counting}")
 
+    with subtest("a job's symlinks cannot lead its supervisor out of its directory"):
+        worker.succeed(
+            f"echo 'Error: secret of another job' > {queue}/secret",
+            f"chown tester {queue}/secret",
+        )
+        lured = as_tester(
+            f"compute worker submit --criu --interval 2 -- ${python} ${counting} {queue}/never"
+        ).strip()
+        ltask = f"{queue}/{lured}/compute/jobs/task"
+        worker.wait_until_succeeds(f"test -L {ltask}/current", timeout=60)
+        as_tester("compute worker pause")
+        worker.wait_until_succeeds(
+            f"grep -q 'paused after a checkpoint' {queue}/{lured}/log", timeout=90
+        )
+        # The job could plant this link. CRIU cannot write its log there, and
+        # the supervisor then quotes the log's errors in the job's own log.
+        as_tester(f"ln -sfn {queue}/secret {ltask}/current/restore.log")
+        as_tester("compute worker resume")
+        worker.wait_until_succeeds(f"test -e {queue}/{lured}/result", timeout=60)
+        told = worker.succeed(f"cat {queue}/{lured}/log")
+        t.assertIn("criu restore failed", told)
+        t.assertNotIn("secret", told)
+        worker.succeed(f"grep -qx 'Error: secret of another job' {queue}/secret")
+
     with subtest("editing its command cannot make a DMTCP job a CRIU job"):
         flipped = as_tester(
             f"compute worker submit --interval 2 -- ${python} ${counting} {queue}/never"
@@ -290,7 +314,7 @@ pkgs.testers.runNixOSTest {
         )
         as_tester(f"${python} ${flip} {queue}/{flipped}/command")
         as_tester("compute worker resume")
-        # Its supervisor would run outside Landlock, so the worker refuses it.
+        # The worker refuses to hand it compute-keeper.
         worker.wait_until_succeeds(f"test -e {queue}/{flipped}/result", timeout=60)
         t.assertIn("failed", worker.succeed(f"cat {queue}/{flipped}/result"))
         t.assertIn("disagree", worker.succeed(f"cat {queue}/{flipped}/log"))

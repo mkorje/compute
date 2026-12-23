@@ -87,6 +87,9 @@
                   pkgs.rsync
                 ]
               }
+            # A CRIU job's warden runs the CUDA helper inside the job's sandbox.
+            wrapProgram $out/bin/compute-keeper \
+              --set COMPUTE_CUDA_HELPER ${cudaHelper}
           '';
         };
         gpu-vm = import ./nix/gpu-vm.nix {

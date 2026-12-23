@@ -98,6 +98,8 @@ pub fn tree(root: u32) -> io::Result<Vec<u32>> {
     Ok(pids)
 }
 
+/// Used by compute-keeper, which signals a CRIU job for its supervisor.
+#[allow(dead_code)]
 pub fn signal(pids: &[u32], signal: c_int) {
     for &pid in pids {
         // SAFETY: kill has no memory effects. A vanished process returns ESRCH.

@@ -5,8 +5,10 @@
 //! CAP_SYS_PTRACE. A CRIU job's supervisor, which holds neither, asks it to
 //! start, dump and restore the job, which a warden runs inside the job's
 //! sandbox. The supervisor decides when to checkpoint and handles GPU
-//! state. It runs outside the job's Landlock domain, so that it can signal
-//! the job.
+//! state. It runs confined like the job, but in a Landlock domain of its
+//! own, where /proc hides the job's processes and the CUDA driver refuses
+//! its requests. The warden therefore lists and signals the job's
+//! processes and runs the CUDA helper for it.
 use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString, c_int};
@@ -202,7 +204,7 @@ pub fn launch(dir: &Path, job: Vec<OsString>) -> Result<ExitStatus> {
     };
     // CRIU restores the same PID, which resume needs to find the job.
     queue::publish(dir, "pid", pid.to_string().as_bytes())?;
-    supervise_job(dir, pid, Vec::new())
+    supervise_job(dir, Vec::new())
 }
 
 /// Restore the job under DIR from its last image and supervise it.
@@ -231,13 +233,13 @@ pub fn resume(dir: &Path) -> Result<ExitStatus> {
     )?;
     let (status, stderr) = ran(&reply)?;
     explain(status, &stderr, &image, "restore")?;
-    let tree = supervise::tree(pid)?;
+    let tree = job_tree()?;
     let suspended: Vec<_> = read_pids(&image.join("cuda"))?
         .into_iter()
         .filter(|pid| tree.contains(pid))
         .collect();
     eprintln!("compute: restored the job from its last CRIU checkpoint");
-    supervise_job(dir, pid, suspended)
+    supervise_job(dir, suspended)
 }
 
 /// Ask the job's supervisor to save the job and stop it. Used by ExecStop
@@ -321,48 +323,94 @@ fn explain(status: ExitStatus, stderr: &str, images: &Path, action: &str) -> Res
     Err(format!("criu {action} failed: {detail}").into())
 }
 
-// The helper keeps any state of its own in STATE, the job directory, or
-// where the job's environment says when it runs as part of the job.
-fn cuda_in(action: &str, pids: &[u32], state: Option<&Path>) -> Result<Vec<u32>> {
-    let Some(helper) = env::var_os("COMPUTE_CUDA_HELPER") else {
-        return Ok(Vec::new());
-    };
+/// Where the CUDA helper runs. The drain runs it for a plain job, whose
+/// root process is PID and whose directory STATE keeps the helper's state.
+/// A CRIU job's warden runs it, since the driver refuses requests from
+/// outside the job's Landlock domain.
+#[derive(Clone, Copy)]
+pub enum Helper<'a> {
+    Drain { pid: u32, state: &'a Path },
+    Warden,
+}
+
+fn parse_pids(fields: &[Vec<u8>]) -> Result<Vec<u32>> {
+    fields
+        .iter()
+        .map(|pid| Ok(std::str::from_utf8(pid)?.parse()?))
+        .collect()
+}
+
+/// The CRIU job's live processes, which only its warden can see.
+fn job_tree() -> Result<Vec<u32>> {
+    match ask(&[b"tree"], &[])?.split_first() {
+        Some((kind, pids)) if kind == b"pids" => parse_pids(pids),
+        _ => Err("unexpected reply from compute-keeper".into()),
+    }
+}
+
+/// Have the warden stop, continue or kill the CRIU job's processes.
+fn signal_job(signal: &str) {
+    if let Err(err) = ask(&[b"signal", signal.as_bytes()], &[]) {
+        eprintln!("compute: cannot {signal} the job: {err}");
+    }
+}
+
+fn run_or_stop(run: bool) {
+    signal_job(if run { "continue" } else { "stop" });
+}
+
+fn cuda(action: &str, pids: &[u32], helper: Helper) -> Result<Vec<u32>> {
     if pids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut command = Command::new(helper);
-    command
-        .arg(action)
-        .args(pids.iter().map(u32::to_string))
-        .stdin(Stdio::null());
-    if let Some(state) = state {
-        command.env("XDG_STATE_HOME", state);
-    }
-    let output = command.output()?;
-    match output.status.code() {
-        Some(0) => Ok(String::from_utf8(output.stdout)?
+    let (status, stdout, stderr) = match helper {
+        Helper::Drain { state, .. } => {
+            let Some(program) = env::var_os("COMPUTE_CUDA_HELPER") else {
+                return Ok(Vec::new());
+            };
+            let output = Command::new(program)
+                .arg(action)
+                .args(pids.iter().map(u32::to_string))
+                .env("XDG_STATE_HOME", state)
+                .stdin(Stdio::null())
+                .output()?;
+            (output.status, output.stdout, output.stderr)
+        }
+        Helper::Warden => {
+            let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+            // The test driver keeps its state where the job's own goes.
+            let state = env::var_os("XDG_STATE_HOME").unwrap_or_default();
+            let mut fields: Vec<&[u8]> = vec![b"cuda", action.as_bytes(), state.as_bytes()];
+            fields.extend(pids.iter().map(String::as_bytes));
+            match ask(&fields, &[])?.as_slice() {
+                [kind] if kind == b"none" => return Ok(Vec::new()),
+                [kind, status, stdout, stderr] if kind == b"ran" => (
+                    ExitStatus::from_raw(std::str::from_utf8(status)?.parse()?),
+                    stdout.clone(),
+                    stderr.clone(),
+                ),
+                _ => return Err("unexpected reply from compute-keeper".into()),
+            }
+        }
+    };
+    match status.code() {
+        Some(0) => Ok(String::from_utf8(stdout)?
             .split_whitespace()
             .map(str::parse)
             .collect::<std::result::Result<_, _>>()?),
         // Without a driver, no process can be using CUDA.
         Some(3) if action == "suspend" => Ok(Vec::new()),
-        _ => Err(String::from_utf8_lossy(&output.stderr)
-            .trim()
-            .to_owned()
-            .into()),
+        _ => Err(String::from_utf8_lossy(&stderr).trim().to_owned().into()),
     }
 }
 
-fn cuda(action: &str, pids: &[u32]) -> Result<Vec<u32>> {
-    cuda_in(action, pids, None)
-}
-
 /// Park CUDA contexts while their CPU threads can still respond to the driver.
-pub fn release_gpu(pid: u32, state: Option<&Path>, log: impl Fn(&str)) -> Vec<u32> {
-    match supervise::tree(pid)
-        .map_err(Into::into)
-        .and_then(|pids| cuda_in("suspend", &pids, state))
-    {
+pub fn release_gpu(helper: Helper, log: impl Fn(&str)) -> Vec<u32> {
+    let tree = match helper {
+        Helper::Drain { pid, .. } => supervise::tree(pid).map_err(Into::into),
+        Helper::Warden => job_tree(),
+    };
+    match tree.and_then(|pids| cuda("suspend", &pids, helper)) {
         Ok(pids) => {
             if pids.is_empty() {
                 log("no CUDA contexts released");
@@ -397,7 +445,7 @@ fn vram_short(footprint: u64) -> Option<String> {
 /// INTERRUPTED says to give up.
 pub fn return_gpu(
     pids: &[u32],
-    state: Option<&Path>,
+    helper: Helper,
     footprint: u64,
     run: impl Fn(bool),
     hold: impl Fn() -> Option<String>,
@@ -419,7 +467,7 @@ pub fn return_gpu(
             }
             None => {
                 run(true);
-                match cuda_in("resume", pids, state) {
+                match cuda("resume", pids, helper) {
                     Ok(_) => {
                         report(None);
                         return Ok(true);
@@ -519,7 +567,7 @@ enum Saved {
 
 /// Write a new image generation and point `current` at it. An error means
 /// the job cannot continue, because its GPU state could not be resumed.
-fn checkpoint(dir: &Path, pid: u32, keep_running: bool, parked: Option<Vec<u32>>) -> Result<Saved> {
+fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Result<Saved> {
     let images = dir.join("images");
     fs::create_dir_all(&images)?;
     let number = generations(&images)?.into_iter().max().map_or(0, |n| n + 1);
@@ -533,7 +581,7 @@ fn checkpoint(dir: &Path, pid: u32, keep_running: bool, parked: Option<Vec<u32>>
     let suspended = if let Some(pids) = parked {
         pids
     } else {
-        match cuda("suspend", &supervise::tree(pid)?) {
+        match job_tree().and_then(|pids| cuda("suspend", &pids, Helper::Warden)) {
             Ok(suspended) => suspended,
             Err(err) => {
                 crate::btrfs::remove(&partial)?;
@@ -557,7 +605,7 @@ fn checkpoint(dir: &Path, pid: u32, keep_running: bool, parked: Option<Vec<u32>>
     .and_then(|(status, stderr)| explain(status, &stderr, &partial, "dump"));
     // A failed dump leaves the job running.
     if (keep_running || dumped.is_err())
-        && let Err(err) = cuda("resume", &suspended)
+        && let Err(err) = cuda("resume", &suspended, Helper::Warden)
     {
         return Err(format!("cannot resume GPU state: {err}").into());
     }
@@ -597,7 +645,7 @@ fn mark(runtime: Option<&Path>, name: &str, text: &str) {
 
 // Checkpoint on schedule and on request until the job exits. RESTORED
 // lists the processes whose GPU state a restore left in host memory.
-fn supervise_job(dir: &Path, pid: u32, restored: Vec<u32>) -> Result<ExitStatus> {
+fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
     let interval = Duration::from_secs(fs::read_to_string(dir.join("interval"))?.trim().parse()?);
     let runtime = shutdown::runtime();
     let runtime = runtime.as_deref();
@@ -640,7 +688,7 @@ fn supervise_job(dir: &Path, pid: u32, restored: Vec<u32>) -> Result<ExitStatus>
     let park = || match crate::resources::parking_room(footprint()) {
         Ok(()) => {
             held(None);
-            Some(release_gpu(pid, None, |message| {
+            Some(release_gpu(Helper::Warden, |message| {
                 eprintln!("compute: {message}")
             }))
         }
@@ -664,30 +712,22 @@ fn supervise_job(dir: &Path, pid: u32, restored: Vec<u32>) -> Result<ExitStatus>
     // pause to end. If the unit stops first, it is saved as it is.
     let mut restoring = None;
     if !restored.is_empty() {
-        let tree = supervise::tree(pid)?;
-        supervise::signal(&tree, supervise::SIGSTOP);
+        signal_job("stop");
         let result = return_gpu(
             &restored,
-            None,
+            Helper::Warden,
             footprint(),
-            |run| {
-                let signal = if run {
-                    supervise::SIGCONT
-                } else {
-                    supervise::SIGSTOP
-                };
-                supervise::signal(&tree, signal);
-            },
+            run_or_stop,
             || gpu_pause().then(|| "GPU paused".to_owned()),
             stop_requested,
             report,
         );
-        supervise::signal(&tree, supervise::SIGCONT);
+        signal_job("continue");
         match result {
             Ok(true) => {}
             Ok(false) => restoring = Some(restored),
             Err(err) => {
-                supervise::signal(&tree, supervise::SIGKILL);
+                signal_job("kill");
                 shutdown::unregister();
                 return Err(err);
             }
@@ -701,9 +741,8 @@ fn supervise_job(dir: &Path, pid: u32, restored: Vec<u32>) -> Result<ExitStatus>
         // ExecStop marks the unit as stopping. Pausing asks with "stop".
         let mut parked = restoring.take();
         if !stop_requested() && gpu_pause() {
-            let tree = supervise::tree(pid)?;
             let mut pids = park();
-            supervise::signal(&tree, supervise::SIGSTOP);
+            signal_job("stop");
             eprintln!("compute: suspended in memory");
             let started = Instant::now();
             let mut retry = Instant::now() + Duration::from_secs(5);
@@ -712,9 +751,9 @@ fn supervise_job(dir: &Path, pid: u32, restored: Vec<u32>) -> Result<ExitStatus>
                 if pids.is_none() && Instant::now() >= retry {
                     retry = Instant::now() + Duration::from_secs(5);
                     // The driver needs the job's threads to answer.
-                    supervise::signal(&tree, supervise::SIGCONT);
+                    signal_job("continue");
                     pids = park();
-                    supervise::signal(&tree, supervise::SIGSTOP);
+                    signal_job("stop");
                 }
             }
             held(None);
@@ -723,23 +762,16 @@ fn supervise_job(dir: &Path, pid: u32, restored: Vec<u32>) -> Result<ExitStatus>
             let restored = match &pids {
                 Some(parked) if !stop_requested() => return_gpu(
                     parked,
-                    None,
+                    Helper::Warden,
                     footprint(),
-                    |run| {
-                        let signal = if run {
-                            supervise::SIGCONT
-                        } else {
-                            supervise::SIGSTOP
-                        };
-                        supervise::signal(&tree, signal);
-                    },
+                    run_or_stop,
                     || gpu_pause().then(|| "GPU paused".to_owned()),
                     stop_requested,
                     report,
                 ),
                 _ => Ok(false),
             };
-            supervise::signal(&tree, supervise::SIGCONT);
+            signal_job("continue");
             due += started.elapsed();
             match restored {
                 Ok(true) => eprintln!("compute: resumed"),
@@ -750,7 +782,7 @@ fn supervise_job(dir: &Path, pid: u32, restored: Vec<u32>) -> Result<ExitStatus>
                 }
                 Ok(false) => eprintln!("compute: resumed"),
                 Err(err) => {
-                    supervise::signal(&tree, supervise::SIGKILL);
+                    signal_job("kill");
                     shutdown::unregister();
                     return Err(err);
                 }
@@ -780,7 +812,7 @@ fn supervise_job(dir: &Path, pid: u32, restored: Vec<u32>) -> Result<ExitStatus>
                 due = Instant::now() + interval;
                 continue;
             }
-            match checkpoint(dir, pid, !stop, parked) {
+            match checkpoint(dir, !stop, parked) {
                 Ok(Saved::Yes) if stop => {
                     mark(runtime, "stopped", "");
                     // CRIU killed the job. Whoever asked now stops this process.
@@ -801,7 +833,7 @@ fn supervise_job(dir: &Path, pid: u32, restored: Vec<u32>) -> Result<ExitStatus>
                     }
                 }
                 Err(err) => {
-                    supervise::signal(&supervise::tree(pid)?, supervise::SIGKILL);
+                    signal_job("kill");
                     shutdown::unregister();
                     return Err(err);
                 }

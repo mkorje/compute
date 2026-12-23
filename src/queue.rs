@@ -951,29 +951,28 @@ fn prepare(
     }
     let mut keeper = None;
     if criu {
-        // compute-keeper starts and confines a CRIU job. Its supervisor runs
-        // unconfined, so that it can signal the job, and only it receives
-        // a connection to the keeper. It refuses to run a job that is not a
-        // CRIU job, since the job can edit what decides this.
+        // compute-keeper starts and confines a CRIU job. Only its supervisor
+        // receives a connection to the keeper. It refuses to run a job that
+        // is not a CRIU job, since the job can edit what decides this.
         let session = crate::criu::session()?;
         let fd = session.as_raw_fd();
         command.env(crate::keeper::SOCKET, fd.to_string());
         // SAFETY: inherit only makes a system call.
         unsafe { command.pre_exec(move || crate::criu::inherit(fd)) };
         keeper = Some(session);
-    } else {
-        if interval != 0
-            && state.exists()
-            && let Some(namespaces) = clock_namespaces(dir, &state)?
-        {
-            // SAFETY: enter only makes system calls.
-            unsafe { command.pre_exec(move || namespaces.enter()) };
-        }
-        // Registered last, so that Budget has already moved the job into its cgroup.
-        let sandbox = confine(dir, interval != 0, false)?;
+    } else if interval != 0
+        && state.exists()
+        && let Some(namespaces) = clock_namespaces(dir, &state)?
+    {
         // SAFETY: enter only makes system calls.
-        unsafe { command.pre_exec(move || sandbox.enter()) };
+        unsafe { command.pre_exec(move || namespaces.enter()) };
     }
+    // A CRIU job's supervisor gets a domain of its own, so the job's
+    // symlinks cannot lead it outside the job's directory. Registered last,
+    // so that Budget has already moved the job into its cgroup.
+    let sandbox = confine(dir, interval != 0, criu)?;
+    // SAFETY: enter only makes system calls.
+    unsafe { command.pre_exec(move || sandbox.enter()) };
     let log = open_job_file(
         &dir.join("log"),
         OpenOptions::new().create(true).append(true),
@@ -1262,9 +1261,10 @@ fn pause_running(
     let release = |footprint| match crate::resources::parking_room(footprint) {
         Ok(()) => {
             let _ = fs::remove_file(dir.join(GPU_HELD));
-            Some(crate::criu::release_gpu(pid, Some(dir), |message| {
-                note(dir, message)
-            }))
+            Some(crate::criu::release_gpu(
+                crate::criu::Helper::Drain { pid, state: dir },
+                |message| note(dir, message),
+            ))
         }
         Err(why) => {
             if !dir.join(GPU_HELD).exists() {
@@ -1311,7 +1311,7 @@ fn pause_running(
         .unwrap_or(0);
     let restored = crate::criu::return_gpu(
         &suspended.unwrap_or_default(),
-        Some(dir),
+        crate::criu::Helper::Drain { pid, state: dir },
         footprint,
         |run| {
             let signal = if run {

@@ -57,6 +57,10 @@ fn each_supervisor_has_its_own_session() {
         ask(&second, &[b"chmod"]),
         [&b"error"[..], b"invalid request: unknown"]
     );
+    assert_eq!(
+        ask(&second, &[b"signal", b"kill"]),
+        [&b"error"[..], b"no running job"]
+    );
     assert_eq!(ask(&second, &[b"wait"]), [b"idle"]);
     // The keeper stops once the drain has gone.
     drop(control);

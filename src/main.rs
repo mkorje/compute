@@ -79,10 +79,10 @@ fn job_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
     Ok(state.join("compute/jobs").join(name))
 }
 
-/// The drain confines a DMTCP job's supervisor, but leaves a CRIU job's
-/// unconfined and passes it compute-keeper's socket instead. Both decide
-/// from records that the job can edit, so refuse a job whose records
-/// disagree, rather than run a DMTCP job unconfined.
+/// The drain passes only a CRIU job's supervisor compute-keeper's socket.
+/// It and the supervisor decide from records that the job can edit, so
+/// refuse a job whose records disagree, rather than hand a DMTCP job the
+/// keeper or run a CRIU job without it.
 fn agree(criu: bool) -> Result<(), Box<dyn Error>> {
     if criu == criu::keeper() {
         Ok(())

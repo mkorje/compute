@@ -160,10 +160,9 @@ compute clean --older-than 30d
   that starts the drain without them, and in a warden it starts inside
   each CRIU job's sandbox to start, dump and restore the job, so that a bug
   in the drain or a supervisor cannot reach them.
-- [ ] Confine CRIU supervisors again. They run outside Landlock so that they
-  can signal and park a job that the warden confined in another domain. A
-  domain without signal scoping would do if the CUDA driver accepts the
-  helper's requests across domains.
+- [x] Confine CRIU supervisors again, in a Landlock domain of their own.
+  Their wardens signal the job and run the CUDA helper, since on auseklis
+  the driver refused a helper in a sibling domain.
 - [x] Report job-limit and host OOM kills separately and wait for killed
   processes to exit before reusing the slot.
 - [x] Report structured fields in `inspect --json`: state, exit code or
