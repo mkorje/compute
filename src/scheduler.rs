@@ -172,6 +172,11 @@ pub fn worker(action: &str, id: &str, key: &str, host: Option<&str>) -> Result<(
         }
         return Ok(());
     }
+    // A delivery that never reached the queue can be placed again.
+    if matches!(action, "queue-poll" | "queue-withdraw") && queue::void(id, key)? {
+        println!("absent");
+        return Ok(());
+    }
     if read(&dir, "delivery") != key {
         return Err("missing or mismatched delivery receipt".into());
     }
@@ -217,6 +222,13 @@ fn collect(dir: &Path, id: &str, host: &str, key: &str, verb: &str) -> Result<()
     }
     if let Some(priority) = response.stdout.strip_prefix(b"withdrawn ") {
         return hand_back(dir, id, host, key, priority.trim_ascii(), None);
+    }
+    if response.stdout == b"absent\n" {
+        // The worker discarded the interrupted delivery, so it cannot start.
+        let error = "the delivery did not reach the worker's queue";
+        record_failure(dir, host, key, error)?;
+        eprintln!("{id}: {host} discarded an interrupted delivery");
+        return forget_assignment(dir, id, host);
     }
     if let Some(reply) = response.stdout.strip_prefix(b"unstartable ") {
         let reply = String::from_utf8_lossy(reply.trim_ascii());
@@ -327,14 +339,31 @@ fn hand_back(
         publish(dir, "priority", priority)?;
     }
     if let Some(error) = failure {
-        let mut failures = read(dir, "start_handbacks");
-        if !failures.lines().any(|line| line == format!("{host} {key}")) {
-            failures.push_str(&format!("{host} {key}\n"));
-            publish(dir, "start_handbacks", failures.as_bytes())?;
-        }
-        publish(dir, "start_error", error.as_bytes())?;
+        record_failure(dir, host, key, error)?;
         eprintln!("{id}: {host} could not start it: {error}");
     }
+    forget_assignment(dir, id, host)?;
+    let _ = ssh(host)
+        .args(["worker-control", id, key, "clean", id])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
+}
+
+// Count a worker's failure to start the job, once per delivery.
+fn record_failure(dir: &Path, host: &str, key: &str, error: &str) -> Result<()> {
+    let mut failures = read(dir, "start_handbacks");
+    if !failures.lines().any(|line| line == format!("{host} {key}")) {
+        failures.push_str(&format!("{host} {key}\n"));
+        publish(dir, "start_handbacks", failures.as_bytes())?;
+    }
+    publish(dir, "start_error", error.as_bytes())?;
+    Ok(())
+}
+
+// Let the next pass place a job that HOST no longer holds.
+fn forget_assignment(dir: &Path, id: &str, host: &str) -> Result<()> {
     // A follower waits for progress before it follows a new assignment.
     for name in ["progress", "assigned"] {
         match fs::remove_file(dir.join(name)) {
@@ -344,11 +373,6 @@ fn hand_back(
     }
     File::open(dir)?.sync_all()?;
     eprintln!("{id}: returned by {host}");
-    let _ = ssh(host)
-        .args(["worker-control", id, key, "clean", id])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
     Ok(())
 }
 

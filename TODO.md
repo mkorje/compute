@@ -243,9 +243,12 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   Only the scheduler reaches workers, so its input crosses the network
   twice. Retry from a pristine snapshot on the worker could also let the
   scheduler drop its copy by default.
-- [ ] Test a lost withdrawal response and scheduler or worker restart
-  mid-handoff. Verify no duplicate execution, no lost jobs and correct
-  handling of pinned, paused, retrying and checkpointed jobs.
+- [x] Test a lost withdrawal response and an interrupted delivery, as
+  after a scheduler or worker restart mid-handoff. A worker now discards a
+  delivery that never reached its queue when its staged input or a partial
+  copy proves it came, so the scheduler can place the job again.
+- [ ] Cover pinned, paused, retrying and checkpointed jobs across the same
+  interruptions.
 - [ ] Exercise maintenance on a real worker. Integrate scheduled updates
   with draining, checkpointing at the shutdown deadline and resuming after
   boot. Preserve manual pauses and report jobs that cannot survive reboot.

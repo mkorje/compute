@@ -792,10 +792,17 @@ are not. Name them in the command instead.
 
 The scheduler records the worker and a delivery identifier before sending
 the command. If the connection drops, it checks that worker for a matching
-receipt. It never submits an uncertain delivery to a second worker.
-A missing receipt can therefore require manual reconciliation. Check
-`compute status`, the worker's queue and `journalctl -u compute-dispatch`
-before retrying. This protects against duplicate dispatch. Program side
+receipt. It never submits an uncertain delivery to a second worker unless
+the first one proves the job never reached its queue. The worker settles
+that under the same lock as the delivery: if it still holds the staged
+input for that delivery, or a copy that never joined the queue, it
+discards them, so a late delivery fails, and the scheduler places the job
+again. This counts as a failed start on that worker. Without such
+evidence, as with an empty queue mounted in place of the real one, a
+missing receipt still requires manual reconciliation. Check `compute
+status`, the worker's queue and `journalctl -u compute-dispatch` before
+retrying. A lost answer to a withdrawal is safe, since the worker gives
+the same answer again. This protects against duplicate dispatch. Program side
 effects can still repeat during a restore or an explicitly enabled retry.
 The worker keeps an uncollected result until the scheduler acknowledges it.
 `compute dispatch` runs one pass locally for testing and diagnosis.

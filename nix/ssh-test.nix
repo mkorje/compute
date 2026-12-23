@@ -13,6 +13,19 @@ let
     esac
     exec ${package}/bin/compute ssh-gate worker
   '';
+  # A worker gate that injects the fault named in /tmp/compute-fault once.
+  faulty = pkgs.writeShellScript "faulty" ''
+    fault=/tmp/compute-fault
+    case "$(cat $fault 2>/dev/null):$SSH_ORIGINAL_COMMAND" in
+      refuse-delivery:*" queue-deliver "*)
+        exit 1 ;;
+      lose-withdrawal:*" queue-withdraw "*)
+        : > $fault
+        ${package}/bin/compute ssh-gate worker > /dev/null
+        exit 1 ;;
+    esac
+    exec ${package}/bin/compute ssh-gate worker
+  '';
   worker = {
     nix.extraOptions = "!include /etc/compute-test-signing.conf";
     imports = [ module ];
@@ -73,7 +86,10 @@ pkgs.testers.runNixOSTest {
       services.compute.worker.maxJobs = 2;
       # Further jobs need room beside the guest's own activity.
       virtualisation.cores = 4;
-      virtualisation.additionalPaths = [ refuseClean ];
+      virtualisation.additionalPaths = [
+        refuseClean
+        faulty
+      ];
     };
     client = {
       nix.settings.secret-key-files = [ "/run/compute-signing-key" ];
@@ -473,6 +489,53 @@ pkgs.testers.runNixOSTest {
         alice(f"ssh {mux} -O exit worker1")
         worker2.succeed(f"touch {queue}/{job}/work/finish")
         alice(f"compute wait {job}")
+
+    with subtest("interrupted handoffs neither lose nor repeat a job"):
+        keys = "/etc/ssh/authorized_keys.d/compute-worker"
+        worker2.succeed(
+            f"cp -L {keys} /root/keys && rm {keys}",
+            f"sed 's|command=\"[^\"]*\"|command=\"${faulty}\"|' /root/keys > {keys}",
+            "install -m 666 /dev/null /tmp/compute-fault",
+        )
+        count = "sh -c 'echo ran >> count'"
+        # The worker never stores a delivery whose connection fails, and
+        # discards its staged input when the scheduler asks.
+        worker2.succeed("echo refuse-delivery > /tmp/compute-fault")
+        alice("compute pause --host worker1")
+        lost = alice(f"compute submit --cpus 1 --memory 32M --no-checkpoint -- {count}").strip()
+        worker1.wait_until_succeeds(f"grep -q ^worker2 {central}/{lost}/assigned", timeout=45)
+        key = worker1.succeed(f"cut -d' ' -f2 {central}/{lost}/assigned").strip()
+        worker1.wait_until_succeeds(f"test ! -e {central}/{lost}/assigned", timeout=45)
+        worker1.succeed(
+            "journalctl -u compute-dispatch.service"
+            f" | grep -F '{lost}: worker2 discarded an interrupted delivery'"
+        )
+        worker2.succeed(f"test ! -e {queue}/{lost}", f"test ! -e {queue}/.upload-{key}")
+        worker2.succeed(": > /tmp/compute-fault")
+        alice("compute resume --host worker1")
+        alice(f"compute wait {lost}")
+        worker1.succeed(f"grep -q ^worker1 {central}/{lost}/assigned")
+        worker1.succeed(f"test $(grep -c ran {central}/{lost}/work/count) -eq 1")
+        # The scheduler repeats a withdrawal whose answer was lost, and the
+        # worker answers it again without running the job.
+        alice("compute pause --host worker1")
+        worker2.succeed(f"systemctl stop {drains}")
+        late = alice(f"compute submit --cpus 1 --memory 32M --no-checkpoint -- {count}").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/pending/{late}", timeout=45)
+        worker2.succeed("echo lose-withdrawal > /tmp/compute-fault")
+        alice("compute resume --host worker1")
+        worker1.wait_until_succeeds(f"grep -qx queued {central}/{late}/progress", timeout=30)
+        worker1.succeed(f"touch -d '-5 min' {central}/{late}/assigned")
+        worker2.wait_until_succeeds("test ! -s /tmp/compute-fault", timeout=45)
+        worker1.wait_until_succeeds(
+            f"journalctl -u compute-dispatch.service | grep -F '{late}: returned by worker2'",
+            timeout=45,
+        )
+        # Either worker may now run it, but only once.
+        worker2.succeed(f"systemctl start {paths}")
+        alice(f"compute wait {late}")
+        worker1.succeed(f"test $(grep -c ran {central}/{late}/work/count) -eq 1")
+        worker2.succeed(f"cp /root/keys {keys}")
 
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute submit --host worker1 --no-checkpoint -- sleep 600").strip()

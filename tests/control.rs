@@ -469,6 +469,59 @@ fn waits_and_followers_end_when_their_reader_goes() {
 }
 
 #[test]
+fn an_interrupted_delivery_is_discarded_only_with_evidence() {
+    use std::io::Write;
+    let q = Queue::new("void");
+    // A submission encoded as a scheduler sends it.
+    let (_, local) = q.submit(&["--no-checkpoint", "--", "true"]);
+    let data = fs::read(local.join("command")).unwrap();
+    let id = "q-00000000000000000042";
+    let dir = q.0.join(id);
+    let verb = |args: &[&str]| q.compute(args).output().unwrap();
+    let deliver = |key: &str| {
+        let mut child = q
+            .compute(&["queue-deliver", id, key, "here"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(&(data.len() as u64).to_be_bytes()).unwrap();
+        pipe.write_all(&data).unwrap();
+        drop(pipe);
+        child.wait().unwrap().success()
+    };
+    let stage = |key: &str| fs::create_dir(q.0.join(format!(".upload-{key}"))).unwrap();
+    let (lost, voided, partial, kept) = (
+        "a".repeat(32),
+        "b".repeat(32),
+        "c".repeat(32),
+        "d".repeat(32),
+    );
+    // Nothing shows that this queue ever saw the delivery.
+    let poll = verb(&["queue-poll", id, &lost]);
+    assert!(!poll.status.success(), "{poll:?}");
+    // The staged input shows the delivery was interrupted before it
+    // reached the queue, and it can no longer arrive late.
+    stage(&voided);
+    assert_eq!(verb(&["queue-poll", id, &voided]).stdout, b"absent\n");
+    assert!(!q.0.join(format!(".upload-{voided}")).exists());
+    assert!(!deliver(&voided));
+    assert!(!dir.exists());
+    // A copy that never joined the queue, as after a crash, is discarded.
+    stage(&partial);
+    assert!(deliver(&partial));
+    fs::remove_file(q.0.join("pending").join(id)).unwrap();
+    assert_eq!(verb(&["queue-poll", id, &partial]).stdout, b"absent\n");
+    assert!(!dir.exists());
+    // A stored delivery is never discarded.
+    stage(&kept);
+    assert!(deliver(&kept));
+    let poll = verb(&["queue-poll", id, &kept]);
+    assert!(poll.stdout.starts_with(b"pending"), "{poll:?}");
+    assert!(dir.join("command").exists());
+}
+
+#[test]
 fn one_wait_follows_several_jobs() {
     let q = Queue::new("waits");
     let (ok, _) = q.submit(&["--no-checkpoint", "--", "true"]);

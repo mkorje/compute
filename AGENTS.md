@@ -106,8 +106,11 @@ practical and ordinary commands such as `compute status` over SSH.
   worker to acknowledge collection, then asks it to remove its copy.
   With --release-input the scheduler drops its input copy once the worker
   reports the job running, so retry needs a new submission.
-  A lost receipt requires investigation. The SSH VM covers loss of
-  connectivity before and after dispatch and central result collection.
+  A worker voids a delivery that never reached its queue, under the
+  pending lock, only when its staged input or a partial copy proves the
+  delivery came. Otherwise a lost receipt requires investigation. The SSH
+  VM covers loss of connectivity before and after dispatch, interrupted
+  deliveries, lost withdrawal answers and central result collection.
   compute-dispatch-keygen.service creates a missing dispatch key as root
   and keeps it owned by compute-scheduler with mode 0400. Its chown follows
   symlinks, so it refuses directories that anyone but root can change.

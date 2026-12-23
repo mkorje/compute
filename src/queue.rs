@@ -362,6 +362,20 @@ pub fn store(
     );
     let id = delivery.map_or(id, str::to_owned);
     let dir = root.join(&id);
+    // A delivery that its scheduler's poll voided has lost its input.
+    let source = match upload {
+        Some(token) if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            return Err("invalid upload token".into());
+        }
+        Some(token) => {
+            let source = root.join(format!(".upload-{token}"));
+            if !source.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return Err("missing upload directory".into());
+            }
+            Some(source)
+        }
+        None => None,
+    };
     // The scheduler normally removes a copy this worker handed back, but a
     // lost connection can leave it behind for a later delivery.
     if delivery.is_some()
@@ -376,14 +390,7 @@ pub fn store(
     }
     fs::create_dir(&dir)?;
     let native = crate::btrfs::use_native(&root)?;
-    if let Some(token) = upload {
-        if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("invalid upload token".into());
-        }
-        let source = root.join(format!(".upload-{token}"));
-        if !source.symlink_metadata()?.is_dir() {
-            return Err("missing upload directory".into());
-        }
+    if let Some(source) = source {
         if route.is_some() && crate::btrfs::native(&source)? {
             fs::rename(source, dir.join("work"))?;
         } else if native {
@@ -667,6 +674,39 @@ fn deferred(dir: &Path) -> bool {
     crate::jobs::read(dir, "not_before")
         .parse::<u64>()
         .is_ok_and(|after| after > now)
+}
+
+/// Discard what an interrupted delivery of job ID with receipt KEY left
+/// behind, if it never reached the queue, so that its scheduler can place
+/// the job again. The pending lock orders this against the delivery
+/// itself, which then fails for lack of its staged input. Only the staged
+/// input or a partial copy shows that this queue saw the delivery at all.
+/// Without either, say an empty queue mounted in place of the real one,
+/// the worker cannot tell, so the scheduler keeps the assignment.
+pub fn void(id: &str, key: &str) -> Result<bool> {
+    let root = root();
+    let pending = File::open(root.join("pending"))?;
+    pending.lock()?;
+    let dir = root.join(id);
+    let stored = root.join("pending").join(id).exists() || dir.join("result").exists();
+    if stored && crate::jobs::read(&dir, "delivery") == key {
+        return Ok(false);
+    }
+    let upload = root.join(format!(".upload-{key}"));
+    let partial = !stored && dir.symlink_metadata().is_ok();
+    let staged = upload.symlink_metadata().is_ok();
+    if !partial && !staged {
+        return Ok(false);
+    }
+    if partial {
+        crate::roots::release(&dir)?;
+        crate::btrfs::remove(&dir)?;
+    }
+    if staged {
+        crate::btrfs::remove(&upload)?;
+    }
+    File::open(&root)?.sync_all()?;
+    Ok(true)
 }
 
 /// Remove an unstarted delivery from the queue, so that its scheduler can
