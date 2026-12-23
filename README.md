@@ -175,7 +175,7 @@ ruleset that allows writes only beneath the job's directory, the worker's
 runtime directory, the service's private `/tmp` and `/var/tmp`, and `/dev`.
 A job cannot change the queue's markers, other jobs, its own limits or the
 `/proc` settings of any process. Since Linux 6.12 it also cannot signal processes outside the job,
-such as the drain. Landlock blocks reading, executing and listing sibling files. Plain jobs can write only inside work, home and runtime, temporary and device paths. Checkpointed jobs share their own job directory with their checkpoint engine. File metadata may still be visible. Workers need a kernel with Landlock
+such as the drain. Landlock blocks reading, executing and listing sibling files. Plain jobs can write only inside work and home, to their progress file and inside runtime, temporary and device paths. Checkpointed jobs share their own job directory with their checkpoint engine. File metadata may still be visible. Workers need a kernel with Landlock
 enabled, as NixOS kernels are by default. Elsewhere jobs fail to start.
 
 A systemd path unit activates the worker when jobs arrive and after boot.
@@ -380,7 +380,17 @@ the JSON form also has these fields:
 | `oom` | `{"scope":"limit","limit_bytes":N}` or `{"scope":"host"}` after an out-of-memory kill, or null |
 | `started`, `host` | Whether the job ever started, and the worker it was assigned to |
 | `submitted_at`, `started_at`, `finished_at` | Unix times in seconds, or null |
-| `start_error` | Why compute last failed to start the job, or null | Standalone drains without delegated cgroups
+| `start_error` | Why compute last failed to start the job, or null |
+| `progress` | The last line the job reported, or null |
+
+A job can report progress by writing lines to the file named in
+`$COMPUTE_PROGRESS`, for example `echo "37 of 120" > "$COMPUTE_PROGRESS"`.
+Status shows the last line after `running:` or `paused:`, with control
+characters replaced and at most 80 characters. Plain jobs must write the
+file in place, since they cannot replace it. The last line is kept with the
+job's record after it finishes, and an automatic retry clears it.
+
+Standalone drains without delegated cgroups
 report zero for cgroup metrics. Cleaning deletes terminal jobs with their
 records, logs and outputs. `compute clean ID` removes one job once its
 worker has acknowledged collection, and asks that worker to remove its

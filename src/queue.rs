@@ -62,11 +62,25 @@ const O_NOFOLLOW: i32 = 0o100_000;
 )))]
 const O_NOFOLLOW: i32 = 0o400_000;
 
-/// Open a file in a job directory, unless it is a symlink. A job can plant
-/// one there, and controls and the drain run outside the job's sandbox.
+/// The file where a job reports one line of progress, as $COMPUTE_PROGRESS.
+pub const PROGRESS: &str = "report";
+
+// Shared by x86, Arm, RISC-V and PowerPC.
+const O_NONBLOCK: i32 = 0o4000;
+
+/// Open a regular file in a job directory. A job can plant a symlink or a
+/// FIFO there, and controls and the drain run outside the job's sandbox, so
+/// follow neither nor wait for a FIFO's other end.
 pub fn open_job_file(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    options.custom_flags(O_NOFOLLOW).open(path)
+    let file = options.custom_flags(O_NOFOLLOW | O_NONBLOCK).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(file)
 }
 
 pub fn read_job_file(path: &Path) -> io::Result<Vec<u8>> {
@@ -527,11 +541,12 @@ fn confine(dir: &Path, checkpointed: bool) -> io::Result<crate::landlock::Sandbo
     let runtime = crate::shutdown::runtime();
     let work = dir.join("work");
     let home = dir.join("home");
+    let report = dir.join(PROGRESS);
     let mut writable = vec![Path::new("/dev")];
     if checkpointed {
         writable.push(dir);
     } else {
-        writable.extend([&*work, &home]);
+        writable.extend([&*work, &home, &report]);
     }
     let queue = dir.parent().unwrap().canonicalize()?;
     for tmp in [Path::new("/tmp"), Path::new("/var/tmp")] {
@@ -695,6 +710,13 @@ fn prepare(
         cmd
     };
     command.env("HOME", &home);
+    // A plain job can write only this file outside its trees. Landlock needs
+    // it to exist, and only the drain can replace it.
+    let report = dir.join(PROGRESS);
+    if interval == 0 {
+        open_job_file(&report, OpenOptions::new().create(true).append(true))?;
+    }
+    command.env("COMPUTE_PROGRESS", &report);
     request.apply(&mut command, cores)?;
     let budget = crate::resources::Budget::attach(&mut command, request.memory, request.cpus)?;
     // Only the CRIU supervisor keeps a CRIU worker's capabilities.
@@ -1069,7 +1091,7 @@ pub fn drain() -> Result<()> {
                     crate::roots::release(&state.join("jobs/task"))?;
                     fs::rename(&state, dir.join(format!("failed-{retries}")))?;
                 }
-                for name in ["started", "exit", "signal", "oom", "checkpoint"] {
+                for name in ["started", "exit", "signal", "oom", "checkpoint", PROGRESS] {
                     let _ = fs::remove_file(dir.join(name));
                 }
                 note(

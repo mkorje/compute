@@ -316,6 +316,27 @@ fn management() {
 }
 
 #[test]
+fn jobs_report_one_line_of_progress() {
+    let q = Queue::new("progress");
+    let script = "printf 'first\\nsecond\\tline\\n\\n' >> \"$COMPUTE_PROGRESS\" && touch reported \
+        && while ! test -f finish; do sleep 0.05; done";
+    let (id, dir) = q.submit(&["--no-checkpoint", "--", "sh", "-c", script]);
+    let drain = q.drain();
+    wait_for("the report", || dir.join("work/reported").exists());
+    let status = String::from_utf8(q.run(&["status"]).stdout).unwrap();
+    assert!(
+        status.contains(&format!("{id}  running: second line")),
+        "{status}"
+    );
+    let record = String::from_utf8(q.run(&["inspect", "--json", &id]).stdout).unwrap();
+    assert!(record.contains(r#""progress":"second line""#), "{record}");
+    fs::write(dir.join("work/finish"), "").unwrap();
+    exits(drain);
+    let record = String::from_utf8(q.run(&["inspect", "--json", &id]).stdout).unwrap();
+    assert!(record.contains(r#""progress":"second line""#), "{record}");
+}
+
+#[test]
 fn one_wait_follows_several_jobs() {
     let q = Queue::new("waits");
     let (ok, _) = q.submit(&["--no-checkpoint", "--", "true"]);

@@ -185,13 +185,21 @@ pkgs.testers.runNixOSTest {
         t.assertEqual("a b", worker2.succeed(f"cat {queue}/{job}/work/answer").strip())
 
     with subtest("live logs and controls are routed by receipt and retry is scheduled"):
-        remote = alice("compute submit --host worker2 --no-checkpoint -- sh -c 'echo live; sleep 150'").strip()
+        remote = alice(
+            "compute submit --host worker2 --no-checkpoint"
+            " -- sh -c 'echo 1 of 2 > \"$COMPUTE_PROGRESS\"; echo live; sleep 150'"
+        ).strip()
         t.assertTrue(remote.startswith("q-"), remote)
         worker2.wait_until_succeeds(f"grep -qx live {queue}/{remote}/log", timeout=45)
         t.assertIn("live", alice(f"compute logs {remote}"))
         live = alice(f"compute inspect --json {remote}")
         t.assertIn('"state":"running"', live)
-        t.assertIn('"host":"worker2"', live)
+        t.assertIn('"host":"worker2","progress":"1 of 2"', live)
+        # Dispatch polls the worker's state, which carries the job's progress.
+        client.wait_until_succeeds(
+            f"su -l alice -c 'compute status' | grep -F '{remote}  assigned to worker2 (running: 1 of 2)'",
+            timeout=30,
+        )
         alice(f"compute pause {remote}")
         worker2.wait_until_succeeds(f"test -e {queue}/{remote}/paused")
         alice(f"compute resume {remote}")

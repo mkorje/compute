@@ -26,19 +26,18 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Give jobs a writable home, progress reporting and multi-job waits | §3 |
-| 2 | Share one admission calculation between workers and placement | §1 |
-| 3 | Run many jobs per worker and start fewer as the host gets busy | §1 |
-| 4 | Assign jobs only when a worker can start them | §1 |
-| 5 | Drop the scheduler's input copy once a job starts | §5 |
-| 6 | Verify worker draining during maintenance and interrupted handoffs | §5 |
-| 7 | Budget host RAM for GPU parking and checkpoints | §8.2 |
-| 8 | Wait for VRAM on restore and retry transient failures | §7 |
-| 9 | Evict only enough jobs to relieve memory pressure | §8.3 |
-| 10 | Measure desktop responsiveness and server workloads under contention | §8.6 |
-| 11 | Adjust CPU quotas gradually | §8.4 |
-| 12 | Improve GPU contention detection using hardware measurements | §8.5 |
-| 13 | Restore multi-process DMTCP jobs | §7 |
+| 1 | Share one admission calculation between workers and placement | §1 |
+| 2 | Run many jobs per worker and start fewer as the host gets busy | §1 |
+| 3 | Assign jobs only when a worker can start them | §1 |
+| 4 | Drop the scheduler's input copy once a job starts | §5 |
+| 5 | Verify worker draining during maintenance and interrupted handoffs | §5 |
+| 6 | Budget host RAM for GPU parking and checkpoints | §8.2 |
+| 7 | Wait for VRAM on restore and retry transient failures | §7 |
+| 8 | Evict only enough jobs to relieve memory pressure | §8.3 |
+| 9 | Measure desktop responsiveness and server workloads under contention | §8.6 |
+| 10 | Adjust CPU quotas gradually | §8.4 |
+| 11 | Improve GPU contention detection using hardware measurements | §8.5 |
+| 12 | Restore multi-process DMTCP jobs | §7 |
 
 Protecting filesystems from exhaustion (§8.1), including disk requests in
 placement, proceeds in parallel. Add regression tests with each change. Arrays, migration, power policies and
@@ -162,7 +161,7 @@ compute clean --older-than 30d
   report `failed to start` with exit code 125.
 - [x] Wait for several jobs over one connection with `compute wait ID...`,
   or for the first of them with `--any`.
-- [ ] Show one line of job-reported progress, written to
+- [x] Show one line of job-reported progress, written to
   `$COMPUTE_PROGRESS`, in `compute status`.
 - [x] Give each job a writable home inside its job directory.
 

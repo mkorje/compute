@@ -2,7 +2,7 @@
 use crate::queue::{self, publish};
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -238,7 +238,36 @@ pub fn phase(dir: &Path, gpu: bool) -> &'static str {
     }
 }
 
+/// The last line a job wrote to $COMPUTE_PROGRESS, printable and at most 80
+/// characters long. Only its final 4 KiB are read.
+pub fn progress(dir: &Path) -> String {
+    let Ok(mut file) = queue::open_job_file(
+        &dir.join(queue::PROGRESS),
+        fs::OpenOptions::new().read(true),
+    ) else {
+        return String::new();
+    };
+    let mut data = Vec::new();
+    let end = file.seek(SeekFrom::End(0)).unwrap_or(0);
+    if file
+        .seek(SeekFrom::Start(end.saturating_sub(4096)))
+        .is_err()
+        || file.take(4096).read_to_end(&mut data).is_err()
+    {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&data);
+    let line = text.lines().rev().find(|line| !line.trim().is_empty());
+    let line: String = line
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    line.trim().chars().take(80).collect()
+}
+
 pub fn state(dir: &Path, gpu: bool) -> String {
+    let report = progress(dir);
     let state = match phase(dir, gpu) {
         "assigned" => format!("assigned to {} ({})", host(dir), read(dir, "progress")),
         "waiting" => format!(
@@ -248,6 +277,7 @@ pub fn state(dir: &Path, gpu: bool) -> String {
                 .next()
                 .unwrap_or("worker")
         ),
+        phase @ ("running" | "paused") if !report.is_empty() => format!("{phase}: {report}"),
         "running" => "running / recovering".into(),
         "waiting_for_disk" => "waiting for disk space".into(),
         phase if !dir.join("result").exists() => phase.into(),
@@ -340,6 +370,7 @@ pub fn inspect(id: &str, json: bool) -> Result<()> {
         ),
         ("start_error", json_text(read(&d, "start_error"))),
         ("host", json_text(host(&d))),
+        ("progress", json_text(progress(&d))),
         ("submitted_at", submitted.to_string()),
         ("started_at", json_number(&d, "started_at")),
         ("finished_at", json_number(&d, "finished_at")),
@@ -595,4 +626,35 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
         _ => return Err(crate::HELP.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_is_one_short_line_from_a_regular_file() {
+        let dir = std::env::temp_dir().join(format!("compute-progress-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let report = dir.join(queue::PROGRESS);
+        fs::write(
+            &report,
+            format!("{}\n{}\n\n", "x".repeat(5000), "é".repeat(100)),
+        )
+        .unwrap();
+        assert_eq!(progress(&dir), "é".repeat(80));
+        fs::write(&report, "first\nsecond\tline\r\n").unwrap();
+        assert_eq!(progress(&dir), "second line");
+        // Readers neither follow a planted symlink nor wait on a FIFO.
+        fs::remove_file(&report).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &report).unwrap();
+        fs::write(dir.join("elsewhere"), "followed").unwrap();
+        assert_eq!(progress(&dir), "");
+        fs::remove_file(&report).unwrap();
+        let fifo = std::process::Command::new("mkfifo").arg(&report).status();
+        assert!(fifo.unwrap().success());
+        assert_eq!(progress(&dir), "");
+        assert!(queue::read_job_file(&report).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
