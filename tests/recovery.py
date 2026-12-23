@@ -106,7 +106,11 @@ def test_several_processes(executable, root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp:
+    # Jobs cannot write to /tmp when the queue lives there, and DMTCP needs
+    # it. Snapshots need a reflink-capable filesystem.
+    base = os.environ.get("COMPUTE_TEST_DIR") or os.path.expanduser("~/.cache")
+    os.environ.pop("TMPDIR", None)
+    with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
         test_recovery(sys.argv[1], Path(tmp), *sys.argv[2:])
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
         test_several_processes(sys.argv[1], Path(tmp))

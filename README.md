@@ -718,15 +718,16 @@ the job log records the failure and the previous pair remains available.
 Recovery requires at least one complete pair and compatible binaries.
 
 To exercise two simulated shutdowns and check output consistency, run
-`nix build` followed by `python3 tests/recovery.py ./result/bin/compute`
-with a short, reflink-capable temporary directory such as a Btrfs `/tmp`.
+`nix build` followed by `python3 tests/recovery.py ./result/bin/compute`.
 
 ## Development
 
 Use `nix develop` or review `.envrc` and run `direnv allow`. Run
 `cargo clippy --offline -- -D warnings` and `nix flake check` before committing.
-Use Python from `nix develop` for the DMTCP tests. On a reflink-capable
-/tmp, run `TMPDIR=/tmp python3 tests/recovery.py ./result/bin/compute`.
+Use Python from `nix develop` for the DMTCP tests. They keep their queues
+in `~/.cache`, or in `COMPUTE_TEST_DIR` if set, since jobs cannot write to
+`/tmp` when the queue lives there. The recovery test needs a short,
+reflink-capable path outside `/tmp`.
 The SSH check boots three machines, dispatches to both loopback and remote
 workers and reboots the scheduler while the remote worker runs a job.
 

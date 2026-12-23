@@ -14,7 +14,10 @@ def run(*args):
 binary = Path(sys.argv[1]).resolve()
 pkgs = run("nix", "eval", "--impure", "--raw", "--expr",
            "(builtins.getFlake (toString ./.)).inputs.nixpkgs.outPath")
-with tempfile.TemporaryDirectory() as tmp:
+# Jobs cannot write to /tmp when the queue lives there, and DMTCP needs it.
+base = os.environ.get("COMPUTE_TEST_DIR") or os.path.expanduser("~/.cache")
+os.environ.pop("TMPDIR", None)
+with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
     root = Path(tmp)
     (root / "pending").mkdir()
     # The host may be a deployed worker with its own policy and monitor.
