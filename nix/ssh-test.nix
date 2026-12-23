@@ -93,6 +93,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import json
     import shlex
 
     queue = "/var/lib/compute-queue"
@@ -236,6 +237,12 @@ pkgs.testers.runNixOSTest {
         nodes = alice("compute nodes")
         t.assertIn("worker2 online 2", nodes)
         t.assertIn("x86_64 disabled", nodes)
+        records = [json.loads(line) for line in alice("compute nodes --json").splitlines()]
+        record = next(r for r in records if r["host"] == "worker2")
+        t.assertEqual(record["state"], "online")
+        t.assertEqual(record["running"], 0)
+        t.assertEqual((record["cpus"], record["free_cpus"]), (2, 2))
+        t.assertGreater(record["free_memory_bytes"], 0)
         selected = alice("compute submit --cpus 2 --memory 64M --no-checkpoint -- sleep 10").strip()
         t.assertTrue(selected.startswith("q-"), selected)
         limit = "/sys/fs/cgroup/compute.slice/compute-*.service/workload/memory.max"

@@ -101,7 +101,8 @@ uses its own dispatch key and the client can disconnect.
 Alternatively, set `COMPUTE_SCHEDULER` to an SSH alias configured for the
 scheduler account. Clients have no worker inventory. All submissions wait
 durably for capacity. Omit `--host` for automatic selection or constrain it
-to a configured name. Shortest queue wins, then lowest load per CPU.
+to a configured name. A worker that could start the job at once wins,
+then the shortest queue, then the lowest load per CPU.
 Use `compute submit --host desktop --wake --gpu -- ./train` to request wake
 when nothing fits. Wake attempts are spaced at least five minutes apart
 per job. `compute wake desktop` sends one packet immediately.
@@ -211,6 +212,17 @@ a successful probe. VRAM is free memory on
 the first NVIDIA GPU. Configured RAM and VRAM reserves reduce advertised
 capacity. A parked GPU slot reports no available VRAM to automatic placement. A dash means GPU access is disabled
 or nvidia-smi could not report it. Sizes use bytes or binary K, M, G, T.
+
+FREE-CPUS and FREE-RAM-GiB are what running jobs leave, by the same
+calculation a worker uses before starting a job: unclaimed cores, and RAM
+after the unused part of running jobs' requests. A job without `--cpus` or
+`--memory` leaves nothing free. RUNNING counts started jobs and QUEUED the
+rest. Workers recheck at launch, since a probe can go stale.
+`compute nodes --json` prints one record per worker, with `host`, `state`,
+`cpus`, `free_cpus`, `load`, `memory_bytes`, `free_memory_bytes`,
+`vram_bytes`, `gpu_running`, `criu`, `running`, `queued`, `arch`,
+`accelerator`, `kernel` and `disk_bytes`. An unreachable worker has only
+`host` and `state`, and older workers report null free capacity.
 
 Automatic selection filters by requested resources and CRIU support before
 ranking. Named workers also check requests on receipt. The NixOS queue

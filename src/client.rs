@@ -157,6 +157,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
             None,
         ) => true,
         ("nodes" | "status" | "pause" | "resume" | "load", None, None)
+        | ("nodes", Some("--json"), None)
         | ("pause", Some("--gpu"), None)
         | ("wake", Some(_), None) => true,
         ("status" | "pause" | "resume", Some(_), None) => queued && worker.is_none(),

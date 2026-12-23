@@ -337,6 +337,26 @@ fn jobs_report_one_line_of_progress() {
 }
 
 #[test]
+fn probes_report_what_running_jobs_leave_free() {
+    let q = Queue::new("capacity");
+    let report = || String::from_utf8(q.run(&["load"]).stdout).unwrap();
+    let idle = report();
+    assert!(idle.contains(" running=0 free_cpus="), "{idle}");
+    let gate = "touch started; while ! test -f finish; do sleep 0.05; done";
+    let (_, dir) = q.submit(&["--no-checkpoint", "--", "sh", "-c", gate]);
+    let drain = q.drain();
+    wait_for("the job", || dir.join("work/started").exists());
+    // A job without requests holds the whole worker.
+    let busy = report();
+    assert!(
+        busy.contains(" running=1 free_cpus=0 free_memory=0 gpu_running=0"),
+        "{busy}"
+    );
+    fs::write(dir.join("work/finish"), "").unwrap();
+    exits(drain);
+}
+
+#[test]
 fn one_wait_follows_several_jobs() {
     let q = Queue::new("waits");
     let (ok, _) = q.submit(&["--no-checkpoint", "--", "true"]);

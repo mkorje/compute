@@ -1,5 +1,8 @@
 //! Choose a worker for a submission from the scheduler inventory.
-use crate::{queue::Submission, resources};
+use crate::{
+    queue::{Capacity, Submission},
+    resources,
+};
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -23,6 +26,8 @@ pub struct Load {
     arch: String,
     accel: String,
     kernel: String,
+    /// What running jobs leave free, from workers that report it.
+    free: Option<Capacity>,
 }
 
 impl Load {
@@ -30,6 +35,8 @@ impl Load {
         let (mut queued, mut paused, mut cpus, mut load) = (None, None, None, None);
         let (mut memory, mut vram, mut criu, mut draining) = (0, None, false, false);
         let mut disk = None;
+        let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
+            (None, None, None, false);
         let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
         for field in line.split_whitespace() {
             match field.split_once('=')? {
@@ -42,6 +49,10 @@ impl Load {
                 ("vram", value) => vram = value.parse().ok(),
                 ("criu", value) => criu = value == "1",
                 ("draining", value) => draining = value == "1",
+                ("running", value) => running = value.parse().ok(),
+                ("free_cpus", value) => free_cpus = value.parse().ok(),
+                ("free_memory", value) => free_memory = value.parse().ok(),
+                ("gpu_running", value) => gpu_running = value == "1",
                 ("arch", v) => arch = v.into(),
                 ("accelerator", v) => accel = v.into(),
                 ("kernel", v) => kernel = v.into(),
@@ -62,6 +73,16 @@ impl Load {
             kernel,
             vram,
             criu,
+            // Older workers report no capacity.
+            free: (|| {
+                Some(Capacity {
+                    cpus: free_cpus?,
+                    memory: free_memory?,
+                    disk: disk?,
+                    running: running?,
+                    gpu: gpu_running,
+                })
+            })(),
         })
     }
 
@@ -90,10 +111,22 @@ impl Load {
     fn per_cpu(&self) -> f64 {
         self.load / self.cpus as f64
     }
+
+    /// Whether the worker could start the job now, with INPUT bytes staged.
+    fn startable(&self, job: &Submission, input: u64) -> bool {
+        let needed = crate::storage::budget(job).saturating_add(input);
+        !self.paused
+            && !self.draining
+            && self
+                .free
+                .as_ref()
+                .is_some_and(|free| free.admits(&job.request, needed))
+    }
 }
 
 fn local(probe_gpu: bool) -> Result<Load> {
     let (queued, paused, draining) = crate::queue::backlog()?;
+    let free = crate::queue::capacity(&crate::queue::root())?;
     let cpus = thread::available_parallelism().map_or(1, |n| n.get());
     let load = fs::read_to_string("/proc/loadavg")?
         .split_whitespace()
@@ -118,13 +151,14 @@ fn local(probe_gpu: bool) -> Result<Load> {
         }
         .into(),
         memory: resources::memory(),
-        disk: Some(crate::storage::uncommitted(&crate::queue::root())?),
+        disk: Some(free.disk),
         vram: if probe_gpu {
             resources::gpu().map(|g| g.0)
         } else {
             None
         },
         criu: resources::policy("criu").as_deref() == Some("1"),
+        free: Some(free),
     })
 }
 
@@ -156,20 +190,26 @@ pub fn report() -> Result<()> {
         arch,
         accel,
         kernel,
+        free,
     } = local(true)?;
+    let free = free.unwrap_or_default();
     let vram = if crate::pressure::pause().as_deref() == Some(b"--gpu") {
         None
     } else {
         vram
     };
     println!(
-        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1",
+        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={}",
         // Older schedulers skip a draining worker as paused.
         u8::from(paused || draining),
         u8::from(draining),
         disk.unwrap_or(0),
         vram.map_or_else(|| "-".to_owned(), |n| n.to_string()),
-        u8::from(criu)
+        u8::from(criu),
+        free.running,
+        free.cpus,
+        free.memory,
+        u8::from(free.gpu),
     );
     Ok(())
 }
@@ -187,16 +227,21 @@ fn probe(host: &str) -> Option<Load> {
         .then(|| Load::parse(String::from_utf8_lossy(&output.stdout).trim()))?
 }
 
-/// Prefer the shortest queue, then the idlest machine per CPU, then list order.
-fn choose(candidates: &[(String, Option<Load>)]) -> Option<&str> {
+/// Prefer a worker that can start the job now, then the shortest queue,
+/// then the idlest machine per CPU, then list order.
+fn choose(
+    candidates: &[(String, Option<Load>)],
+    startable: impl Fn(&Load) -> bool,
+) -> Option<&str> {
     candidates
         .iter()
         .filter_map(|(host, load)| {
             Some((host, load.as_ref().filter(|l| !l.paused && !l.draining)?))
         })
         .min_by(|(_, a), (_, b)| {
-            a.queued
-                .cmp(&b.queued)
+            startable(b)
+                .cmp(&startable(a))
+                .then(a.queued.cmp(&b.queued))
                 .then(a.per_cpu().total_cmp(&b.per_cpu()))
         })
         .map(|(host, _)| host.as_str())
@@ -216,32 +261,69 @@ fn candidates(hosts: &[String]) -> Vec<(String, Option<Load>)> {
     hosts.iter().cloned().zip(loads).collect()
 }
 
-pub fn nodes(hosts: &[String]) -> Result<()> {
-    println!("HOST STATE CPUS LOAD RAM-GiB VRAM-GiB CRIU QUEUED ARCH ACCELERATOR KERNEL DISK-GiB");
+pub fn nodes(hosts: &[String], json: bool) -> Result<()> {
+    use crate::jobs::quote;
+    if !json {
+        println!(
+            "HOST STATE CPUS FREE-CPUS LOAD RAM-GiB FREE-RAM-GiB VRAM-GiB CRIU RUNNING QUEUED ARCH ACCELERATOR KERNEL DISK-GiB"
+        );
+    }
     for (host, load) in candidates(hosts) {
         let Some(l) = load else {
-            println!("{host} unreachable");
+            if json {
+                println!(r#"{{"host":{},"state":"unreachable"}}"#, quote(&host));
+            } else {
+                println!("{host} unreachable");
+            }
             continue;
         };
+        let state = match (l.draining, l.queued, l.paused) {
+            (true, 0, _) => "drained",
+            (true, _, _) => "draining",
+            (false, _, true) => "paused",
+            _ => "online",
+        };
+        let free = l.free.as_ref();
+        let running = free.map(|f| f.running);
+        // The worker counts running jobs among its queued ones.
+        let queued = l.queued.saturating_sub(running.unwrap_or(0));
+        if json {
+            let number = |n: Option<u64>| n.map_or_else(|| "null".to_owned(), |n| n.to_string());
+            println!(
+                r#"{{"host":{},"state":"{state}","cpus":{},"free_cpus":{},"load":{},"memory_bytes":{},"free_memory_bytes":{},"vram_bytes":{},"gpu_running":{},"criu":{},"running":{},"queued":{queued},"arch":{},"accelerator":{},"kernel":{},"disk_bytes":{}}}"#,
+                quote(&host),
+                l.cpus,
+                number(free.map(|f| f.cpus as u64)),
+                l.load,
+                l.memory,
+                number(free.map(|f| f.memory)),
+                number(l.vram),
+                free.is_some_and(|f| f.gpu),
+                l.criu,
+                number(running.map(|n| n as u64)),
+                quote(&l.arch),
+                quote(&l.accel),
+                quote(&l.kernel),
+                number(l.disk),
+            );
+            continue;
+        }
         let gib = |n: u64| format!("{:.2}", n as f64 / 1073741824.);
+        let dash = || "-".to_string();
         println!(
-            "{host} {} {} {} {} {} {} {} {} {} {} {}",
-            match (l.draining, l.queued, l.paused) {
-                (true, 0, _) => "drained",
-                (true, _, _) => "draining",
-                (false, _, true) => "paused",
-                _ => "online",
-            },
+            "{host} {state} {} {} {} {} {} {} {} {} {queued} {} {} {} {}",
             l.cpus,
+            free.map_or_else(dash, |f| f.cpus.to_string()),
             l.load,
             gib(l.memory),
-            l.vram.map_or_else(|| "-".to_string(), gib),
+            free.map_or_else(dash, |f| gib(f.memory)),
+            l.vram.map_or_else(dash, gib),
             l.criu,
-            l.queued,
+            running.map_or_else(dash, |n| n.to_string()),
             l.arch,
             l.accel,
             l.kernel,
-            l.disk.map_or_else(|| "-".to_string(), gib)
+            l.disk.map_or_else(dash, gib)
         );
     }
     Ok(())
@@ -256,7 +338,7 @@ pub fn schedule(job: &Submission, hosts: &[String], input: u64) -> Option<String
                     .is_none_or(|n| n > input.saturating_add(crate::storage::budget(job)))
         });
     }
-    choose(&candidates).map(str::to_owned)
+    choose(&candidates, |load| load.startable(job, input)).map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -277,6 +359,7 @@ mod tests {
             disk: None,
             vram: None,
             criu: false,
+            free: None,
         })
     }
 
@@ -291,6 +374,47 @@ mod tests {
         );
         assert_eq!(Load::parse("queued=2 paused=0 cpus=16"), None);
         assert_eq!(Load::parse("queued=2 paused=0 cpus=0 load=1"), None);
+        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 gpu_running=1";
+        let free = Capacity {
+            cpus: 5,
+            memory: 4096,
+            disk: 900,
+            running: 2,
+            gpu: true,
+        };
+        assert_eq!(Load::parse(report).unwrap().free, Some(free));
+    }
+
+    #[test]
+    fn prefers_a_worker_that_can_start_the_job_now() {
+        let submit = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
+            crate::queue::submit(&args).unwrap().job
+        };
+        let job = submit(&["--cpus", "2", "--memory", "1G", "--", "true"]);
+        let worker = |queued, running, cpus| {
+            let mut load = load(queued, false, 8, 0.0).unwrap();
+            load.free = Some(Capacity {
+                cpus,
+                memory: 2 << 30,
+                disk: u64::MAX,
+                running,
+                gpu: false,
+            });
+            load
+        };
+        // Busy cores outweigh a shorter queue, and an older worker's
+        // capacity is unknown.
+        let candidates = vec![
+            ("full".to_owned(), Some(worker(1, 1, 1))),
+            ("legacy".to_owned(), load(0, false, 8, 0.0)),
+            ("spare".to_owned(), Some(worker(2, 2, 4))),
+        ];
+        assert_eq!(choose(&candidates, |l| l.startable(&job, 0)), Some("spare"));
+        // A job without requests waits for an idle worker.
+        let alone = submit(&["--", "true"]);
+        assert!(!worker(0, 1, 4).startable(&alone, 0));
+        assert!(worker(0, 0, 8).startable(&alone, 0));
     }
 
     #[test]
@@ -300,7 +424,7 @@ mod tests {
                 .into_iter()
                 .map(|(host, load)| (host.to_owned(), load))
                 .collect();
-            choose(&candidates).map(str::to_owned)
+            choose(&candidates, |_| false).map(str::to_owned)
         };
         let busy = pick(vec![
             ("a", load(1, false, 4, 0.0)),

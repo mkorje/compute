@@ -970,55 +970,83 @@ struct Claim {
     _lock: File,
 }
 
-fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
+/// What running jobs leave free for the next job on this worker. Claims and
+/// the scheduler's probes share this calculation, and a claim repeats it
+/// under the pending lock because a probe can go stale.
+#[derive(Debug, Default, PartialEq)]
+pub struct Capacity {
+    pub cpus: usize,
+    pub memory: u64,
+    pub disk: u64,
+    pub running: usize,
+    /// A running job holds the GPU.
+    pub gpu: bool,
+}
+
+impl Capacity {
+    /// Whether a job with this request, needing NEEDED bytes of disk, can
+    /// start now. A job without CPU or memory requests runs alone.
+    pub fn admits(&self, r: &crate::resources::Request, needed: u64) -> bool {
+        needed < self.disk
+            && (self.running == 0 || (r.cpus > 0 && r.memory > 0 && !(r.gpu && self.gpu)))
+            && r.memory <= self.memory
+            && r.cpus <= self.cpus
+    }
+}
+
+// A queued job's disk budget. The last good image of a checkpointed job
+// that has run already occupies blocks, so reserve only its replacement.
+fn disk_needed(dir: &Path, job: &Submission) -> u64 {
+    if begun(dir) && job.interval != 0 {
+        let previous = crate::jobs::checkpoint(dir).0;
+        if previous > 0 {
+            return job
+                .request
+                .disk
+                .saturating_add(previous.max(crate::storage::image(job)));
+        }
+    }
+    crate::storage::budget(job)
+}
+
+// A queued job that no drain is running, held locked during a claim.
+struct Idle {
+    id: String,
+    lock: File,
+    job: Submission,
+    needed: u64,
+}
+
+// Survey the queue under the pending lock. Returns the free capacity with
+// the free cores, and the jobs no drain is running.
+fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
     let pending = root.join("pending");
-    let guard = File::open(&pending)?;
-    guard.lock()?;
     let mut cores = crate::resources::cores()?;
     let mut requested = 0;
     let mut disk = crate::storage::available(root)?;
-    let mut active = false;
+    let mut running = 0;
     let mut gpu = false;
-    let mut waiting = Vec::new();
-    let draining = draining(root);
+    let mut exclusive = false;
+    let mut idle = Vec::new();
     for id in ids(&pending)? {
         let dir = root.join(&id);
         let lock = File::open(&dir)?;
         let job = decode(&read_job_file(&dir.join("command"))?)?;
-        let mut needed = crate::storage::budget(&job);
-        if begun(&dir) && job.interval != 0 {
-            // The last good image already occupies blocks. Reserve its
-            // replacement without demanding two more images after reboot.
-            let previous = crate::jobs::checkpoint(&dir).0;
-            if previous > 0 {
-                needed = job
-                    .request
-                    .disk
-                    .saturating_add(previous.max(crate::storage::image(&job)));
-            }
-        }
-        let r = job.request;
+        let needed = disk_needed(&dir, &job);
         match lock.try_lock() {
-            Ok(()) => {
-                if dir.join("result").exists() || dir.join("cancel").exists() {
-                    finish(root, &id, "cancelled")?;
-                } else if slot.is_none_or(|s| (s == "gpu") == r.gpu)
-                    && !dir.join("paused").exists()
-                    && (!draining || begun(&dir))
-                    && !dir.join("unstartable").exists()
-                    && !deferred(&dir)
-                {
-                    waiting.push((id, r, needed));
-                }
-            }
+            Ok(()) => idle.push(Idle {
+                id,
+                lock,
+                job,
+                needed,
+            }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 if !dir.join("cores").exists() {
                     continue;
                 }
-                if r.cpus == 0 || r.memory == 0 {
-                    return Ok(None);
-                }
-                active = true;
+                let r = &job.request;
+                running += 1;
+                exclusive |= r.cpus == 0 || r.memory == 0;
                 gpu |= r.gpu;
                 requested += r.memory;
                 disk = disk.saturating_sub(needed);
@@ -1032,14 +1060,61 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
             Err(e) => return Err(e.into()),
         }
     }
-    if paused(root) || crate::shutdown::stopping() {
-        return Ok(None);
-    }
     let memory = crate::resources::unreserved(
         crate::resources::memory(),
         requested,
         crate::resources::held(),
     );
+    // A job that made no requests leaves nothing for others.
+    if exclusive {
+        cores.clear();
+    }
+    let capacity = Capacity {
+        cpus: cores.len(),
+        memory: if exclusive { 0 } else { memory },
+        disk,
+        running,
+        gpu,
+    };
+    Ok((capacity, cores, idle))
+}
+
+/// This worker's free capacity, as a claim would see it now.
+pub fn capacity(root: &Path) -> Result<Capacity> {
+    let guard = File::open(root.join("pending"))?;
+    guard.lock()?;
+    Ok(survey(root)?.0)
+}
+
+fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
+    let guard = File::open(root.join("pending"))?;
+    guard.lock()?;
+    let (capacity, mut cores, idle) = survey(root)?;
+    let draining = draining(root);
+    let mut waiting = Vec::new();
+    for Idle {
+        id,
+        lock,
+        job,
+        needed,
+    } in idle
+    {
+        let dir = root.join(&id);
+        if dir.join("result").exists() || dir.join("cancel").exists() {
+            finish(root, &id, "cancelled")?;
+        } else if slot.is_none_or(|s| (s == "gpu") == job.request.gpu)
+            && !dir.join("paused").exists()
+            && (!draining || begun(&dir))
+            && !dir.join("unstartable").exists()
+            && !deferred(&dir)
+        {
+            waiting.push((id, job.request, needed));
+        }
+        drop(lock);
+    }
+    if paused(root) || crate::shutdown::stopping() {
+        return Ok(None);
+    }
     waiting.sort_by_cached_key(|(id, _, _)| {
         match crate::jobs::read(&root.join(id), "priority").as_str() {
             "high" => 0,
@@ -1048,19 +1123,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         }
     });
     for (id, r, needed) in waiting {
-        if disk <= needed {
-            continue;
-        }
-        if active
-            && (r.cpus == 0
-                || r.memory == 0
-                || r.memory > memory
-                || r.cpus > cores.len()
-                || r.gpu && gpu)
-        {
-            continue;
-        }
-        if r.memory > memory || r.cpus > cores.len() {
+        if !capacity.admits(&r, needed) {
             continue;
         }
         let dir = root.join(&id);

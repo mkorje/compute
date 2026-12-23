@@ -26,18 +26,17 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Share one admission calculation between workers and placement | §1 |
-| 2 | Run many jobs per worker and start fewer as the host gets busy | §1 |
-| 3 | Assign jobs only when a worker can start them | §1 |
-| 4 | Drop the scheduler's input copy once a job starts | §5 |
-| 5 | Verify worker draining during maintenance and interrupted handoffs | §5 |
-| 6 | Budget host RAM for GPU parking and checkpoints | §8.2 |
-| 7 | Wait for VRAM on restore and retry transient failures | §7 |
-| 8 | Evict only enough jobs to relieve memory pressure | §8.3 |
-| 9 | Measure desktop responsiveness and server workloads under contention | §8.6 |
-| 10 | Adjust CPU quotas gradually | §8.4 |
-| 11 | Improve GPU contention detection using hardware measurements | §8.5 |
-| 12 | Restore multi-process DMTCP jobs | §7 |
+| 1 | Run many jobs per worker and start fewer as the host gets busy | §1 |
+| 2 | Assign jobs only when a worker can start them | §1 |
+| 3 | Drop the scheduler's input copy once a job starts | §5 |
+| 4 | Verify worker draining during maintenance and interrupted handoffs | §5 |
+| 5 | Budget host RAM for GPU parking and checkpoints | §8.2 |
+| 6 | Wait for VRAM on restore and retry transient failures | §7 |
+| 7 | Evict only enough jobs to relieve memory pressure | §8.3 |
+| 8 | Measure desktop responsiveness and server workloads under contention | §8.6 |
+| 9 | Adjust CPU quotas gradually | §8.4 |
+| 10 | Improve GPU contention detection using hardware measurements | §8.5 |
+| 11 | Restore multi-process DMTCP jobs | §7 |
 
 Protecting filesystems from exhaustion (§8.1), including disk requests in
 placement, proceeds in parallel. Add regression tests with each change. Arrays, migration, power policies and
@@ -63,8 +62,9 @@ compute nodes
 - [x] Isolate CPU and GPU jobs and reserve the entire GPU for one queued job.
 - [x] Run independent jobs concurrently when they fit available budgets.
 - [x] Report architecture, kernel, accelerator policy and checkpoint support.
-- [ ] Share the worker admission calculation with scheduler probes. Report
-  free CPU slots and unreserved CPUs, RAM, VRAM and disk in `compute nodes`.
+- [x] Share the worker admission calculation with scheduler probes. Report
+  unreserved CPUs, RAM, VRAM and disk in `compute nodes`, and prefer
+  workers that can start a job at once.
   Recheck locally at launch because the probe can go stale. Offer
   `compute nodes --json` with running and queued counts, so drivers can
   size their concurrency to the fleet.

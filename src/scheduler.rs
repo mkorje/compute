@@ -418,7 +418,7 @@ pub fn route(
     };
     match action {
         "nodes" => {
-            select::nodes(&inventory)?;
+            select::nodes(&inventory, name == Some("--json"))?;
             return Ok(true);
         }
         "wake" => {

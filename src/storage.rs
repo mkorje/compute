@@ -77,28 +77,6 @@ pub fn budget(job: &crate::queue::Submission) -> u64 {
         .disk
         .saturating_add(image(job).saturating_mul(2))
 }
-// Advertise the same conservative commitments as the launch lock. A
-// running job may still write its entire scratch and checkpoint budget.
-pub fn uncommitted(root: &Path) -> io::Result<u64> {
-    let mut left = available(root)?;
-    let pending = root.join("pending");
-    let guard = std::fs::File::open(&pending)?;
-    guard.lock_shared()?;
-    for id in crate::queue::ids(&pending)? {
-        let dir = root.join(id);
-        let lock = std::fs::File::open(&dir)?;
-        if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock()
-            && dir.join("cores").exists()
-        {
-            let command = crate::queue::read_job_file(&dir.join("command"))?;
-            let job =
-                crate::queue::decode(&command).map_err(|e| io::Error::other(e.to_string()))?;
-            left = left.saturating_sub(budget(&job));
-        }
-    }
-    Ok(left)
-}
-
 pub fn check(path: &Path, bytes: u64) -> io::Result<()> {
     if available(path)? <= bytes {
         return Err(io::Error::other(format!(
@@ -138,7 +116,11 @@ pub fn remote(host: &str, worker: bool, target: &str) -> Result<u64, Box<dyn std
 pub fn probe(target: &str) -> io::Result<u64> {
     let root = crate::queue::root();
     match target {
-        "queue" if !crate::queue::scheduling() => uncommitted(&root),
+        // The same commitments as a claim. A running job may still write
+        // its entire scratch and checkpoint budget.
+        "queue" if !crate::queue::scheduling() => crate::queue::capacity(&root)
+            .map(|capacity| capacity.disk)
+            .map_err(|err| io::Error::other(err.to_string())),
         "queue" => available(&root),
         "store" => available(Path::new("/nix/store")),
         id if crate::queue::is_id(id) => {
