@@ -44,7 +44,12 @@ pub struct Budget {
     cpus: u64,
     limit: u64,
     applied: std::cell::Cell<u64>,
+    /// The memory limit including room for parked GPU state.
+    covered: std::cell::Cell<u64>,
 }
+
+/// Slack above a GPU job's measured footprint for parking it in host memory.
+const PARK_MARGIN: u64 = 64 << 20;
 
 /// Kill what remains in a cgroup and remove it once empty. Killed processes
 /// can take a moment to exit, for example while freeing memory after an
@@ -166,6 +171,7 @@ impl Budget {
             cpus: count as u64,
             limit,
             applied: std::cell::Cell::new(100),
+            covered: std::cell::Cell::new(limit),
         };
         budget.refresh()?;
         if limit != 0 {
@@ -183,6 +189,21 @@ impl Budget {
     }
 }
 impl Budget {
+    /// Raise the memory limit so that the job can also hold BYTES of GPU
+    /// state in host memory. Parking and dumps move that state into the
+    /// job's own memory. The limit never drops below its usage.
+    pub fn cover(&self, bytes: u64) -> io::Result<()> {
+        if self.limit == 0 || bytes == 0 {
+            return Ok(());
+        }
+        let target = self.limit.saturating_add(bytes).saturating_add(PARK_MARGIN);
+        if target > self.covered.get() {
+            fs::write(self.path.join("memory.max"), target.to_string())?;
+            self.covered.set(target);
+        }
+        Ok(())
+    }
+
     /// Why the kernel killed the job's processes, if it ran out of memory.
     pub fn out_of_memory(&self) -> Option<Oom> {
         oom_cause(
@@ -199,6 +220,13 @@ impl Drop for Budget {
 }
 
 impl Request {
+    /// The host memory the job may need: its RAM, and for a GPU job room to
+    /// park the VRAM it requested.
+    pub fn host_memory(&self) -> u64 {
+        self.memory
+            .saturating_add(if self.gpu { self.vram } else { 0 })
+    }
+
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
             "cpus" => self.cpus = value.parse::<std::num::NonZeroUsize>()?.get(),
@@ -442,6 +470,56 @@ pub fn unreserved(available: u64, requested: u64, held: u64) -> u64 {
     available.saturating_sub(requested.saturating_sub(held))
 }
 
+/// The VRAM that the processes of the cgroup GROUP occupy, if the driver
+/// answers.
+pub fn gpu_footprint(group: &std::path::Path) -> Option<u64> {
+    let ours = fs::read_to_string(group.join("cgroup.procs")).ok()?;
+    let mut cmd = Command::new("nvidia-smi");
+    // SAFETY: drop_all makes only system calls.
+    unsafe {
+        cmd.pre_exec(crate::caps::drop_all);
+    }
+    let output = cmd
+        .args([
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| footprint(&String::from_utf8_lossy(&output.stdout), &ours))
+}
+
+fn footprint(apps: &str, ours: &str) -> u64 {
+    apps.lines()
+        .filter_map(|line| {
+            let (pid, mib) = line.split_once(',')?;
+            ours.split_whitespace()
+                .any(|p| p == pid.trim())
+                .then(|| mib.trim().parse::<u64>().ok())?
+        })
+        .sum::<u64>()
+        .saturating_mul(MIB)
+}
+
+/// Whether host memory can take BYTES of GPU state now, after the RAM
+/// reserve and within compute's share.
+pub fn parking_room(bytes: u64) -> std::result::Result<(), String> {
+    let free = memory();
+    if bytes <= free {
+        return Ok(());
+    }
+    Err(format!(
+        "needs {} of host RAM, {} available",
+        gib(bytes),
+        gib(free)
+    ))
+}
+
 pub fn gpu() -> Option<(u64, String)> {
     if policy("gpu").as_deref() != Some("1") {
         return None;
@@ -483,6 +561,14 @@ fn best_gpu(csv: &str) -> Option<(u64, String, Option<u64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_only_our_processes_in_the_gpu_footprint() {
+        let apps = "11, 4096\n22, 300\n33, [N/A]\nnonsense\n";
+        assert_eq!(footprint(apps, "11\n33\n"), 4096 * MIB);
+        assert_eq!(footprint(apps, "44\n"), 0);
+        assert_eq!(footprint("", "11\n"), 0);
+    }
     #[test]
     fn further_jobs_leave_other_work_and_a_reserve() {
         // 24 cores, one claimed: 2.4 reserved and 3.5 in use elsewhere.

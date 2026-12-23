@@ -64,6 +64,24 @@ pub const O_NOFOLLOW: i32 = 0o400_000;
 
 /// The file where a job reports one line of progress, as $COMPUTE_PROGRESS.
 pub const PROGRESS: &str = "report";
+/// The VRAM a GPU job last occupied, in bytes. Parking and dumps move this
+/// much into host memory.
+pub const VRAM_BYTES: &str = "vram_bytes";
+/// Why a parked GPU job's state stays on the device.
+pub const GPU_HELD: &str = "gpu_held";
+
+/// The host memory to keep for parking a GPU job: what it requested or
+/// was seen to use on the device, whichever is larger.
+pub fn parking(dir: &Path, r: &crate::resources::Request) -> u64 {
+    if !r.gpu {
+        return 0;
+    }
+    let seen = crate::jobs::read(dir, VRAM_BYTES)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    r.vram.max(seen)
+}
 
 // Shared by x86, Arm, RISC-V and PowerPC.
 const O_NONBLOCK: i32 = 0o4000;
@@ -652,6 +670,7 @@ struct Launch {
     log: File,
     interval: u32,
     criu: bool,
+    gpu: bool,
     limit: u64,
     restoring: bool,
 }
@@ -663,6 +682,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         log,
         interval,
         criu,
+        gpu,
         limit,
         restoring,
     } = match prepare(root, dir, cores) {
@@ -685,7 +705,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
-    let mut usage = crate::jobs::Usage::new(dir, budget.as_ref(), limit, restoring);
+    let mut usage = crate::jobs::Usage::new(dir, budget.as_ref(), limit, restoring, gpu);
     let outcome = watch(root, dir, &mut child, interval, criu, &mut usage);
     if outcome.is_err() {
         let _ = supervise::kill_all(&mut child);
@@ -773,6 +793,10 @@ fn prepare(
     command.env("COMPUTE_PROGRESS", &report);
     request.apply(&mut command, cores)?;
     let budget = crate::resources::Budget::attach(&mut command, request.memory, request.cpus)?;
+    // A restore brings GPU state back through host memory.
+    if let Some(budget) = &budget {
+        budget.cover(parking(dir, &request))?;
+    }
     // Only the CRIU supervisor keeps a CRIU worker's capabilities.
     if !criu {
         // SAFETY: drop_all only makes system calls.
@@ -804,6 +828,7 @@ fn prepare(
         log,
         interval,
         criu,
+        gpu: request.gpu,
         limit: meta.limit,
         restoring: state.exists(),
     }))
@@ -884,7 +909,7 @@ fn watch(
             && !crate::shutdown::stopping()
             // CRIU must serialize the GPU transition with its own periodic dumps.
             && !(criu && gpu_pause(root) && !dir.join("paused").exists())
-            && let Some(outcome) = pause_running(root, dir, child, checkpointed)?
+            && let Some(outcome) = pause_running(root, dir, child, checkpointed, usage)?
         {
             return Ok(outcome);
         }
@@ -908,6 +933,7 @@ fn pause_running(
     dir: &Path,
     child: &mut Child,
     checkpointed: bool,
+    usage: &crate::jobs::Usage<'_>,
 ) -> Result<Option<Outcome>> {
     let gpu = gpu_pause(root) && !dir.join("paused").exists();
     if checkpointed
@@ -930,25 +956,54 @@ fn pause_running(
             ),
         }
     }
-    let suspended = if gpu && !checkpointed {
-        crate::criu::release_gpu(child.id(), |message| note(dir, message))
+    // Parking moves the job's VRAM into host memory. Without room for it,
+    // the state stays on the device until memory frees up.
+    let park = gpu && !checkpointed;
+    let pid = child.id();
+    let release = |footprint| match crate::resources::parking_room(footprint) {
+        Ok(()) => {
+            let _ = fs::remove_file(dir.join(GPU_HELD));
+            Some(crate::criu::release_gpu(pid, Some(dir), |message| {
+                note(dir, message)
+            }))
+        }
+        Err(why) => {
+            if !dir.join(GPU_HELD).exists() {
+                note(dir, &format!("GPU state stays on the device: {why}"));
+            }
+            let _ = publish(dir, GPU_HELD, why.as_bytes());
+            None
+        }
+    };
+    let mut suspended = if park {
+        release(usage.sample_gpu())
     } else {
-        Vec::new()
+        Some(Vec::new())
     };
     supervise::signal_all(supervise::SIGSTOP)?;
     note(dir, "suspended in memory");
+    let mut retry = Instant::now() + Duration::from_secs(5);
     // ExecStop needs a running job to checkpoint it.
     while (paused(root) || dir.join("paused").exists())
         && (!gpu || gpu_pause(root))
         && !crate::shutdown::stopping()
     {
         if dir.join("cancel").exists() {
+            let _ = fs::remove_file(dir.join(GPU_HELD));
             return cancel_running(dir, child).map(Some);
+        }
+        if suspended.is_none() && Instant::now() >= retry {
+            retry = Instant::now() + Duration::from_secs(5);
+            // The driver needs the job's threads to answer while it parks.
+            supervise::signal_all(supervise::SIGCONT)?;
+            suspended = release(usage.sample_gpu());
+            supervise::signal_all(supervise::SIGSTOP)?;
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+    let _ = fs::remove_file(dir.join(GPU_HELD));
     supervise::signal_all(supervise::SIGCONT)?;
-    if let Err(err) = crate::criu::restore_gpu(&suspended) {
+    if let Err(err) = crate::criu::restore_gpu(&suspended.unwrap_or_default(), Some(dir)) {
         supervise::kill_all(child)?;
         return Err(err);
     }
@@ -1070,8 +1125,17 @@ impl Capacity {
             "GPU in use".into()
         } else if !r.gpu && self.slots == 0 {
             "running maxJobs jobs".into()
-        } else if r.memory > self.memory {
-            format!("{} RAM free, needs {}", gib(self.memory), gib(r.memory))
+        } else if r.host_memory() > self.memory {
+            let park = if r.gpu && r.vram > 0 {
+                format!(", {} of it to park its VRAM", gib(r.vram))
+            } else {
+                String::new()
+            };
+            format!(
+                "{} RAM free, needs {}{park}",
+                gib(self.memory),
+                gib(r.host_memory())
+            )
         } else if r.cpus > room {
             format!("{room} CPUs free, needs {}", r.cpus)
         } else {
@@ -1095,7 +1159,7 @@ impl Capacity {
             (self.cpus, self.memory) = (0, 0);
         }
         self.cpus = self.cpus.saturating_sub(r.cpus);
-        self.memory = self.memory.saturating_sub(r.memory);
+        self.memory = self.memory.saturating_sub(r.host_memory());
     }
 }
 
@@ -1147,8 +1211,10 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
     for id in ids(&pending)? {
         let dir = root.join(&id);
         let lock = File::open(&dir)?;
-        let job = decode(&read_job_file(&dir.join("command"))?)?;
+        let mut job = decode(&read_job_file(&dir.join("command"))?)?;
         let needed = disk_needed(&dir, &job);
+        // A GPU job keeps host memory free to park what it holds on the device.
+        job.request.vram = parking(&dir, &job.request);
         match lock.try_lock() {
             Ok(()) => idle.push(Idle {
                 id,
@@ -1167,7 +1233,7 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
                 if !r.gpu {
                     slots = slots.saturating_sub(1);
                 }
-                requested += r.memory;
+                requested += r.host_memory();
                 disk = disk.saturating_sub(needed);
                 for cpu in
                     String::from_utf8_lossy(&read_job_file(&dir.join("cores"))?).split_whitespace()
@@ -1595,6 +1661,19 @@ mod tests {
         free.commit(&gpu.request, 10);
         let taken = free.shortfall(&gpu.request, 10);
         assert_eq!(taken.as_deref(), Some("GPU in use"));
+        // A GPU job keeps host memory to park the VRAM it requested.
+        let parked = submission(&["--vram", "2G", "--cpus", "1", "--memory", "1G", "--", "x"]);
+        let idle = Capacity {
+            cpus: 4,
+            memory: 2 << 30,
+            disk: 100,
+            ..Capacity::default()
+        };
+        let short = idle.shortfall(&parked.unwrap().request, 10);
+        assert_eq!(
+            short.as_deref(),
+            Some("2.0 GiB RAM free, needs 3.0 GiB, 2.0 GiB of it to park its VRAM")
+        );
         free.slots = 1;
         let ram = free.shortfall(
             &submission(&["--cpus", "1", "--memory", "4G", "--", "true"])

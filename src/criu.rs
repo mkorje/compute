@@ -237,7 +237,9 @@ fn run(mut command: Command, images: &Path, action: &str) -> Result<()> {
     Err(format!("criu {action} failed: {detail}").into())
 }
 
-fn cuda(action: &str, pids: &[u32]) -> Result<Vec<u32>> {
+// The helper keeps any state of its own in STATE, the job directory, or
+// where the job's environment says when it runs as part of the job.
+fn cuda_in(action: &str, pids: &[u32], state: Option<&Path>) -> Result<Vec<u32>> {
     let Some(helper) = env::var_os("COMPUTE_CUDA_HELPER") else {
         return Ok(Vec::new());
     };
@@ -249,6 +251,9 @@ fn cuda(action: &str, pids: &[u32]) -> Result<Vec<u32>> {
         .arg(action)
         .args(pids.iter().map(u32::to_string))
         .stdin(Stdio::null());
+    if let Some(state) = state {
+        command.env("XDG_STATE_HOME", state);
+    }
     // SAFETY: drop_all only makes system calls.
     unsafe { command.pre_exec(caps::drop_all) };
     let output = command.output()?;
@@ -266,11 +271,15 @@ fn cuda(action: &str, pids: &[u32]) -> Result<Vec<u32>> {
     }
 }
 
+fn cuda(action: &str, pids: &[u32]) -> Result<Vec<u32>> {
+    cuda_in(action, pids, None)
+}
+
 /// Park CUDA contexts while their CPU threads can still respond to the driver.
-pub fn release_gpu(pid: u32, log: impl Fn(&str)) -> Vec<u32> {
+pub fn release_gpu(pid: u32, state: Option<&Path>, log: impl Fn(&str)) -> Vec<u32> {
     match supervise::tree(pid)
         .map_err(Into::into)
-        .and_then(|pids| cuda("suspend", &pids))
+        .and_then(|pids| cuda_in("suspend", &pids, state))
     {
         Ok(pids) => {
             if pids.is_empty() {
@@ -287,8 +296,8 @@ pub fn release_gpu(pid: u32, log: impl Fn(&str)) -> Vec<u32> {
     }
 }
 
-pub fn restore_gpu(pids: &[u32]) -> Result<()> {
-    cuda("resume", pids).map_err(|err| format!("cannot resume GPU state: {err}"))?;
+pub fn restore_gpu(pids: &[u32], state: Option<&Path>) -> Result<()> {
+    cuda_in("resume", pids, state).map_err(|err| format!("cannot resume GPU state: {err}"))?;
     Ok(())
 }
 
@@ -453,6 +462,42 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
             runtime.join("stopping").exists() || runtime.join("stop").exists()
         })
     };
+    // The drain records the job's VRAM in its directory. Parking or dumping
+    // moves that much into host memory, so wait until the host has room.
+    let job = dir.ancestors().nth(3).map(Path::to_owned);
+    let request = match &job {
+        Some(job) => queue::decode(&queue::read_job_file(&job.join("command"))?)?.request,
+        None => Default::default(),
+    };
+    let footprint = || {
+        job.as_deref()
+            .map_or(0, |job| queue::parking(job, &request))
+    };
+    let held = |why: Option<&str>| {
+        let Some(job) = &job else { return };
+        let _ = match why {
+            Some(why) => queue::publish(job, queue::GPU_HELD, why.as_bytes()),
+            None => fs::remove_file(job.join(queue::GPU_HELD)),
+        };
+    };
+    let park = || match crate::resources::parking_room(footprint()) {
+        Ok(()) => {
+            held(None);
+            Some(release_gpu(pid, None, |message| {
+                eprintln!("compute: {message}")
+            }))
+        }
+        Err(why) => {
+            if job
+                .as_deref()
+                .is_some_and(|job| !job.join(queue::GPU_HELD).exists())
+            {
+                eprintln!("compute: GPU state stays on the device: {why}");
+            }
+            held(Some(&why));
+            None
+        }
+    };
     loop {
         if let Some(status) = supervise::reap_until(pid) {
             shutdown::unregister();
@@ -462,20 +507,30 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
         let mut parked = None;
         if !stop_requested() && gpu_pause() {
             let tree = supervise::tree(pid)?;
-            let pids = release_gpu(pid, |message| eprintln!("compute: {message}"));
+            let mut pids = park();
             supervise::signal(&tree, supervise::SIGSTOP);
             eprintln!("compute: suspended in memory");
             let started = Instant::now();
+            let mut retry = Instant::now() + Duration::from_secs(5);
             while gpu_pause() && !stop_requested() {
                 std::thread::sleep(Duration::from_millis(200));
+                if pids.is_none() && Instant::now() >= retry {
+                    retry = Instant::now() + Duration::from_secs(5);
+                    // The driver needs the job's threads to answer.
+                    supervise::signal(&tree, supervise::SIGCONT);
+                    pids = park();
+                    supervise::signal(&tree, supervise::SIGSTOP);
+                }
             }
+            held(None);
             supervise::signal(&tree, supervise::SIGCONT);
             due += started.elapsed();
             if stop_requested() {
-                parked = Some(pids);
+                // State still on the device is suspended by the dump itself.
+                parked = pids;
                 refused = false;
             } else {
-                if let Err(err) = restore_gpu(&pids) {
+                if let Err(err) = restore_gpu(&pids.unwrap_or_default(), None) {
                     supervise::signal(&tree, supervise::SIGKILL);
                     shutdown::unregister();
                     return Err(err);
@@ -491,7 +546,14 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
             .is_some_and(|job| fs::remove_file(job.join("checkpoint")).is_ok());
         if manual || (requested && !refused) || Instant::now() >= due {
             let stop = requested && !refused;
-            if let Err(err) = crate::storage::checkpoint(dir) {
+            let room = crate::storage::checkpoint(dir)
+                .map_err(|err| err.to_string())
+                .and_then(|()| match parked {
+                    Some(_) => Ok(()),
+                    None => crate::resources::parking_room(footprint())
+                        .map_err(|why| format!("GPU state {why}")),
+                });
+            if let Err(err) = room {
                 if stop {
                     refused = true;
                     mark(runtime, "stop-failed", &err.to_string());

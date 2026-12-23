@@ -126,6 +126,8 @@ pub struct Usage<'a> {
     cpu: u64,
     last: u64,
     pub limit: u64,
+    /// When to measure a GPU job's VRAM next, in milliseconds.
+    gpu: Option<u64>,
 }
 impl<'a> Usage<'a> {
     pub fn new(
@@ -133,6 +135,7 @@ impl<'a> Usage<'a> {
         group: Option<&'a crate::resources::Budget>,
         limit: u64,
         resume: bool,
+        gpu: bool,
     ) -> Self {
         if resume {
             put(dir, "restores", number(dir, "restores") + 1);
@@ -145,6 +148,7 @@ impl<'a> Usage<'a> {
             cpu: number(dir, "cpu_us"),
             last: 0,
             limit,
+            gpu: gpu.then_some(0),
         }
     }
     pub fn tick(&mut self, force: bool) -> bool {
@@ -168,9 +172,34 @@ impl<'a> Usage<'a> {
                     "peak_bytes",
                     number(&g.path, "memory.peak").max(number(self.dir, "peak_bytes")),
                 );
+                if self.gpu.is_some_and(|next| !force && ms >= next) {
+                    self.gpu = Some(ms + 2000);
+                    self.sample_gpu();
+                }
             }
         }
         self.limit > 0 && runtime / 1000 >= self.limit
+    }
+
+    /// Measure a GPU job's VRAM now and return it. Keep room for that much
+    /// in the worker's admission and the job's limit, since parking and
+    /// dumps move it into host memory. A parked job occupies none, so keep
+    /// the last reading that found some.
+    pub fn sample_gpu(&self) -> u64 {
+        let seen = number(self.dir, queue::VRAM_BYTES);
+        let Some(g) = self.group else {
+            return seen;
+        };
+        let Some(bytes) = crate::resources::gpu_footprint(&g.path).filter(|&b| b > 0) else {
+            return seen;
+        };
+        if bytes != seen {
+            put(self.dir, queue::VRAM_BYTES, bytes);
+        }
+        if let Err(error) = g.cover(bytes) {
+            eprintln!("compute: cannot raise the memory limit for GPU state: {error}");
+        }
+        bytes
     }
 }
 impl Drop for Usage<'_> {
@@ -303,6 +332,12 @@ pub fn state(dir: &Path, gpu: bool) -> String {
     let state = match phase(dir, gpu) {
         "assigned" => format!("assigned to {} ({})", host(dir), read(dir, "progress")),
         "waiting" => held(dir),
+        "paused" if !read(dir, queue::GPU_HELD).is_empty() => {
+            format!(
+                "paused, GPU state on the device ({})",
+                read(dir, queue::GPU_HELD)
+            )
+        }
         phase @ ("running" | "paused") if !report.is_empty() => format!("{phase}: {report}"),
         "running" => "running / recovering".into(),
         "waiting_for_disk" => "waiting for disk space".into(),

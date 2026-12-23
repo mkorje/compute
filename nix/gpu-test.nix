@@ -78,6 +78,7 @@ pkgs.testers.runNixOSTest {
               echo "0 4242 C 1 - 85 - - - 400 0 camera"
             fi
             ;;
+          *compute-apps*) cat /etc/compute-test-apps 2>/dev/null || true;;
           *uuid*) echo "GPU-test, 8192";;
           *) echo "8192, 98, 90.25, 61.5, 85, 0";;
         esac
@@ -172,6 +173,29 @@ pkgs.testers.runNixOSTest {
         wait(f"grep -qx {before[-1]+5} {job}/log")
         worker.fail(f"test -e {task}/current")
 
+    mib = 1 << 20
+    apps = "/etc/compute-test-apps"
+    ${lib.optionalString (!hardware) ''
+      with subtest("GPU state stays on the device until host memory can take it"):
+          # The test driver reports 64 GiB of VRAM for the job, beyond the guest's RAM.
+          worker.succeed(f"echo '{pid}, 65536' > {apps}")
+          wait(f"grep -qx {65536 * mib} {job}/vram_bytes")
+          limit = "/sys/fs/cgroup/compute.slice/compute-gpu.service/workload/memory.max"
+          worker.succeed(f"grep -qx {(256 + 65536 + 64) * mib} {limit}")
+          t.assertIn("free_memory=0 ", user("load"))
+          user("pause --gpu")
+          wait(f"grep -q 'GPU state stays on the device: needs 64.0 GiB of host RAM' {job}/log")
+          t.assertIn("GPU state on the device", user(f"status {job_id}"))
+          worker.fail(f"test -e {job}/parked-pid")
+          worker.succeed(f"echo '{pid}, 100' > {apps}")
+          wait(f"test -e {job}/parked-pid")
+          worker.fail(f"test -e {job}/gpu_held")
+          before = progress()
+          user("resume")
+          wait(f"grep -qx {before[-1]+5} {job}/log")
+          worker.succeed(f"rm {apps}")
+    ''}
+
     with subtest("CPU load from system services throttles compute"):
         worker.succeed(
             "systemd-run --unit=test-load ${pkgs.bash}/bin/sh -c"
@@ -182,8 +206,9 @@ pkgs.testers.runNixOSTest {
         wait("grep -q 'action=run' /run/compute-pressure/state")
 
     with subtest("the queue captures GPU state during guest shutdown and restores after boot"):
+        prior = int(worker.succeed(f"grep -c 'suspended in memory' {job}/log"))
         user("pause --gpu")
-        wait(f"test $(grep -c 'suspended in memory' {job}/log) -ge {prior+3}")
+        wait(f"test $(grep -c 'suspended in memory' {job}/log) -ge {prior+1}")
         boot = worker.succeed("cat /proc/sys/kernel/random/boot_id")
         worker.shutdown()
         worker.start()
@@ -196,5 +221,25 @@ pkgs.testers.runNixOSTest {
         wait(f"grep -qx completed {job}/result")
         t.assertEqual(progress(), list(range(1, 301)))
         worker.fail(f"test -e {job}/parked-pid")
+
+    ${lib.optionalString (!hardware) ''
+      with subtest("a plain GPU job parks only once host memory can take its state"):
+          plain_id = user("submit --gpu --cpus 1 --memory 128M --no-checkpoint -- ${command}")
+          plain = f"{root}/{plain_id}"
+          wait(f"grep -qx 10 {plain}/log")
+          procs = "/sys/fs/cgroup/compute.slice/compute-gpu.service/workload/cgroup.procs"
+          worker.succeed(f"echo \"$(head -n 1 {procs}), 65536\" > {apps}")
+          wait(f"grep -qx {65536 * mib} {plain}/vram_bytes")
+          user("pause --gpu")
+          wait(f"grep -q 'GPU state stays on the device' {plain}/log")
+          t.assertIn("GPU state on the device", user(f"status {plain_id}"))
+          worker.fail(f"test -e {plain}/parked-pid")
+          worker.succeed(f"echo \"$(head -n 1 {procs}), 100\" > {apps}")
+          wait(f"test -e {plain}/parked-pid")
+          user("resume")
+          wait(f"grep -qx completed {plain}/result")
+          worker.fail(f"test -e {plain}/parked-pid")
+          worker.succeed(f"rm {apps}")
+    ''}
   '';
 }
