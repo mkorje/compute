@@ -1348,6 +1348,9 @@ pub struct Capacity {
     pub gpu: bool,
     /// Further CPU jobs that maxJobs allows.
     pub slots: usize,
+    /// The worker's monitor holds back compute's CPU use, so only a first
+    /// CPU job starts.
+    pub limited: bool,
 }
 
 impl Default for Capacity {
@@ -1360,6 +1363,7 @@ impl Default for Capacity {
             running: 0,
             gpu: false,
             slots: usize::MAX,
+            limited: false,
         }
     }
 }
@@ -1414,6 +1418,8 @@ impl Capacity {
                 gib(self.memory),
                 gib(r.host_memory())
             )
+        } else if r.cpus > room && self.limited && r.cpus <= self.cpus {
+            "its monitor is limiting CPU use".into()
         } else if r.cpus > room {
             format!("{room} CPUs free, needs {}", r.cpus)
         } else {
@@ -1535,15 +1541,16 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
     let cpus = cores.len();
     // Further jobs need their CPUs beside what other work uses and a
     // reserve, and none start while the monitor holds back compute's CPU use.
-    let withheld = if crate::pressure::enabled() {
+    let (withheld, limited) = if crate::pressure::enabled() {
         match crate::pressure::other_cpus() {
-            Some(other) if crate::pressure::quota() >= 100 => {
-                cpus - crate::resources::spare(cpus, total, other, crate::resources::cpu_reserve())
-            }
-            _ => cpus,
+            Some(other) if crate::pressure::quota() >= 100 => (
+                cpus - crate::resources::spare(cpus, total, other, crate::resources::cpu_reserve()),
+                false,
+            ),
+            _ => (cpus, true),
         }
     } else {
-        0
+        (0, false)
     };
     let capacity = Capacity {
         cpus,
@@ -1553,6 +1560,7 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
         running,
         gpu,
         slots,
+        limited,
     };
     Ok((capacity, cores, idle))
 }
@@ -1917,6 +1925,7 @@ mod tests {
             running: 1,
             gpu: true,
             slots: 1,
+            limited: false,
         };
         // A running GPU job does not hold back the first CPU job.
         assert!(busy.admits(&cpu.request, 0));
@@ -1925,6 +1934,20 @@ mod tests {
         assert!(!busy.admits(&cpu.request, 0));
         assert!(busy.admits(&gpu.request, 0));
         assert_eq!((busy.room(false), busy.room(true)), (1, 3));
+        assert_eq!(
+            busy.shortfall(&cpu.request, 0).as_deref(),
+            Some("1 CPUs free, needs 2")
+        );
+        // Its monitor withholds every core, so say why rather than "0 CPUs free".
+        let limited = Capacity {
+            withheld: 3,
+            limited: true,
+            ..busy
+        };
+        assert_eq!(
+            limited.shortfall(&cpu.request, 0).as_deref(),
+            Some("its monitor is limiting CPU use")
+        );
     }
 
     #[test]

@@ -45,7 +45,7 @@ impl Load {
         let mut disk = None;
         let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
             (None, None, None, false);
-        let (mut withheld, mut slots) = (0, usize::MAX);
+        let (mut withheld, mut slots, mut limited) = (0, usize::MAX, false);
         let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
         for field in line.split_whitespace() {
             match field.split_once('=')? {
@@ -62,6 +62,7 @@ impl Load {
                 ("free_cpus", value) => free_cpus = value.parse().ok(),
                 ("withheld_cpus", value) => withheld = value.parse().ok()?,
                 ("free_slots", value) => slots = value.parse().ok()?,
+                ("cpu_limited", value) => limited = value == "1",
                 ("free_memory", value) => free_memory = value.parse().ok(),
                 ("gpu_running", value) => gpu_running = value == "1",
                 ("arch", v) => arch = v.into(),
@@ -94,6 +95,7 @@ impl Load {
                     running: running?,
                     gpu: gpu_running,
                     slots,
+                    limited,
                 })
             })(),
         })
@@ -277,7 +279,7 @@ pub fn report() -> Result<()> {
         format!(" free_slots={}", free.slots)
     };
     println!(
-        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={}{slots}",
+        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={}{slots}",
         // Older schedulers skip a draining worker as paused.
         u8::from(paused || draining),
         u8::from(draining),
@@ -289,6 +291,7 @@ pub fn report() -> Result<()> {
         free.memory,
         u8::from(free.gpu),
         free.withheld,
+        u8::from(free.limited),
     );
     Ok(())
 }
@@ -546,7 +549,7 @@ mod tests {
         );
         assert_eq!(Load::parse("queued=2 paused=0 cpus=16"), None);
         assert_eq!(Load::parse("queued=2 paused=0 cpus=0 load=1"), None);
-        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 gpu_running=1 withheld_cpus=2 free_slots=3";
+        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 gpu_running=1 withheld_cpus=2 cpu_limited=1 free_slots=3";
         let free = Capacity {
             cpus: 5,
             withheld: 2,
@@ -555,6 +558,7 @@ mod tests {
             disk: 900,
             running: 2,
             gpu: true,
+            limited: true,
         };
         assert_eq!(Load::parse(report).unwrap().free, Some(free));
     }
