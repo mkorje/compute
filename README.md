@@ -202,7 +202,7 @@ A job cannot change the queue's markers, other jobs, its own limits or the
 `/proc` settings of any other process. It may write its own `/proc`
 entries only because the worker service hides every other process there,
 and the NVIDIA driver needs that to park a CUDA job. Since Linux 6.12 it also cannot signal processes outside the job,
-such as the drain. Landlock blocks reading, executing and listing sibling files. CRIU jobs can still list directory names, because CRIU must open the root directory, but cannot read them. Plain jobs can write only inside work and home, to their progress file and inside runtime, temporary and device paths. Checkpointed jobs share their own job directory with their checkpoint engine. File metadata may still be visible. Workers need a kernel with Landlock
+such as the drain. Landlock blocks reading, executing and listing sibling files, for CRIU jobs too. Plain jobs can write only inside work and home, to their progress file and inside runtime, temporary and device paths. Checkpointed jobs share their own job directory with their checkpoint engine. File metadata may still be visible. Workers need a kernel with Landlock
 enabled, as NixOS kernels are by default. Elsewhere jobs fail to start.
 
 A systemd path unit activates the worker when jobs arrive and after boot.

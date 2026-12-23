@@ -536,7 +536,7 @@ in
                     "COMPUTE_DELEGATED=1"
                     "COMPUTE_READABLE=${lib.concatStringsSep ":" cfg.worker.readablePaths}"
                     "COMPUTE_SLOT=${if gpu then "gpu" else "cpu"}"
-                    "PATH=${lib.optionalString cfg.worker.criu.enable "${pkgs.criu}/bin:"}/nix/var/nix/profiles/system/sw/bin:/run/current-system/sw/bin"
+                    "PATH=/nix/var/nix/profiles/system/sw/bin:/run/current-system/sw/bin"
                   ]
                   ++ lib.optional cfg.worker.snapshotWork "COMPUTE_SNAPSHOT_WORK=1"
                   # Saving GPU memory can take minutes. Stay inside TimeoutStopSec.

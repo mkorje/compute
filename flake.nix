@@ -29,6 +29,22 @@
         cc -O2 -Wall -Wextra ${./src/cuda.c} -o "$out"
         patchelf --add-rpath ${pkgs.addDriverRunpath.driverLink}/lib "$out"
       '';
+      # CRIU opens the root directory to resolve paths beneath it, and a
+      # restored task's root and working directory to change into them.
+      # O_PATH descriptors need no Landlock right, so the job that shares
+      # CRIU's domain need not list every directory.
+      criu = pkgs.criu.overrideAttrs (old: {
+        postPatch = (old.postPatch or "") + ''
+          substituteInPlace criu/mount.c --replace-fail \
+            'fd = open("/", O_RDONLY | O_DIRECTORY);' \
+            'fd = open("/", O_PATH | O_DIRECTORY);'
+          substituteInPlace criu/files.c \
+            --replace-fail 'dd_root = open_reg_fd(ri->root);' \
+              'dd_root = open_path(ri->root, do_open_reg_noseek_flags, &(u32){ O_PATH });' \
+            --replace-fail 'dd_cwd = open_reg_fd(ri->cwd);' \
+              'dd_cwd = open_path(ri->cwd, do_open_reg_noseek_flags, &(u32){ O_PATH });'
+        '';
+      });
     in
     {
       homeModules.default = import ./nix/home-manager.nix { compute = self; };
@@ -89,7 +105,8 @@
               }
             # A CRIU job's warden runs the CUDA helper inside the job's sandbox.
             wrapProgram $out/bin/compute-keeper \
-              --set COMPUTE_CUDA_HELPER ${cudaHelper}
+              --set COMPUTE_CUDA_HELPER ${cudaHelper} \
+              --prefix PATH : ${criu}/bin
           '';
         };
         gpu-vm = import ./nix/gpu-vm.nix {
@@ -100,7 +117,7 @@
         cuda-experiment = pkgs.writeShellApplication {
           name = "cuda-experiment";
           runtimeInputs = [
-            pkgs.criu
+            criu
             pkgs.dmtcp
             pkgs.python3
             self.packages.${system}.default

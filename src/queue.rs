@@ -828,7 +828,7 @@ fn note(dir: &Path, message: &str) {
 /// job's own cgroup limits and every process's /proc entries stay out of
 /// reach.
 /// The Landlock ruleset for the job in DIR.
-pub fn confine(dir: &Path, checkpointed: bool, criu: bool) -> io::Result<crate::landlock::Sandbox> {
+pub fn confine(dir: &Path, checkpointed: bool) -> io::Result<crate::landlock::Sandbox> {
     let runtime = crate::shutdown::runtime();
     let work = dir.join("work");
     let home = dir.join("home");
@@ -891,11 +891,7 @@ pub fn confine(dir: &Path, checkpointed: bool, criu: bool) -> io::Result<crate::
             return Err(io::Error::other("sandbox path exposes the queue"));
         }
     }
-    // CRIU resolves the job's paths against the root directory it opens, and
-    // the job shares its domain, since CRIU cannot restore one. Listing
-    // reveals names, not contents.
-    let listable: &[&Path] = if criu { &[Path::new("/")] } else { &[] };
-    crate::landlock::Sandbox::new(&writable, updatable, &readable, listable)
+    crate::landlock::Sandbox::new(&writable, updatable, &readable)
 }
 
 /// Whether /proc hides the processes that this one cannot trace, as under
@@ -1085,7 +1081,7 @@ fn prepare(
     // A CRIU job's supervisor gets a domain of its own, so the job's
     // symlinks cannot lead it outside the job's directory. Registered last,
     // so that Budget has already moved the job into its cgroup.
-    let sandbox = confine(dir, interval != 0, criu)?;
+    let sandbox = confine(dir, interval != 0)?;
     // SAFETY: enter only makes system calls.
     unsafe { command.pre_exec(move || sandbox.enter()) };
     let log = open_job_file(

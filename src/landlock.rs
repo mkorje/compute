@@ -64,14 +64,9 @@ fn check(result: c_long) -> io::Result<c_long> {
 
 impl Sandbox {
     /// Allow writes only beneath the directories in WRITABLE that exist,
-    /// writes to existing files beneath UPDATABLE, reads and execution
-    /// beneath READABLE too, and only listing beneath LISTABLE.
-    pub fn new(
-        writable: &[&Path],
-        updatable: &[&Path],
-        readable: &[&Path],
-        listable: &[&Path],
-    ) -> io::Result<Self> {
+    /// writes to existing files beneath UPDATABLE, and reads and execution
+    /// beneath READABLE too.
+    pub fn new(writable: &[&Path], updatable: &[&Path], readable: &[&Path]) -> io::Result<Self> {
         // SAFETY: a null attribute with this flag only queries the ABI.
         let abi = check(unsafe {
             syscall(
@@ -119,7 +114,6 @@ impl Sandbox {
                     .map(|p| (p, handled & (READ | WRITE_FILE | TRUNCATE))),
             )
             .chain(readable.iter().map(|p| (p, READ)))
-            .chain(listable.iter().map(|p| (p, LIST)))
         {
             let dir = match File::options().read(true).custom_flags(O_PATH).open(path) {
                 Ok(dir) => dir,
@@ -205,7 +199,6 @@ mod tests {
                 Path::new("/lib"),
                 Path::new("/lib64"),
             ],
-            &[&root],
         ) {
             Ok(sandbox) => sandbox,
             // Nothing to test on a kernel without Landlock.
@@ -215,7 +208,7 @@ mod tests {
         let mut child = Command::new("sh");
         child
             .arg("-c")
-            .arg("echo ok > inside/file && ! echo no > outside && ! mv inside moved && ls | grep -qx secret && ! cat secret && echo renamed > /proc/self/comm && ! echo no > /proc/new")
+            .arg("echo ok > inside/file && ! echo no > outside && ! mv inside moved && ! ls && ! cat secret && echo renamed > /proc/self/comm && ! echo no > /proc/new")
             .current_dir(&root);
         // SAFETY: enter only makes system calls.
         unsafe { child.pre_exec(move || sandbox.enter()) };
