@@ -26,7 +26,7 @@ Checked items track implementation. Hardware validation is tracked separately.
 
 | Order | Next milestone | Where |
 |---:|---|---|
-| 1 | Deploy, then verify auseklis storage, signed closures, a wake cycle and a drain during an update on real hosts | §2, §5, §6, §8.1 |
+| 1 | Verify a wake cycle and a drain during an update on real hosts, and make room on auseklis | §5, §6, §8.1 |
 | 2 | Extend interruption tests to pinned, paused, retried and checkpointed handoffs and to a full disk during collection | §5, §8.1 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
 | 4 | Arrays and dependencies | §4 |
@@ -124,7 +124,9 @@ compute submit --package nixpkgs#sage -- sage calculation.sage
 - [x] Use `nix copy` to transfer missing closures before enqueueing.
 - [x] Retain transferred environments for queued jobs and checkpoint recovery.
 - [x] Configure signing for local builds and verify signed dev shells over SSH in VMs.
-- [ ] Verify signed closures end to end on real workers with signing and trust configured through `nix.settings`.
+- [x] Verify signed closures end to end on real workers with signing and trust configured through `nix.settings`.
+  On 2026-12-23 a package built and signed on auseklis ran on auseklis,
+  meness and laima through the scheduler.
 - [x] Restore a DMTCP job across two compute builds with compatible glibc. See tests/recovery.py. Arbitrary glibc upgrades remain unsupported.
 - [ ] Exercise a university project with unpublished changes end to end.
 
@@ -378,9 +380,11 @@ including when both roles share a filesystem.
   after cleanup without rerunning a job.
 - [ ] Reclaim abandoned partial checkpoint generations after a crash. Never
   delete the published pair or use age alone to classify in-flight writes.
-- [ ] Verify storage capacity on auseklis before large runs. The queue
-  shares the root filesystem and the separate data volume was also nearly
-  full at the last check. Recheck free space before moving the queue.
+- [ ] Make room on auseklis before large runs. The queue shares the root
+  filesystem, which was 95% full on 2026-12-23 with 27 GB free, so the
+  worker advertised 18 GiB after its 8 GiB reserve. The separate data
+  volume was also nearly full at an earlier check. Recheck free space
+  before moving the queue.
 
 ### 8.2. Host RAM for GPU parking and checkpoints · critical
 
@@ -424,7 +428,10 @@ including when both roles share a filesystem.
   demand. React to sudden VRAM loss before the next averaged decision.
 - [ ] Handle missing or misleading per-process readings. Test a decoder
   busy at the device level while individual process counters report zero.
-  Avoid pausing a job solely because of its own utilization.
+  Avoid pausing a job solely because of its own utilization. On auseklis,
+  104 of 138 external-GPU parks in one day logged a device utilization
+  below the summed SM of desktop processes, for example 2% against 46%.
+  Consider capping the external estimate at the device's utilization.
 - [ ] Validate CUDA parking and video workloads separately. Measure
   service latency before adding optional health signals or coordinating
   Ollama model loading. Start with the existing resident model.
@@ -437,8 +444,15 @@ including when both roles share a filesystem.
   draining in the SSH VM suite.
 - [x] Demonstrate real CUDA parking and same-boot checkpoint recovery on
   auseklis using a transient unit.
+- [x] Run DMTCP jobs through a checkpoint, pause and restore on auseklis,
+  meness and laima with the deployed services, and CRIU jobs on the first
+  two. Each produced its output exactly once.
 - [ ] Compare idle and loaded runs on auseklis. Record compilation time,
   desktop or game responsiveness, time to release VRAM and resume latency.
+  Over 22 hours on 2026-12-23 its monitor let jobs run 71% of the time,
+  parked for external GPU use 11%, held for I/O pressure 10%, throttled
+  7% and held for CPU pressure 2%. A park also limits CPU jobs to 25% and
+  starts no further CPU jobs.
 - [ ] On meness, compare Frigate dropped frames, decoder load and Ollama
   response latency with and without CPU and GPU jobs during camera events.
   Record peak RAM, VRAM, disk usage and any failed allocations.
