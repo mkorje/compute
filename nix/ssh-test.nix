@@ -149,6 +149,12 @@ pkgs.testers.runNixOSTest {
         return client.succeed(f"su -l alice -c {shlex.quote(command)}")
 
 
+    def nodes():
+        # Columns are padded to line up, so collapse the padding.
+        lines = alice("compute nodes").splitlines()
+        return "\n".join(" ".join(line.split()) for line in lines)
+
+
     start_all()
     for worker in [worker1, worker2]:
         worker.wait_for_unit("sshd.service")
@@ -337,9 +343,9 @@ pkgs.testers.runNixOSTest {
         worker1.succeed(f"grep -qx activated {queue}/{job}/log")
 
     with subtest("requests filter workers before ranking"):
-        nodes = alice("compute nodes")
-        t.assertIn("worker2 online 4", nodes)
-        t.assertIn("x86_64 disabled", nodes)
+        listed = nodes()
+        t.assertIn("worker2 online 4", listed)
+        t.assertIn("x86_64 disabled", listed)
         records = [json.loads(line) for line in alice("compute nodes --json").splitlines()]
         record = next(r for r in records if r["host"] == "worker2")
         t.assertEqual(record["state"], "online")
@@ -394,7 +400,7 @@ pkgs.testers.runNixOSTest {
     with subtest("a drained worker finishes started jobs and hands back queued ones"):
         alice("compute pause --host worker1")
         worker1.succeed(f"test -e {queue}/paused", f"test ! -e {central}/paused")
-        t.assertIn("worker1 paused", alice("compute nodes"))
+        t.assertIn("worker1 paused", nodes())
         hold = "sh -c 'while ! test -e finish; do sleep 1; done'"
         worker2.succeed(f"systemctl stop {drains}")
         first = alice(f"compute submit --cpus 1 --memory 32M --no-checkpoint -- {hold}").strip()
@@ -412,16 +418,16 @@ pkgs.testers.runNixOSTest {
         worker2.succeed(f"test ! -e {queue}/{moved}")
         alice(f"compute wait {moved}")
         t.assertEqual("moved", alice(f"compute logs {moved}").strip())
-        t.assertIn("worker2 draining", alice("compute nodes"))
+        t.assertIn("worker2 draining", nodes())
         alice("compute mode --host worker2 quiet")
         worker2.succeed(f"grep -qx quiet {queue}/mode")
         worker1.succeed(f"test ! -e {queue}/mode")
         alice("compute mode --host worker2 default")
         worker2.succeed(f"touch {queue}/{first}/work/finish")
         alice(f"compute wait {first}")
-        t.assertIn("worker2 drained", alice("compute nodes"))
+        t.assertIn("worker2 drained", nodes())
         alice("compute resume --host worker2")
-        t.assertIn("worker2 online", alice("compute nodes"))
+        t.assertIn("worker2 online", nodes())
         worker2.succeed(f"systemctl start {paths}")
 
     with subtest("a copy left behind by a handback is replaced when the job returns"):
@@ -773,7 +779,7 @@ pkgs.testers.runNixOSTest {
         overview = alice("compute status")
         t.assertIn(f"{busy}  assigned to worker1", overview)
         t.assertIn(f"{chosen}  waiting for auto", overview)
-        t.assertIn("worker2 unreachable", alice("compute nodes"))
+        t.assertIn("worker2 unreachable", nodes())
         t.assertIn("remains until its retention", alice(f"compute clean {named} 2>&1"))
         worker1.succeed(f"test ! -e {central}/{named}")
         worker2.succeed(f"test -e {queue}/{named}/collected")

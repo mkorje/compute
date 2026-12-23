@@ -450,17 +450,33 @@ fn candidates(hosts: &[String]) -> Vec<(String, Option<Load>)> {
 
 pub fn nodes(hosts: &[String], json: bool) -> Result<()> {
     use crate::jobs::quote;
-    if !json {
-        println!(
-            "HOST STATE CPUS FREE-CPUS LOAD RAM-GiB FREE-RAM-GiB VRAM-GiB CRIU RUNNING QUEUED ARCH ACCELERATOR KERNEL DISK-GiB"
-        );
-    }
+    let mut rows = vec![
+        [
+            "HOST",
+            "STATE",
+            "CPUS",
+            "FREE-CPUS",
+            "LOAD",
+            "RAM-GiB",
+            "FREE-RAM-GiB",
+            "VRAM-GiB",
+            "CRIU",
+            "RUNNING",
+            "QUEUED",
+            "ARCH",
+            "ACCELERATOR",
+            "KERNEL",
+            "DISK-GiB",
+        ]
+        .map(String::from)
+        .to_vec(),
+    ];
     for (host, load) in candidates(hosts) {
         let Some(l) = load else {
             if json {
                 println!(r#"{{"host":{},"state":"unreachable"}}"#, quote(&host));
             } else {
-                println!("{host} unreachable");
+                rows.push(vec![host, "unreachable".into()]);
             }
             continue;
         };
@@ -497,23 +513,59 @@ pub fn nodes(hosts: &[String], json: bool) -> Result<()> {
         }
         let gib = |n: u64| format!("{:.2}", n as f64 / 1073741824.);
         let dash = || "-".to_string();
-        println!(
-            "{host} {state} {} {} {} {} {} {} {} {} {queued} {} {} {} {}",
-            l.cpus,
+        rows.push(vec![
+            host,
+            state.to_owned(),
+            l.cpus.to_string(),
             free.map_or_else(dash, |f| f.room(false).to_string()),
-            l.load,
+            format!("{:.2}", l.load),
             gib(l.memory),
             free.map_or_else(dash, |f| gib(f.memory)),
             l.vram.map_or_else(dash, gib),
-            l.criu,
+            l.criu.to_string(),
             running.map_or_else(dash, |n| n.to_string()),
-            l.arch,
-            l.accel,
-            l.kernel,
-            l.disk.map_or_else(dash, gib)
-        );
+            queued.to_string(),
+            l.arch.clone(),
+            l.accel.clone(),
+            l.kernel.clone(),
+            l.disk.map_or_else(dash, gib),
+        ]);
+    }
+    if !json {
+        // Text columns read from the left, and numbers line up on the right.
+        let text = [0, 1, 8, 11, 12, 13];
+        print!("{}", table(&rows, |column| !text.contains(&column)));
     }
     Ok(())
+}
+
+/// ROWS in columns two spaces apart, aligned to the right where RIGHT says.
+/// A short row leaves its remaining columns empty.
+fn table(rows: &[Vec<String>], right: impl Fn(usize) -> bool) -> String {
+    let mut widths = Vec::new();
+    for row in rows {
+        widths.resize(widths.len().max(row.len()), 0);
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for row in rows {
+        let mut line = String::new();
+        for (column, (cell, width)) in row.iter().zip(&widths).enumerate() {
+            if column > 0 {
+                line.push_str("  ");
+            }
+            if right(column) {
+                line += &format!("{cell:>width$}");
+            } else {
+                line += &format!("{cell:<width$}");
+            }
+        }
+        out += line.trim_end();
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -536,6 +588,24 @@ mod tests {
             criu: false,
             free: None,
         })
+    }
+
+    #[test]
+    fn tables_align_text_left_and_numbers_right() {
+        let rows = [
+            vec!["HOST", "STATE", "CPUS"],
+            vec!["meness", "online", "24"],
+            vec!["laima", "paused (manual)", "1"],
+            vec!["far", "unreachable"],
+        ]
+        .map(|row| row.into_iter().map(String::from).collect::<Vec<_>>());
+        assert_eq!(
+            table(&rows, |column| column == 2),
+            "HOST    STATE            CPUS\n\
+             meness  online             24\n\
+             laima   paused (manual)     1\n\
+             far     unreachable\n"
+        );
     }
 
     #[test]
