@@ -245,8 +245,7 @@ pub fn phase(dir: &Path, gpu: bool) -> &'static str {
     {
         return "waiting_for_disk";
     }
-    if dir.join("paused").exists()
-        || queue::paused(&queue::root())
+    if queue::pause_holds(&queue::root(), dir)
         || (gpu
             && !dir.join("route").exists()
             && crate::pressure::pause().as_deref() == Some(b"--gpu"))
@@ -330,24 +329,42 @@ fn held(dir: &Path) -> String {
     }
 }
 
+/// Why the worker's monitor pauses jobs, unless someone paused this one.
+fn monitor_pause(dir: &Path) -> Option<String> {
+    if queue::scheduling() || dir.join("paused").exists() || queue::root().join("paused").exists() {
+        return None;
+    }
+    crate::pressure::reason()
+}
+
 pub fn state(dir: &Path, gpu: bool) -> String {
     let report = progress(dir);
-    let state = match phase(dir, gpu) {
+    let phase = phase(dir, gpu);
+    // A pause that nobody asked for comes from the monitor, and lifts itself.
+    let shown = match phase {
+        "paused" => monitor_pause(dir).map_or_else(
+            || phase.to_owned(),
+            |why| format!("paused by the worker's monitor ({why})"),
+        ),
+        _ => phase.to_owned(),
+    };
+    let state = match phase {
         "assigned" => format!("assigned to {} ({})", host(dir), read(dir, "progress")),
         "waiting" => held(dir),
-        phase @ ("running" | "paused") if !read(dir, queue::GPU_WAIT).is_empty() => {
+        "running" | "paused" if !read(dir, queue::GPU_WAIT).is_empty() => {
             format!(
-                "{phase}, GPU state in host memory ({})",
+                "{shown}, GPU state in host memory ({})",
                 read(dir, queue::GPU_WAIT)
             )
         }
         "paused" if !read(dir, queue::GPU_HELD).is_empty() => {
             format!(
-                "paused, GPU state on the device ({})",
+                "{shown}, GPU state on the device ({})",
                 read(dir, queue::GPU_HELD)
             )
         }
-        phase @ ("running" | "paused") if !report.is_empty() => format!("{phase}: {report}"),
+        "running" | "paused" if !report.is_empty() => format!("{shown}: {report}"),
+        "paused" => shown,
         "running" => "running / recovering".into(),
         // A job that has run cannot move, so its scheduler must not read
         // this as a job still waiting to start.
@@ -755,7 +772,7 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             let job = queue::decode(&queue::read_job_file(&d.join("command"))?)?;
             if job.interval == 0
                 || !d.join("started").exists()
-                || state(&d, job.request.gpu) == "paused"
+                || phase(&d, job.request.gpu) == "paused"
             {
                 return Err("expected a running checkpointable job".into());
             }

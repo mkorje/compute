@@ -520,6 +520,12 @@ pub fn paused(root: &Path) -> bool {
     root.join("paused").exists() || automatic_pause().is_some()
 }
 
+/// Whether a pause holds the job in DIR. One for memory alone holds jobs
+/// that have not started and those that the worker chose to free it.
+pub fn pause_holds(root: &Path, dir: &Path) -> bool {
+    pause_wanted(root, dir) || (!dir.join("started").exists() && paused(root))
+}
+
 /// Whether a running job should pause. A pause for memory alone stops
 /// only the jobs the worker chose to free it.
 fn pause_wanted(root: &Path, dir: &Path) -> bool {

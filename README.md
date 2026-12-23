@@ -628,7 +628,10 @@ characters). Even an idle match parks GPU jobs, while CPU jobs may still
 run at reduced quota. Manual `pause --gpu` still applies queue-wide.
 Each level clears after continuous relief for `cooldown` seconds.
 Manual and automatic holds are independent. `resume` clears only the
-manual hold. The monitor is disabled by default.
+manual hold. `compute status` shows a job that only the monitor holds as
+`paused by the worker's monitor`, with the reason, such as `io pressure`.
+During a hold for memory alone, jobs it did not choose show as running.
+The monitor is disabled by default.
 
 #### Yielding to other GPU users
 

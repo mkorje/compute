@@ -443,6 +443,33 @@ fn further_jobs_start_only_beside_other_work() {
 }
 
 #[test]
+fn status_says_when_the_monitor_pauses_jobs() {
+    let q = Queue::new("monitored");
+    let monitor = q.0.with_extension("monitor");
+    fs::create_dir_all(&monitor).unwrap();
+    let (id, _) = q.submit(&["--no-checkpoint", "--", "true"]);
+    let status = |reason: &str| {
+        let line = format!("action=hold mode=background reason={reason}");
+        fs::write(monitor.join("state"), line).unwrap();
+        let output = q
+            .compute(&["status", &id])
+            .env("COMPUTE_CAPACITY", "automatic=1")
+            .env("COMPUTE_PRESSURE_DIR", &monitor)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let held = format!("{id}  paused by the worker's monitor (io pressure)  ");
+    assert!(status("io-pressure").starts_with(&held));
+    // A hold for memory keeps jobs from starting too.
+    assert!(status("memory-reserve").contains("monitor (memory reserve)"));
+    // Someone's pause outlasts the monitor's.
+    q.run(&["pause"]);
+    assert!(status("io-pressure").starts_with(&format!("{id}  paused  ")));
+    fs::remove_dir_all(&monitor).unwrap();
+}
+
+#[test]
 fn waits_and_followers_end_when_their_reader_goes() {
     let q = Queue::new("reader");
     // Nothing drains the queue, so the job never ends.
