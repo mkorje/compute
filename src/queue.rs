@@ -294,8 +294,7 @@ pub fn store(
         }
     }
     fs::create_dir(&dir)?;
-    let native =
-        route.is_none() && job.interval != 0 && !job.criu && crate::btrfs::use_native(&root)?;
+    let native = route.is_none() && crate::btrfs::use_native(&root)?;
     if let Some(token) = upload {
         if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid upload token".into());

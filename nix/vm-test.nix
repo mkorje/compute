@@ -280,6 +280,7 @@ pkgs.testers.runNixOSTest {
         worker.succeed("install -o tester -m 600 /dev/null /home/tester/notes")
         probed = as_tester(f"compute worker submit --no-checkpoint -- ${python} ${probe} {queue}").strip()
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{probed}/result", timeout=60)
+        worker.succeed(f"test $(stat -c %i {queue}/{probed}/work) = 256")
         report = worker.succeed(f"cat {queue}/{probed}/log").splitlines()
         t.assertEqual(report, [
             "interfaces lo",

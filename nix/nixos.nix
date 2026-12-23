@@ -265,7 +265,7 @@ in
     environment.etc = {
       "compute/capacity".text = ''
         qgroup=${if limited then quota.group else ""}
-        diskBackend=${if cfg.worker.snapshotWork then cfg.worker.storage.backend else "reflink"}
+        diskBackend=${cfg.worker.storage.backend}
         diskReserve=${if cfg.storage.reserveMiB == null then "auto" else toString cfg.storage.reserveMiB}
         vramReserve=${
           if policy.gpu.reserveMiB != null then
