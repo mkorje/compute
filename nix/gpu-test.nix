@@ -190,7 +190,7 @@ pkgs.testers.runNixOSTest {
         t.assertIn("Queue paused", user("status"))
         user("resume")
         wait(f"grep -q 'restored the job from its last CRIU checkpoint' {job}/log")
-        worker.succeed(f"grep -qx {pid} {task}/current/cuda")
+        worker.succeed(f"grep -qx {pid} {task}/current/cuda", f"test -d {task}/current/work")
         wait(f"grep -qx completed {job}/result")
         t.assertEqual(progress(), list(range(1, 301)))
         worker.fail(f"test -e {job}/parked-pid")

@@ -293,7 +293,7 @@ A saved generation has a read-only snapshot and a matching process image.
 Restore clones the snapshot writable. Older ordinary directories continue
 using reflinks. Do not nest other subvolumes inside work. Their contents
 would be missing from snapshots. Process images still occupy separate space.
-CRIU jobs use the disk checks but don't have paired file rollback.
+New paired CRIU jobs capture work in the post-dump hook before tasks resume.
 
 Use a dedicated Btrfs filesystem with `user_subvol_rm_allowed` for native
 mode. This mount option affects unprivileged deletion across the filesystem.
@@ -580,7 +580,7 @@ queue, run only trusted commands. experiments/cuda records the reasoning.
   open for writing may not resume. Appended output can repeat.
 - Established TCP connections and files in the service's private /tmp do
   not survive a restore.
-- Paired working-tree snapshots apply only to DMTCP jobs.
+- Recovery rolls back only the paired work tree. Older unpaired CRIU jobs retain their original behaviour.
 
 ## Nix environments
 
@@ -661,7 +661,7 @@ The worker keeps an uncollected result until the scheduler acknowledges it.
 
 For a queue on Btrfs or another filesystem with reflink support, opt in with
 `services.compute.worker.snapshotWork = true;`. This applies to new single-process
-DMTCP jobs. Ordinary foreground commands and jobs submitted with
+DMTCP jobs and CRIU jobs, including CUDA. Ordinary foreground commands and jobs submitted with
 `--no-checkpoint` are unaffected.
 
 A DMTCP plugin pauses the application while the worker pairs its new image

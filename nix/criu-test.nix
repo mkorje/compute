@@ -143,8 +143,7 @@ pkgs.testers.runNixOSTest {
         worker.wait_for_unit("compute-queue.service")
         adopted()
         after = wait_for_numbers(len(current) + 20)
-        # Lines written after the checkpoint repeat, but none go missing.
-        t.assertEqual(set(after), set(range(max(after) + 1)))
+        t.assertEqual(after, list(range(len(after))))
 
     with subtest("a planned shutdown saves the job"):
         worker.shutdown()
@@ -169,7 +168,7 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"touch {release}")
         worker.wait_until_succeeds(f"grep -qx completed {job}/result", timeout=60)
         final = numbers()
-        t.assertEqual(set(final), set(range(max(final) + 1)))
+        t.assertEqual(final, list(range(len(final))))
         worker.succeed(f"test ! -e {job}/roots", f"test ! -e {task}/roots")
 
     with subtest("other jobs on a CRIU worker run without capabilities"):
@@ -211,6 +210,7 @@ pkgs.testers.runNixOSTest {
         worker.succeed(
             f"mkdir {vtask}/images/99",
             f"${criu} dump -t {evil} -D {vtask}/images/99 -L /var/empty --manage-cgroups=ignore",
+            f"mkdir {vtask}/images/99/work",
             f"chown -R tester {vtask}/images/99",
             f"ln -sfn images/99 {vtask}/current",
             f"echo {evil} > {vtask}/pid",

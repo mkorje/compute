@@ -232,6 +232,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             }
             if criu {
                 queue::publish(&dir, "criu", b"")?;
+                if env::var_os("COMPUTE_SNAPSHOT_WORK").is_some() {
+                    queue::publish(&dir, "paired", b"")?;
+                }
                 criu_job = Some(Some(job));
             } else {
                 command
@@ -263,6 +266,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 return Err("job already completed".into());
             }
             if dir.join("criu").exists() {
+                if dir.join("paired").exists() {
+                    snapshot::restore_work(&dir, &root.join("work"))?;
+                }
                 criu_job = Some(None);
             } else {
                 // The drain decides from a file the job can edit.

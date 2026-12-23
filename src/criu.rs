@@ -135,6 +135,22 @@ pub fn request(runtime: &Path) -> Result<()> {
 /// restored and before any restored task runs, kill them all if one holds
 /// a capability. Only a tampered image can arrange that.
 pub fn hook(action: &OsStr) -> ExitCode {
+    // post-dump runs while all tasks are still stopped. Failure tells
+    // CRIU to abandon the dump and resume the original process tree.
+    if action == "post-dump" {
+        let result = (|| -> Result<()> {
+            caps::clear()?;
+            let slot = PathBuf::from(env::var_os("COMPUTE_DUMP_SLOT").ok_or("missing dump slot")?);
+            let job = slot.ancestors().nth(5).ok_or("invalid dump slot")?;
+            crate::snapshot::save_work(&job.join("work"), &slot.join("work"))?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            eprintln!("compute: CRIU workspace snapshot failed: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     if action != "pre-resume" {
         return ExitCode::SUCCESS;
     }
@@ -311,7 +327,7 @@ fn checkpoint(dir: &Path, pid: u32, keep_running: bool, parked: Option<Vec<u32>>
     let number = generations(&images)?.into_iter().max().map_or(0, |n| n + 1);
     let partial = images.join(format!(".{number}"));
     if partial.exists() {
-        fs::remove_dir_all(&partial)?;
+        crate::btrfs::remove(&partial)?;
     }
     fs::create_dir(&partial)?;
     // If a foreground app still owns the GPU on shutdown, dump the
@@ -322,12 +338,18 @@ fn checkpoint(dir: &Path, pid: u32, keep_running: bool, parked: Option<Vec<u32>>
         match cuda("suspend", &supervise::tree(pid)?) {
             Ok(suspended) => suspended,
             Err(err) => {
-                fs::remove_dir_all(&partial)?;
+                crate::btrfs::remove(&partial)?;
                 return Ok(Saved::No(format!("cannot suspend GPU state: {err}")));
             }
         }
     };
     let mut dump = criu("dump", &partial);
+    let paired = dir.join("paired").exists();
+    if paired {
+        dump.arg("--action-script")
+            .arg(env::current_exe()?)
+            .env("COMPUTE_DUMP_SLOT", &partial);
+    }
     dump.arg("--tree").arg(pid.to_string());
     if keep_running {
         dump.arg("--leave-running");
@@ -342,8 +364,11 @@ fn checkpoint(dir: &Path, pid: u32, keep_running: bool, parked: Option<Vec<u32>>
     if let Err(err) = dumped {
         // Keep the log of the last failed dump for diagnosis.
         let _ = fs::rename(partial.join("dump.log"), dir.join("criu-dump.log"));
-        fs::remove_dir_all(&partial)?;
+        crate::btrfs::remove(&partial)?;
         return Ok(Saved::No(err.to_string()));
+    }
+    if paired && !partial.join("work").is_dir() {
+        return Err("CRIU completed without a workspace snapshot".into());
     }
     let pids: Vec<_> = suspended.iter().map(u32::to_string).collect();
     fs::write(partial.join("cuda"), pids.join("\n"))?;
@@ -360,7 +385,7 @@ fn checkpoint(dir: &Path, pid: u32, keep_running: bool, parked: Option<Vec<u32>>
     File::open(dir)?.sync_all()?;
     for old in generations(&images)? {
         if old != number {
-            fs::remove_dir_all(images.join(old.to_string()))?;
+            crate::btrfs::remove(&images.join(old.to_string()))?;
         }
     }
     Ok(Saved::Yes)
@@ -468,5 +493,27 @@ fn supervise_job(dir: &Path, pid: u32) -> Result<ExitStatus> {
             due = Instant::now() + interval;
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn paired_restore_displaces_uncheckpointed_writes() {
+        let job = env::temp_dir().join(format!("compute-criu-pair-{}", std::process::id()));
+        let work = job.join("work");
+        let task = job.join("compute/jobs/task");
+        let slot = task.join("images/1");
+        fs::create_dir_all(&slot).unwrap();
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("numbers"), "1").unwrap();
+        crate::snapshot::save_work(&work, &slot.join("work")).unwrap();
+        symlink("images/1", task.join("current")).unwrap();
+        fs::write(work.join("numbers"), "12").unwrap();
+        crate::snapshot::restore_work(&task, &work).unwrap();
+        assert_eq!(fs::read(work.join("numbers")).unwrap(), b"1");
+        assert_eq!(fs::read(task.join("interrupted/numbers")).unwrap(), b"12");
+        fs::remove_dir_all(job).unwrap();
     }
 }

@@ -30,6 +30,26 @@ fn clone_tree(source: &Path, target: &Path, readonly: bool) -> io::Result<()> {
     crate::btrfs::copy_tree(source, target)
 }
 
+pub fn save_work(source: &Path, target: &Path) -> io::Result<()> {
+    clone_tree(source, target, true)?;
+    sync_tree(target)
+}
+
+pub fn restore_work(dir: &Path, work: &Path) -> io::Result<()> {
+    let current = dir.join("current");
+    let restored = dir.join("restored");
+    clone_tree(&current.join("work"), &restored, false)?;
+    let previous = dir.join("interrupted");
+    if work.try_exists()? {
+        if previous.try_exists()? {
+            crate::btrfs::remove(&previous)?;
+        }
+        fs::rename(work, previous)?;
+    }
+    fs::rename(restored, work)?;
+    File::open(work.parent().unwrap())?.sync_all()
+}
+
 /// Published in a DMTCP job's directory once a checkpoint spans several processes.
 pub const MULTIPROCESS: &str = "multiprocess";
 
@@ -127,16 +147,7 @@ impl Snapshots {
     pub fn restore(&self) -> io::Result<PathBuf> {
         let current = self.dir.join("current");
         let image = single_image(&current)?;
-        let restored = self.dir.join("restored");
-        clone_tree(&current.join("work"), &restored, false)?;
-        let previous = self.dir.join("interrupted");
-        if self.work.try_exists()? {
-            if previous.try_exists()? {
-                crate::btrfs::remove(&previous)?;
-            }
-            fs::rename(&self.work, previous)?;
-        }
-        fs::rename(restored, &self.work)?;
+        restore_work(&self.dir, &self.work)?;
         Ok(image)
     }
 }
