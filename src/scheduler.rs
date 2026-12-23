@@ -45,10 +45,12 @@ fn eligible(target: &str) -> Result<Vec<String>> {
     Ok(list)
 }
 
-/// Marks a job whose inputs the scheduler drops once it starts.
 /// Why each eligible worker could not start a held job at the last pass:
 /// one line per worker with the host, 1 if the reason lasts, and the reason.
 pub const WAITING: &str = "waiting";
+/// Created when the scheduler starts holding a job, so its age is the wait.
+const HELD_SINCE: &str = "held_since";
+/// Marks a job whose inputs the scheduler drops once it starts.
 pub const RELEASE: &str = "release_input";
 /// Marks a job whose inputs the scheduler has dropped.
 const RELEASED: &str = "input_released";
@@ -375,6 +377,10 @@ fn candidates(dir: &Path, target: &str) -> Result<Option<Vec<String>>> {
     Ok(untried(eligible(target)?, &failed))
 }
 
+/// How long a held job waits before it reserves the worker closest to
+/// fitting it, so that later jobs cannot keep taking what it needs.
+const STARVING: Duration = Duration::from_secs(300);
+
 /// How long a delivered job may wait unstarted before another worker that
 /// could start it takes it over. Several jobs delivered together start a
 /// few seconds apart.
@@ -485,8 +491,19 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet) -> Result<()> {
         fleet.commit(&host, &job, input);
         Some(host)
     }) else {
-        let reasons: String = fleet
-            .explain(&job, &hosts, input)
+        if !dir.join(HELD_SINCE).exists() {
+            publish(dir, HELD_SINCE, b"")?;
+        }
+        let mut reasons = fleet.explain(&job, &hosts, input);
+        let held = dir.join(HELD_SINCE).metadata()?.modified()?.elapsed();
+        if held.is_ok_and(|t| t >= STARVING)
+            && let Some(host) = fleet.reserve(id, &job, &hosts, input)
+        {
+            for (_, reason) in reasons.iter_mut().filter(|(h, _)| *h == host) {
+                reason.text += ", held for this job";
+            }
+        }
+        let reasons: String = reasons
             .into_iter()
             .map(|(h, r)| format!("{h} {} {}\n", u8::from(r.lasting), r.text))
             .collect();
@@ -522,9 +539,11 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet) -> Result<()> {
         .spawn()?;
     // Pin before any bytes of the command can reach the worker.
     publish(dir, "assigned", format!("{host} {key}").as_bytes())?;
-    match fs::remove_file(dir.join(WAITING)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        other => other?,
+    for name in [WAITING, HELD_SINCE] {
+        match fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
+        }
     }
     let mut pipe = child.stdin.take().unwrap();
     let sent = pipe

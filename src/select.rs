@@ -149,6 +149,11 @@ impl Load {
         self.load / self.cpus as f64
     }
 
+    /// Whether the worker offers a GPU to compute jobs.
+    fn offers_gpu(&self) -> bool {
+        self.accel == "nvidia" || self.vram.is_some()
+    }
+
     /// Whether the worker could start the job now, with INPUT bytes staged.
     fn startable(&self, job: &Submission, input: u64) -> bool {
         self.blocker(job, input).is_none()
@@ -302,27 +307,32 @@ fn probe(host: &str) -> Option<Load> {
 }
 
 /// Among workers that can start the job now, prefer the shortest queue,
-/// then the idlest machine per CPU, then list order.
+/// then for a CPU job a worker without a GPU, which keeps the scarce GPU
+/// workers' CPUs and memory for GPU jobs, then the idlest machine per CPU,
+/// then list order.
 fn choose<'a>(
     candidates: impl IntoIterator<Item = (&'a str, &'a Load)>,
     job: &Submission,
     input: u64,
 ) -> Option<&'a str> {
+    let spare = |load: &Load| !job.request.gpu && load.offers_gpu();
     candidates
         .into_iter()
         .filter(|(_, load)| load.startable(job, input))
         .min_by(|(_, a), (_, b)| {
             a.queued
                 .cmp(&b.queued)
+                .then(spare(a).cmp(&spare(b)))
                 .then(a.per_cpu().total_cmp(&b.per_cpu()))
         })
         .map(|(host, _)| host)
 }
 
 /// Worker probes shared by one dispatch pass. Each assignment counts
-/// against its worker until the next pass probes again.
+/// against its worker until the next pass probes again, as does each
+/// reservation, named by the job that holds it.
 #[derive(Default)]
-pub struct Fleet(HashMap<String, Option<Load>>);
+pub struct Fleet(HashMap<String, Option<Load>>, HashMap<String, String>);
 
 impl Fleet {
     fn probe(&mut self, hosts: &[String]) {
@@ -362,7 +372,16 @@ impl Fleet {
             .iter()
             .filter_map(|h| {
                 let reason = match self.0.get(h) {
-                    Some(Some(load)) => load.blocker(job, input)?,
+                    Some(Some(load)) => {
+                        let reason = load.blocker(job, input)?;
+                        match self.1.get(h) {
+                            Some(holder) if !reason.lasting => Reason {
+                                text: format!("kept free for {holder}"),
+                                lasting: false,
+                            },
+                            _ => reason,
+                        }
+                    }
                     _ => Reason {
                         text: "unreachable".into(),
                         lasting: false,
@@ -371,6 +390,34 @@ impl Fleet {
                 Some((h.clone(), reason))
             })
             .collect()
+    }
+
+    /// Reserve for job ID the worker among HOSTS closest to fitting it, if
+    /// one could start it once running work ends. Its request counts
+    /// against that worker for the rest of the pass, so later jobs cannot
+    /// take what it waits for, while jobs that fit beside it still start.
+    pub fn reserve(
+        &mut self,
+        id: &str,
+        job: &Submission,
+        hosts: &[String],
+        input: u64,
+    ) -> Option<String> {
+        self.probe(hosts);
+        let host = hosts
+            .iter()
+            .filter(|h| !self.1.contains_key(*h))
+            .filter_map(|h| Some((h, self.0.get(h)?.as_ref()?)))
+            .filter(|(_, l)| !l.draining && !l.paused && l.unfit(job).is_none_or(|r| !r.lasting))
+            .min_by_key(|(_, l)| {
+                let free = l.free.as_ref();
+                std::cmp::Reverse(free.map_or((0, 0), |f| (f.room(job.request.gpu), f.memory)))
+            })?
+            .0
+            .clone();
+        self.commit(&host, job, input);
+        self.1.insert(host.clone(), id.into());
+        Some(host)
     }
 
     /// The HOSTS that did not answer a probe.
@@ -565,10 +612,13 @@ mod tests {
     fn a_dispatch_pass_counts_each_assignment() {
         let job = submit(&["--cpus", "2", "--memory", "512M", "--", "true"]);
         let hosts = ["a".to_owned(), "b".to_owned()];
-        let mut fleet = Fleet(HashMap::from([
-            ("a".to_owned(), Some(worker(0, 0, 3, 0.0))),
-            ("b".to_owned(), None),
-        ]));
+        let mut fleet = Fleet(
+            HashMap::from([
+                ("a".to_owned(), Some(worker(0, 0, 3, 0.0))),
+                ("b".to_owned(), None),
+            ]),
+            HashMap::new(),
+        );
         assert_eq!(fleet.place(&job, &hosts, 0).as_deref(), Some("a"));
         fleet.commit("a", &job, 0);
         assert_eq!(fleet.place(&job, &hosts, 0), None);
@@ -615,6 +665,91 @@ mod tests {
     }
 
     #[test]
+    fn cpu_jobs_leave_gpu_workers_for_gpu_jobs() {
+        let cpu = submit(&["--cpus", "1", "--memory", "1M", "--", "true"]);
+        let gpu = submit(&["--gpu", "--cpus", "1", "--memory", "1M", "--", "true"]);
+        let mut card = worker(0, 0, 8, 0.0);
+        (card.accel, card.vram, card.criu) = ("nvidia".into(), Some(8 << 30), true);
+        // The worker without a GPU is busier, but the GPU is scarcer.
+        let plain = worker(0, 0, 8, 0.5);
+        let pick = |job, workers: &[(&'static str, &Load)]| {
+            choose(workers.iter().copied(), job, 0).map(str::to_owned)
+        };
+        assert_eq!(
+            pick(&cpu, &[("card", &card), ("plain", &plain)]),
+            Some("plain".to_owned())
+        );
+        assert_eq!(
+            pick(&gpu, &[("card", &card), ("plain", &plain)]),
+            Some("card".to_owned())
+        );
+        // A shorter queue still comes first.
+        let queued = worker(1, 1, 7, 0.0);
+        assert_eq!(
+            pick(&cpu, &[("card", &card), ("plain", &queued)]),
+            Some("card".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_reservation_keeps_what_a_waiting_job_needs() {
+        let big = submit(&["--cpus", "8", "--memory", "1G", "--", "true"]);
+        let small = submit(&["--cpus", "1", "--memory", "512M", "--", "true"]);
+        let hosts: Vec<String> = ["full", "near"].map(String::from).into();
+        let mut fleet = Fleet(
+            HashMap::from([
+                ("full".to_owned(), Some(worker(0, 1, 0, 0.0))),
+                ("near".to_owned(), Some(worker(0, 1, 6, 0.0))),
+            ]),
+            HashMap::new(),
+        );
+        assert_eq!(fleet.place(&big, &hosts, 0), None);
+        assert_eq!(fleet.place(&small, &hosts, 0).as_deref(), Some("near"));
+        // The worker closest to fitting the large job keeps its CPUs.
+        assert_eq!(
+            fleet.reserve("q-big", &big, &hosts, 0).as_deref(),
+            Some("near")
+        );
+        assert_eq!(fleet.place(&small, &hosts, 0), None);
+        let reasons: Vec<_> = fleet
+            .explain(&small, &hosts, 0)
+            .into_iter()
+            .map(|(h, r)| (h, r.text))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("full".to_owned(), "0 CPUs free, needs 1".to_owned()),
+                ("near".to_owned(), "kept free for q-big".to_owned()),
+            ]
+        );
+        // Each worker serves one reservation per pass.
+        assert_eq!(
+            fleet.reserve("q-next", &big, &hosts, 0).as_deref(),
+            Some("full")
+        );
+        assert_eq!(fleet.reserve("q-last", &big, &hosts, 0), None);
+        // A job waiting for the GPU leaves the worker's spare CPUs to others.
+        let gpu = submit(&["--gpu", "--cpus", "1", "--memory", "512M", "--", "true"]);
+        let mut card = worker(0, 1, 6, 0.0);
+        (card.accel, card.vram, card.criu) = ("nvidia".into(), Some(8 << 30), true);
+        card.free.as_mut().unwrap().gpu = true;
+        let hosts = ["card".to_owned()];
+        let mut fleet = Fleet(
+            HashMap::from([("card".to_owned(), Some(card))]),
+            HashMap::new(),
+        );
+        assert_eq!(fleet.place(&gpu, &hosts, 0), None);
+        assert_eq!(
+            fleet.reserve("q-gpu", &gpu, &hosts, 0).as_deref(),
+            Some("card")
+        );
+        assert_eq!(fleet.place(&small, &hosts, 0).as_deref(), Some("card"));
+        let reasons = fleet.explain(&gpu, &hosts, 0);
+        assert_eq!(reasons[0].1.text, "kept free for q-gpu");
+    }
+
+    #[test]
     fn explains_why_each_worker_cannot_start_a_job() {
         let job = submit(&["--cpus", "4", "--memory", "1G", "--", "true"]);
         let hosts: Vec<String> = ["small", "busy", "paused", "gone", "free"]
@@ -624,13 +759,16 @@ mod tests {
         small.cpus = 2;
         let mut paused = worker(0, 0, 8, 0.0);
         paused.paused = true;
-        let mut fleet = Fleet(HashMap::from([
-            ("small".to_owned(), Some(small)),
-            ("busy".to_owned(), Some(worker(1, 1, 3, 0.0))),
-            ("paused".to_owned(), Some(paused)),
-            ("gone".to_owned(), None),
-            ("free".to_owned(), Some(worker(0, 0, 8, 0.0))),
-        ]));
+        let mut fleet = Fleet(
+            HashMap::from([
+                ("small".to_owned(), Some(small)),
+                ("busy".to_owned(), Some(worker(1, 1, 3, 0.0))),
+                ("paused".to_owned(), Some(paused)),
+                ("gone".to_owned(), None),
+                ("free".to_owned(), Some(worker(0, 0, 8, 0.0))),
+            ]),
+            HashMap::new(),
+        );
         let reasons: Vec<_> = fleet
             .explain(&job, &hosts, 0)
             .into_iter()

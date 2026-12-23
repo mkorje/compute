@@ -435,6 +435,23 @@ pkgs.testers.runNixOSTest {
         t.assertEqual("late", alice(f"compute logs {late}").strip())
         worker2.succeed(f"systemctl start {paths}")
 
+    with subtest("a job that has waited long keeps its worker from later jobs"):
+        hold = "sh -c 'while ! test -e finish; do sleep 1; done'"
+        small = alice(f"compute submit --host worker2 --cpus 1 --memory 32M --no-checkpoint -- {hold}").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/{small}/started", timeout=45)
+        big = alice("compute submit --host worker2 --cpus 4 --memory 32M --no-checkpoint -- echo big").strip()
+        worker1.wait_until_succeeds(f"test -e {central}/{big}/held_since", timeout=30)
+        # As if it had waited for several minutes.
+        worker1.succeed(f"touch -d '-10 min' {central}/{big}/held_since")
+        later = alice("compute submit --host worker2 --cpus 1 --memory 32M --no-checkpoint -- echo later").strip()
+        worker1.succeed(tick, tick, f"test ! -e {central}/{later}/assigned")
+        t.assertIn(f"worker2: kept free for {big}", alice(f"compute status {later}"))
+        t.assertIn("held for this job", alice(f"compute status {big}"))
+        worker2.succeed(f"touch {queue}/{small}/work/finish")
+        alice(f"compute wait {big} {later}")
+        worker2.succeed(f"test {queue}/{later}/started -nt {queue}/{big}/started")
+        worker1.succeed(f"test ! -e {central}/{big}/held_since")
+
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute submit --host worker1 --no-checkpoint -- sleep 600").strip()
         worker1.wait_until_succeeds(f"test -e {queue}/{busy}/started", timeout=60)

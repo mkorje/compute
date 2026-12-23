@@ -28,16 +28,15 @@ Checked items track implementation. Hardware validation is tracked separately.
 |---:|---|---|
 | 1 | Deploy, then verify auseklis storage, signed closures, a wake cycle and a drain during an update on real hosts | §2, §5, §6, §8.1 |
 | 2 | Test interrupted handoffs, disk exhaustion mid-dump and the DMTCP hang seen on auseklis | §5, §7, §8.1 |
-| 3 | Keep small jobs from starving large ones and rank workers by fit | §1 |
-| 4 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 5 | Arrays and dependencies | §4 |
-| 6 | Avoid repeated input transfers | §5, storage step 9 |
-| 7 | Preflight checkpoints, keep several generations and restore multi-process DMTCP jobs | §7 |
+| 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
+| 4 | Arrays and dependencies | §4 |
+| 5 | Avoid repeated input transfers | §5, storage step 9 |
+| 6 | Preflight checkpoints, keep several generations and restore multi-process DMTCP jobs | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
-between them. The scheduler now withdraws unstarted jobs on its own, so step 2
-guards against duplicate or lost jobs before the memory work. Add regression
-tests with each change. Notifications, power policies, migration and
+between them. The scheduler withdraws unstarted jobs and the worker now
+evicts jobs for memory on its own, so step 2 guards both against duplicate
+or lost jobs. Add regression tests with each change. Notifications, power policies, migration and
 workload-specific helpers remain on the broader roadmap below.
 
 ## 1. Resource-aware scheduling · very high
@@ -81,16 +80,20 @@ compute nodes
   instead of running them alone, so that a small job does not block others.
 - [x] Explain why a job is waiting, including which request each worker
   cannot satisfy and whether the constraint is temporary.
-- [ ] Rank eligible workers by resource fit as well as queue length and load.
+- [x] Rank eligible workers by resource fit as well as queue length and load.
   Test preserving scarce GPU capacity when a CPU job fits another worker.
+- [ ] Consider best-fit packing by free CPUs and RAM, which keeps whole
+  workers free for large jobs at the cost of spreading load.
 - [x] Assign a job only when a worker can start it now and hold it
   centrally otherwise. Subtract each assignment from the probed capacity
   within a dispatch pass. Withdraw a job left unstarted while another worker
   could run it, using the confirmed withdrawal protocol in §5. Respect
   explicit host constraints. Workers count the queued jobs they would
   start next, and `worker.maxJobs`, in what they report free.
-- [ ] Keep small jobs from starving a large or exclusive job that waits
+- [x] Keep small jobs from starving a large or exclusive job that waits
   for a whole worker, for example by reserving the next worker to free up.
+- [ ] Let short jobs backfill a reserved worker when `--time-limit` shows
+  they end before running work frees what the reservation waits for.
 
 Target output with illustrative capacity after reserves and commitments
 

@@ -98,7 +98,9 @@ practical and ordinary commands such as `compute status` over SSH.
   The scheduler holds jobs until a probed worker can start them. Never
   reassign a job with an assignment record, unless the worker reports it
   withdrawn: while draining, after failed starts, or at the scheduler's
-  request once another worker could start it. The worker removes an
+  request once another worker could start it. A job held for five
+  minutes reserves a worker by counting its request there in each pass.
+  The worker removes an
   unstarted job from its queue under the pending lock before answering a
   poll, and the scheduler clears the assignment only after that answer. `clean ID` waits for the
   worker to acknowledge collection, then asks it to remove its copy.

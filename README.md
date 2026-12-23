@@ -103,8 +103,16 @@ scheduler account. Clients have no worker inventory. All submissions wait
 durably for capacity. Omit `--host` for automatic selection or constrain it
 to a configured name. The scheduler holds each job, shown as `waiting`,
 until a worker could start it at once. Among those, the shortest queue
-wins, then the lowest load per CPU. Each dispatch pass probes every worker
-once and counts the jobs it assigns against that worker's free capacity.
+wins, then for a job without `--gpu` a worker that offers no GPU, so that
+CPU work leaves GPU workers' CPUs and memory for GPU jobs, then the lowest
+load per CPU. Each dispatch pass probes every worker once and counts the
+jobs it assigns against that worker's free capacity. Jobs are placed by
+priority, then in submission order, and smaller jobs may start beside one
+that waits. Once a job has been held for five minutes, it reserves the
+eligible worker with the most free CPUs, then RAM: its request counts
+against that worker in every pass, so later jobs cannot take what it waits
+for, while jobs that fit in the rest still start. Its status adds `held
+for this job`, and other jobs show `kept free for ID`.
 A job that still waits unstarted two minutes after delivery, while another
 eligible worker could start it, is withdrawn and placed again.
 `compute status ID` explains a held job with each eligible worker's first
