@@ -230,22 +230,6 @@ pub fn tidy(dir: &Path, keep: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// The job can replace a directory here with a symlink or a FIFO.
-fn sync_dir(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let dir = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(crate::queue::O_NOFOLLOW | crate::queue::O_NONBLOCK)
-        .open(path)?;
-    if !dir.metadata()?.is_dir() {
-        return Err(io::Error::other(format!(
-            "{} is not a directory",
-            path.display()
-        )));
-    }
-    dir.sync_all()
-}
-
 /// Make IMAGES and their directory entries durable, up to the job's
 /// directory DIR.
 pub fn sync_images(dir: &Path, images: &[PathBuf]) -> io::Result<()> {
@@ -255,9 +239,9 @@ pub fn sync_images(dir: &Path, images: &[PathBuf]) -> io::Result<()> {
     if let Some(parent) = images.first().and_then(|image| image.parent())
         && parent != dir
     {
-        sync_dir(parent)?;
+        crate::queue::sync_job_dir(parent)?;
     }
-    sync_dir(dir)
+    crate::queue::sync_job_dir(dir)
 }
 
 /// Record the host in the newest complete generation in DIR, unless it was

@@ -383,7 +383,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 // itself for another.
                 snapshot::tidy(&dir, &images[0])?;
                 use std::os::unix::ffi::OsStringExt;
-                let cwd = OsString::from_vec(fs::read(dir.join("cwd"))?);
+                let cwd = OsString::from_vec(queue::read_job_file(&dir.join("cwd"))?);
                 // The restored job takes this working directory, and the
                 // coordinator writes its restart script into the variable's.
                 command
@@ -395,7 +395,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                     .arg(if shutdown::runtime().is_some() {
                         "0".into()
                     } else {
-                        fs::read_to_string(dir.join("interval"))?
+                        queue::read_job_text(&dir.join("interval"))?
                     })
                     .arg("--ckptdir")
                     .arg(&dir)

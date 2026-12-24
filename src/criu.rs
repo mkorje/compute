@@ -209,7 +209,7 @@ pub fn launch(dir: &Path, job: Vec<OsString>) -> Result<ExitStatus> {
 
 /// Restore the job under DIR from its last image and supervise it.
 pub fn resume(dir: &Path) -> Result<ExitStatus> {
-    let pid: u32 = fs::read_to_string(dir.join("pid"))?.trim().parse()?;
+    let pid: u32 = queue::read_job_text(&dir.join("pid"))?.trim().parse()?;
     let image = dir.join("current");
     if !image.exists() {
         return Err("no checkpoint to resume from".into());
@@ -278,7 +278,7 @@ pub fn request(runtime: &Path) -> Result<()> {
         if runtime.join("stopped").exists() {
             return Ok(());
         }
-        if let Ok(err) = fs::read_to_string(runtime.join("stop-failed")) {
+        if let Ok(err) = queue::read_job_text(&runtime.join("stop-failed")) {
             let _ = fs::remove_file(runtime.join("stop-failed"));
             let _ = fs::remove_file(runtime.join("stop"));
             return Err(err.into());
@@ -320,7 +320,8 @@ fn explain(status: ExitStatus, stderr: &str, images: &Path, action: &str) -> Res
     if status.success() {
         return Ok(());
     }
-    let log = fs::read_to_string(images.join(format!("{action}.log"))).unwrap_or_default();
+    let log = queue::read_job_file(&images.join(format!("{action}.log"))).unwrap_or_default();
+    let log = String::from_utf8_lossy(&log);
     // CRIU carries on without raising its file limit or probing binfmt_misc.
     let errors: Vec<_> = log
         .lines()
@@ -527,7 +528,7 @@ pub fn report_wait(job: &Path, why: Option<&str>) {
 }
 
 fn read_pids(path: &Path) -> Result<Vec<u32>> {
-    match fs::read_to_string(path) {
+    match queue::read_job_text(path) {
         Ok(text) => Ok(text
             .split_whitespace()
             .map(str::parse)
@@ -712,11 +713,19 @@ pub fn choose(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+// The running job can plant links and FIFOs in a new generation, so sync
+// only the files and directories there, without following links.
+fn sync_generation(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
-        File::open(entry?.path())?.sync_all()?;
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_file() {
+            queue::open_job_file(&entry.path(), fs::OpenOptions::new().read(true))?.sync_all()?;
+        } else if kind.is_dir() {
+            queue::sync_job_dir(&entry.path())?;
+        }
     }
-    File::open(dir)?.sync_all()
+    queue::sync_job_dir(dir)
 }
 
 enum Saved {
@@ -779,7 +788,7 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
         return Err("CRIU completed without a workspace snapshot".into());
     }
     let pids: Vec<_> = suspended.iter().map(u32::to_string).collect();
-    fs::write(partial.join("cuda"), pids.join("\n"))?;
+    queue::publish(&partial, "cuda", pids.join("\n").as_bytes())?;
     if let Err(err) = crate::compat::record(&partial) {
         eprintln!("compute: cannot record where the checkpoint was written: {err}");
     }
@@ -787,7 +796,7 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
     if let Err(err) = record_checksums(&partial) {
         eprintln!("compute: cannot record the checkpoint's checksums: {err}");
     }
-    sync_dir(&partial)?;
+    sync_generation(&partial)?;
     let complete = images.join(number.to_string());
     fs::rename(&partial, &complete)?;
     File::open(&images)?.sync_all()?;
@@ -806,14 +815,19 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
 
 fn mark(runtime: Option<&Path>, name: &str, text: &str) {
     if let Some(runtime) = runtime {
-        let _ = fs::write(runtime.join(name), text);
+        // The job can write here too, so replace what it may have left.
+        let _ = queue::publish(runtime, name, text.as_bytes());
     }
 }
 
 // Checkpoint on schedule and on request until the job exits. RESTORED
 // lists the processes whose GPU state a restore left in host memory.
 fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
-    let interval = Duration::from_secs(fs::read_to_string(dir.join("interval"))?.trim().parse()?);
+    let interval = Duration::from_secs(
+        queue::read_job_text(&dir.join("interval"))?
+            .trim()
+            .parse()?,
+    );
     let runtime = shutdown::runtime();
     let runtime = runtime.as_deref();
     if let Some(runtime) = runtime {
@@ -1014,6 +1028,30 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_planted_fifo_or_link_in_a_generation_is_never_opened() {
+        let dir = env::temp_dir().join(format!("compute-criu-sync-{}", std::process::id()));
+        fs::create_dir_all(dir.join("work")).unwrap();
+        fs::write(dir.join("pages-1.img"), "pages").unwrap();
+        let fifo = dir.join("cuda");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        symlink(&fifo, dir.join("dump.log")).unwrap();
+        // A blocking open of either would wait for a writer forever.
+        let synced = sync_generation(&dir);
+        let pids = read_pids(&fifo);
+        let log = queue::read_job_file(&dir.join("dump.log"));
+        fs::remove_dir_all(&dir).unwrap();
+        synced.unwrap();
+        assert!(pids.is_err() && log.is_err());
+    }
+
     #[test]
     fn paired_restore_displaces_uncheckpointed_writes() {
         let job = env::temp_dir().join(format!("compute-criu-pair-{}", std::process::id()));

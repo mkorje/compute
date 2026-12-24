@@ -73,7 +73,7 @@ pub fn periodic(runtime: &Path) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     crate::storage::checkpoint(&images)?;
-    let port = fs::read_to_string(runtime.join("port"))?
+    let port = crate::queue::read_job_text(&runtime.join("port"))?
         .trim()
         .parse::<u16>()?;
     let mut cmd = Command::new("dmtcp_command");
@@ -108,7 +108,9 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
         return Err(SEVERAL.into());
     }
     crate::storage::checkpoint(&images)?;
-    let port = fs::read_to_string(&port_file)?.trim().parse::<u16>()?;
+    let port = crate::queue::read_job_text(&port_file)?
+        .trim()
+        .parse::<u16>()?;
     let mut dir = images.clone();
     let paired = dir.join("paired").exists();
     if paired {

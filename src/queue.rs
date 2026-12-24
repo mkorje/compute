@@ -127,6 +127,26 @@ pub fn read_job_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+pub fn read_job_text(path: &Path) -> io::Result<String> {
+    String::from_utf8(read_job_file(path)?).map_err(io::Error::other)
+}
+
+/// Sync a directory that a job can replace with a symlink or a FIFO.
+pub fn sync_job_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a directory",
+            path.display()
+        )));
+    }
+    dir.sync_all()
+}
+
 /// Seconds since the Unix epoch, as recorded in job files.
 pub fn timestamp() -> String {
     SystemTime::now()
