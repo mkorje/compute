@@ -2,7 +2,7 @@
 
 Can compute recover a job whose state lives on an NVIDIA GPU? Short answer:
 DMTCP cannot, but CRIU can when it holds two capabilities. These experiments
-ran on auseklis (RTX 3060 Ti, driver 620.85.02, Linux 6.18, Yama
+ran on a desktop (RTX 3060 Ti, driver 620.85.02, Linux 6.18, Yama
 `ptrace_scope` 1) with DMTCP 4.1.1 and CRIU 4.3.1.
 
 `counter.c` keeps its progress in device memory and verifies every element
@@ -60,7 +60,7 @@ and PID namespace, where Yama applies in the same way.
 
 - While suspended, the process holds no `/dev/nvidia*` descriptors or
   mappings and no GPU memory. Resuming in place works. A future pause could
-  use this to free the GPU for Frigate or AI services without killing a job.
+  use this to free the GPU for other services without killing a job.
   It needs no checkpoint at all.
 - DMTCP's dlopen wrapper searches libdmtcp's RUNPATH, not the program's, so
   `dlopen("libcuda.so.1")` fails under DMTCP. `run.py` sets
@@ -109,13 +109,13 @@ and 2026-12-24, the driver reports the job as not using CUDA, and a pause
 releases nothing. compute lets a job write `/proc` only where `/proc`
 hides the processes it cannot trace.
 
-On auseklis both arms passed. In the compute arm the job held no
+On that desktop both arms passed. In the compute arm the job held no
 capabilities. The queue stopped it after 31 of 100 steps, as ExecStop
 would. The drain was then killed and restarted, and compute restored the
 job from its last CRIU checkpoint. The job completed and printed every
 step exactly once.
 
-On 2026-12-24 the criu, pause and compute arms passed again on auseklis
+On 2026-12-24 the criu, pause and compute arms passed again on the desktop
 with the command above. compute-keeper held the capabilities, and the
 warden in the job's Landlock domain ran the CUDA helper and the restore.
 The queue stopped the counter after 32 steps, and the restored job
@@ -158,7 +158,7 @@ requires the driver's checkpoint API but performs no CRIU dump. While the
 counter is stopped, the test inspects its device mappings and descriptors.
 Querying the stopped process with cuCheckpointProcessGetState can hang.
 
-On auseklis the RTX 3060 Ti released its devices and completed all 100
+On the desktop the RTX 3060 Ti released its devices and completed all 100
 steps without capabilities. The separate `--no-checkpoint` path also
-completed a 65-step counter. See the top-level README for the two VM
-variants. A reboot with actual NVIDIA hardware still requires passthrough.
+completed a 65-step counter. See [docs/development.md](../../docs/development.md#gpu-hardware) for the
+two VM variants. A reboot with actual NVIDIA hardware still requires passthrough.

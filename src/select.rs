@@ -653,16 +653,16 @@ mod tests {
     fn tables_align_text_left_and_numbers_right() {
         let rows = [
             vec!["HOST", "STATE", "CPUS"],
-            vec!["meness", "online", "24"],
-            vec!["laima", "paused (manual)", "1"],
+            vec!["server", "online", "24"],
+            vec!["vps", "paused (manual)", "1"],
             vec!["far", "unreachable"],
         ]
         .map(|row| row.into_iter().map(String::from).collect::<Vec<_>>());
         assert_eq!(
             table(&rows, |column| column == 2),
             "HOST    STATE            CPUS\n\
-             meness  online             24\n\
-             laima   paused (manual)     1\n\
+             server  online             24\n\
+             vps     paused (manual)     1\n\
              far     unreachable\n"
         );
     }

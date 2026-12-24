@@ -570,3 +570,41 @@ Keep old queues recoverable and leave quota provisioning explicit.
 - [x] 7. Collect running results from a stable read-only snapshot and clean up after failed transfers. `compute fetch --snapshot` copies a running job's tree through a handle that cannot follow a planted symlink. Native workers snapshot atomically, and other workers freeze the job's cgroup while they copy. Failed fetches and local uploads remove partial trees. Cargo tests cover the copy backend and the symlink. The Btrfs VM covers native snapshots and the SSH VM the scheduler path and a frozen copy.
 - [x] 8. Fork jobs from shared inputs with independent writable workspaces and scheduler IDs. `compute submit --input-from ID` clones a held, running or finished job's original inputs on the scheduler. The SSH VM covers forks before and after the source's collection.
 - [x] 9. Share inputs among jobs on the same worker, so that forks placed together transfer their inputs once. Array elements, forks and retries record their inputs' origin. A worker keeps the first copy it receives until an hour after its last use, or until space runs short, and stages later jobs from it. Older workers refuse the request and receive every copy. The SSH VM covers an array, a fork and a removed copy.
+
+## Deployment notes
+
+The maintainer's fleet, kept here rather than in the general docs. The
+hosts are configured from the sibling dotfiles repository in
+~/Documents/repositories.
+
+- meness is a custom-built always-on server and the scheduler. Its
+  dotfiles README hardware description is stale. The SSH alias targets
+  172.16.1.100 and uses admin with a hardware-backed key, which meness
+  rejects for noninteractive authentication. Keep the GPU available for
+  Frigate and AI. Selection probes use BatchMode, so a key that prompts
+  for a PIN makes a worker look unreachable. Check this before relying on
+  automatic placement.
+- auseklis is the desktop and a deployed worker. Its LAN interface, lan0,
+  reports `Supports Wake-on: pumbg` and `Wake-on: g`. On 2026-12-23
+  `--wake` woke it from sleep and from hibernation, which waits for the
+  LUKS passphrase. It hibernates two hours after suspending. Tailscale
+  was stopped on the desktop. A relay on meness can broadcast on the LAN.
+  Its only GPU is its boot adapter, so `nix run .#gpu-vm` cannot use it.
+- laima is a one-CPU VPS worker. aizsaule is a client-only laptop that
+  uses the OPNsense subnet route. Verify connectivity and SSH aliases
+  before assuming access.
+- meness and auseklis use impermanence and persist their compute state
+  directories with mode 0700 and the right owner.
+- CRIU restored a CUDA process on auseklis when the user granted a
+  transient unit CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE. The user
+  accepted this route if it stays safely scoped. The experiment's compute
+  arm passed there: the real queue stopped, killed and restored the CUDA
+  counter, which printed every step once. On 2026-12-24 it passed again
+  through compute-keeper, its warden, the warden's CUDA helper and a time
+  namespace, as did the pause arm with zero job capabilities and no disk
+  image. Both passed again with the patched CRIU and the narrower job
+  domain. Those runs used a transient unit within one boot, not the
+  worker service, so a GPU restore after a real reboot is untested.
+- Signing and offline activation were verified in VMs. The SSH VM test
+  covers the client against real OpenSSH and rsync, but the real hosts'
+  hardware-backed keys remain unverified there.

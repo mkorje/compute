@@ -336,7 +336,7 @@ mod tests {
                 )
                 .response
         };
-        // Desktop processes reported 46% while the device did 2%, as on auseklis.
+        // Desktop processes reported 46% while the device did 2%, as on one test host.
         for _ in 0..2 * WINDOW {
             assert_eq!(sample("6500,2,24,50,0,5").0, Level::Run);
         }

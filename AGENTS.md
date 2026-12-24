@@ -1,11 +1,12 @@
 # Working on compute
 
-Read README.md for usage, then check `git status --short` and `git log -6 --oneline`.
-The user wants small, focused, unsigned commits as work progresses. Use
-`git commit --no-gpg-sign`. Keep CLAUDE.md a relative symlink to AGENTS.md.
-The repository lives beside the user's dotfiles in ~/Documents/repositories.
-Keep reusable NixOS and Home Manager modules in this flake and personal
-host configuration in the dotfiles repo. No live deployment has been performed.
+Read README.md and docs/ for usage, then check `git status --short` and
+`git log -6 --oneline`. The user wants small, focused, unsigned commits
+as work progresses. Use `git commit --no-gpg-sign`. Keep CLAUDE.md a
+relative symlink to AGENTS.md. Keep reusable NixOS and Home Manager
+modules in this flake, and host configuration outside it. Keep README.md
+a short introduction and put details in docs/. Name no real hosts outside
+TODO.md.
 
 ## Goals and design
 
@@ -117,7 +118,7 @@ practical and ordinary commands such as `compute status` over SSH.
   Landlock domain of its own, since the job's symlinks could otherwise
   lead its file operations into other jobs. There /proc hides the job's
   processes and the CUDA driver refuses its requests, as a GPU experiment
-  on auseklis showed, so the warden lists and signals the job's processes
+  showed, so the warden lists and signals the job's processes
   and runs the CUDA helper. compute refuses a job whose command and records
   disagree on whether it uses CRIU. CRIU restores image capabilities
   unchecked, so compute-keeper, run as the pre-resume script, kills
@@ -182,10 +183,6 @@ practical and ordinary commands such as `compute status` over SSH.
   compute-dispatch-keygen.service creates a missing dispatch key as root
   and keeps it owned by compute-scheduler with mode 0400. Its chown follows
   symlinks, so it refuses directories that anyone but root can change.
-- During development the live desktop had no /etc/compute configuration
-  and meness rejected noninteractive hardware-key authentication. Signing
-  and offline activation were verified in VMs only. No deployment or
-  key provisioning on real hosts has been performed.
 
 - src/pressure.rs samples demand, handles persistent mode overrides and
   writes an atomic state file in /run/compute-pressure. The worker reads
@@ -194,7 +191,7 @@ practical and ordinary commands such as `compute status` over SSH.
   from an enabled monitor cause a hold. A hold for memory alone reports a
   shortfall, and the drains mark only enough running jobs to free it. src/pressure/gpu.rs reads device
   zero and uses the workload cgroup to exclude our own tasks from pmon.
-  The collector was sampled on auseklis. The full control loop with
+  The collector was sampled on a real desktop GPU. The full control loop with
   simulated encoder pressure is tested in nix/gpu-test.nix.
 - Everything outside compute.slice has priority, and compute's own stalls
   never pause it. worker.automatic.enable alone should give a sensible
@@ -218,7 +215,7 @@ python3 tests/nix.py ./result/bin/compute
 python3 tests/recovery.py ./result/bin/compute
 ```
 
-auseklis is now a deployed worker. Tests that drain a queue set
+On a host that is itself a deployed worker, tests that drain a queue set
 COMPUTE_CAPACITY to an empty policy, or the host's monitor holds them.
 The last test needs a short reflink-capable path outside /tmp, by default
 ~/.cache or COMPUTE_TEST_DIR, a compatible
@@ -241,50 +238,28 @@ cancel and a tampered image. Nix may warn about the custom
 homeModules output. Evaluate Home Manager separately with the
 sibling dotfiles input.
 
-## Host context and follow-up
+## Follow-up notes
 
-- meness is a custom-built always-on server. Its dotfiles README hardware
-  description is stale. The SSH alias targets 172.16.1.100 and uses admin
-  with a hardware-backed key. Keep the GPU available for Frigate and AI.
-  Selection probes use BatchMode, so a key that prompts for a PIN makes a
-  worker look unreachable. Check this before relying on automatic placement.
-- auseklis is the desktop. The user confirmed its LAN interface, now lan0,
-  reports `Supports Wake-on: pumbg` and `Wake-on: g`. On 2026-12-23
-  `--wake` woke it from sleep and from hibernation, which waits for the
-  LUKS passphrase. It hibernates two hours after suspending.
-  Tailscale was stopped on the desktop. A relay on meness can broadcast
-  on the LAN. The laptop aizsaule uses the OPNsense subnet route and is client-only.
-  Verify connectivity and SSH aliases before assuming access.
-- Both main workers use impermanence. Persist /var/lib/compute-queue with
-  mode 0700 and the correct user.
-  The SSH VM test covers the client against real OpenSSH and rsync, but
-  the real hosts, their aliases and hardware-backed keys remain unverified.
 - While jobs are pending, compute-queue.path restarts a stopped worker.
   A paused drain therefore waits rather than exiting.
 - experiments/cuda records the CUDA and CRIU experiments. Run them with
   `nix run .#cuda-experiment` on a GPU host. They are not part of flake
   check. DMTCP checkpoints a CUDA process only after the driver moves its
   state into host memory, and a restarted image cannot restore GPU state.
-  CRIU restored a CUDA process on auseklis when the user granted a
-  transient unit CAP_CHECKPOINT_RESTORE and CAP_SYS_PTRACE. The user
-  accepted this route if it stays safely scoped, and src/criu.rs follows
-  it. The experiment's compute arm passed on auseklis: the real queue
-  stopped, killed and restored the CUDA counter, which printed every step
-  once. On 2026-12-24 it passed again through compute-keeper, its warden,
-  the warden's CUDA helper and a time namespace, as did the pause arm.
-  Both passed again with the patched CRIU and the narrower job domain.
-  Those runs used a transient unit with ProtectProc=invisible within one
-  boot, not the worker service, so a GPU restore after a real reboot is
-  untested.
+  CRIU restores a CUDA process when it holds CAP_CHECKPOINT_RESTORE and
+  CAP_SYS_PTRACE, and src/criu.rs keeps those safely scoped. The
+  experiment's arms run in a transient unit with ProtectProc=invisible
+  within one boot, not the worker service.
 - `compute pause --gpu` parks CUDA state for CRIU and plain jobs. The
   CRIU supervisor serializes this with periodic and shutdown dumps. Keep
   the pause marker independent of the monitor in src/pressure.rs. The
   optional worker.automatic policy samples PSI and foreground task names.
-- The pause arm passed on the desktop with zero job capabilities and no
-  disk image. It needs ProtectProc=invisible, so run it as experiments/cuda
-  describes. `nix/gpu-test.nix` exercises
-  the real queue service across guest reboot. Flake checks inject a test
-  driver, while `nix run .#gpu-vm -- PCI_ADDRESS` needs a spare NVIDIA
-  GPU already bound to vfio-pci. The desktop's only GPU is its boot
-  adapter. No physical GPU reboot has been verified. Coordinate any real
-  suspend, reboot or deployment with the user.
+  The pause arm needs ProtectProc=invisible, so run it as experiments/cuda
+  describes. `nix/gpu-test.nix` exercises the real queue service across
+  a guest reboot. Flake checks inject a test driver, while
+  `nix run .#gpu-vm -- PCI_ADDRESS` needs a spare NVIDIA GPU already
+  bound to vfio-pci.
+- TODO.md's deployment notes describe the maintainer's hosts and what has
+  been verified on real hardware. Read them before touching a real
+  machine, and coordinate any real suspend, reboot or deployment with the
+  user.
