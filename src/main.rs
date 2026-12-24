@@ -225,10 +225,19 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         client::manage(args.collect(), false)?;
         return Ok(ExitCode::SUCCESS);
     }
-    if first != "queue-task" {
-        client::manage(env::args_os().skip(1).collect(), true)?;
-        return Ok(ExitCode::SUCCESS);
+    if first == "queue-task" {
+        return queue_task(args);
     }
+    client::manage(env::args_os().skip(1).collect(), true)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The drain's entry point for each job: `queue-task run NAME [--interval
+/// SECONDS] [--criu] -- COMMAND...` or `queue-task resume NAME`. It runs
+/// or restores the job under its checkpoint engine and supervises it.
+fn queue_task(
+    mut args: impl ExactSizeIterator<Item = OsString>,
+) -> Result<ExitCode, Box<dyn Error>> {
     let action = word(&mut args)?;
     let dir = job_dir(&word(&mut args)?)?;
     // The drain runs every job inside its sandbox, from the job's directory.

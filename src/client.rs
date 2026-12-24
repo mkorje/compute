@@ -54,110 +54,11 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     if action == "wait" {
         return wait(&args[1..], remote);
     }
-    let option = args
-        .get(1)
-        .filter(|a| action == "fetch" && (*a == "--clean" || *a == "--snapshot"));
-    let clean = option.is_some_and(|a| a == "--clean");
-    let skip = option.is_some() as usize;
-    if action == "fetch" && args.len() == 3 + skip {
-        let id = args[1 + skip].to_str().ok_or_else(|| usage(topic))?;
-        let snapshot = option.is_some_and(|a| a == "--snapshot");
-        transfer::fetch(remote.as_deref(), id, args[2 + skip].as_ref(), snapshot)?;
-        if clean {
-            // The fetched files are already synced, so a failed cleanup only warns.
-            let removed = match &remote {
-                Some(host) => on_scheduler(host, "clean")
-                    .arg(id)
-                    .stdout(Stdio::null())
-                    .status()?
-                    .success(),
-                None => remove(id).map_err(|e| eprintln!("compute: {e}")).is_ok(),
-            };
-            if !removed {
-                eprintln!("fetched {id}, but cleanup failed, run compute clean {id} later");
-            }
-        }
-        return Ok(());
+    if action == "fetch" {
+        return fetch(&args[1..], remote);
     }
     if action == "submit" {
-        let queue::Options {
-            mut job,
-            input,
-            nix,
-            host,
-            wake,
-            release,
-            fork,
-        } = queue::submit(&args[1..])?;
-        let target = host
-            .as_deref()
-            .unwrap_or("auto".as_ref())
-            .to_str()
-            .ok_or_else(|| usage(topic))?;
-        validate_name(target)?;
-        if target.starts_with('-') {
-            return Err("invalid worker".into());
-        }
-        let _root = if let Some((kind, spec)) = nix {
-            let (guard, environment) =
-                crate::nix::resolve(&kind, &spec, remote.as_deref(), &mut job.args)?;
-            job.environment = Some(environment);
-            Some(guard)
-        } else {
-            None
-        };
-        let data = job.encode();
-        let mut upload = input
-            .map(|path| transfer::stage(queue::SCHEDULER_ROOT, remote.as_deref(), path.as_ref()))
-            .transpose()?;
-        let Some(host) = remote else {
-            let id = if queue::scheduling() {
-                let mut origin = None;
-                if let Some(source) = &fork {
-                    upload = Some(crate::scheduler::fork_input(source)?);
-                    origin = Some(crate::scheduler::origin(&queue::root().join(source)));
-                }
-                crate::scheduler::hold(
-                    &data,
-                    upload.as_deref(),
-                    origin.as_deref(),
-                    target,
-                    wake,
-                    release,
-                )?
-            } else if fork.is_some() {
-                return Err("--input-from needs a scheduler".into());
-            } else {
-                queue::enqueue(&data, upload.as_deref())?
-            };
-            println!("{id}");
-            return Ok(());
-        };
-        let mut ssh = Command::new("ssh");
-        ssh.arg("-T").arg("--").arg(host).arg("compute");
-        ssh.arg("queue-hold")
-            .arg(target)
-            .arg(if wake { "1" } else { "0" })
-            // The scheduler clones a job's inputs in place of an upload.
-            .args(upload.or(fork))
-            .args(release.then_some("release"));
-        let mut ssh = ssh.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-        let mut stdin = ssh.stdin.take().unwrap();
-        let sent = stdin
-            .write_all(&(data.len() as u64).to_be_bytes())
-            .and_then(|_| stdin.write_all(&data));
-        drop(stdin);
-        let output = ssh.wait_with_output()?;
-        sent?;
-        if !output.status.success() {
-            return Err(format!(
-                "submission failed ({}), check status before retrying",
-                output.status
-            )
-            .into());
-        }
-        print!("{}", String::from_utf8_lossy(&output.stdout));
-        return Ok(());
+        return submit(&args[1..], remote);
     }
     // Worker-wide controls can name one worker instead of the whole fleet.
     let mut worker = None;
@@ -271,6 +172,115 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         }
         _ => Err(usage(topic).into()),
     }
+}
+
+fn fetch(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error>> {
+    let (option, rest) = match args {
+        [flag, rest @ ..] if flag == "--clean" || flag == "--snapshot" => (Some(flag), rest),
+        rest => (None, rest),
+    };
+    let [id, destination] = rest else {
+        return Err(usage("fetch").into());
+    };
+    let id = id.to_str().ok_or_else(|| usage("fetch"))?;
+    let snapshot = option.is_some_and(|a| a == "--snapshot");
+    transfer::fetch(remote.as_deref(), id, destination.as_ref(), snapshot)?;
+    if option.is_some_and(|a| a == "--clean") {
+        // The fetched files are already synced, so a failed cleanup only warns.
+        let removed = match &remote {
+            Some(host) => on_scheduler(host, "clean")
+                .arg(id)
+                .stdout(Stdio::null())
+                .status()?
+                .success(),
+            None => remove(id).map_err(|e| eprintln!("compute: {e}")).is_ok(),
+        };
+        if !removed {
+            eprintln!("fetched {id}, but cleanup failed, run compute clean {id} later");
+        }
+    }
+    Ok(())
+}
+
+fn submit(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error>> {
+    let queue::Options {
+        mut job,
+        input,
+        nix,
+        host,
+        wake,
+        release,
+        fork,
+    } = queue::submit(args)?;
+    let target = host
+        .as_deref()
+        .unwrap_or("auto".as_ref())
+        .to_str()
+        .ok_or_else(|| usage("submit"))?;
+    validate_name(target)?;
+    if target.starts_with('-') {
+        return Err("invalid worker".into());
+    }
+    let _root = if let Some((kind, spec)) = nix {
+        let (guard, environment) =
+            crate::nix::resolve(&kind, &spec, remote.as_deref(), &mut job.args)?;
+        job.environment = Some(environment);
+        Some(guard)
+    } else {
+        None
+    };
+    let data = job.encode();
+    let mut upload = input
+        .map(|path| transfer::stage(queue::SCHEDULER_ROOT, remote.as_deref(), path.as_ref()))
+        .transpose()?;
+    let Some(host) = remote else {
+        let id = if queue::scheduling() {
+            let mut origin = None;
+            if let Some(source) = &fork {
+                upload = Some(crate::scheduler::fork_input(source)?);
+                origin = Some(crate::scheduler::origin(&queue::root().join(source)));
+            }
+            crate::scheduler::hold(
+                &data,
+                upload.as_deref(),
+                origin.as_deref(),
+                target,
+                wake,
+                release,
+            )?
+        } else if fork.is_some() {
+            return Err("--input-from needs a scheduler".into());
+        } else {
+            queue::enqueue(&data, upload.as_deref())?
+        };
+        println!("{id}");
+        return Ok(());
+    };
+    let mut ssh = Command::new("ssh");
+    ssh.arg("-T").arg("--").arg(host).arg("compute");
+    ssh.arg("queue-hold")
+        .arg(target)
+        .arg(if wake { "1" } else { "0" })
+        // The scheduler clones a job's inputs in place of an upload.
+        .args(upload.or(fork))
+        .args(release.then_some("release"));
+    let mut ssh = ssh.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut stdin = ssh.stdin.take().unwrap();
+    let sent = stdin
+        .write_all(&(data.len() as u64).to_be_bytes())
+        .and_then(|_| stdin.write_all(&data));
+    drop(stdin);
+    let output = ssh.wait_with_output()?;
+    sent?;
+    if !output.status.success() {
+        return Err(format!(
+            "submission failed ({}), check status before retrying",
+            output.status
+        )
+        .into());
+    }
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    Ok(())
 }
 
 fn remove(id: &str) -> Result<(), Box<dyn Error>> {
