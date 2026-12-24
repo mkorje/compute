@@ -257,6 +257,7 @@ sibling dotfiles input.
   stopped, killed and restored the CUDA counter, which printed every step
   once. On 2026-12-24 it passed again through compute-keeper, its warden,
   the warden's CUDA helper and a time namespace, as did the pause arm.
+  Both passed again with the patched CRIU and the narrower job domain.
   Those runs used a transient unit with ProtectProc=invisible within one
   boot, not the worker service, so a GPU restore after a real reboot is
   untested.

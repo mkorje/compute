@@ -518,6 +518,7 @@ including when both roles share a filesystem.
   the CUDA helper and restores into a time namespace. On 2026-12-24 the
   arms passed in a transient unit after jobs regained write access to
   their own `/proc` entries, which libcuda needs to name its threads.
+  They passed again with the patched CRIU and the narrower job domain.
 - [ ] Run the actual worker service with its device restrictions through
   a real GPU reboot and restore. Check for lost or repeated output.
   Keep these results separate from simulated-driver VM coverage.

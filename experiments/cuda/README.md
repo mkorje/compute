@@ -120,6 +120,11 @@ with the command above. compute-keeper held the capabilities, and the
 warden in the job's Landlock domain ran the CUDA helper and the restore.
 The queue stopped the counter after 32 steps, and the restored job
 continued its clocks in a time namespace and printed all 100 steps once.
+Later that day all three arms passed again with compute's patched CRIU,
+which opens directories it only resolves paths from with `O_PATH`, and
+with the warden in the narrower domain that cannot write the job's
+records. The CRIU image was 175.2 MiB, and the compute arm again
+restored all 100 steps after a stop at 32.
 
 Integrating it found more constraints:
 
