@@ -40,6 +40,13 @@ use std::process::{Command, ExitCode};
 /// Internal commands that other compute processes run report only this.
 const INVALID: &str = "invalid arguments for an internal command";
 
+/// The next argument of an internal command, which is always UTF-8.
+fn word(args: &mut impl Iterator<Item = OsString>) -> Result<String, Box<dyn Error>> {
+    args.next()
+        .and_then(|arg| arg.into_string().ok())
+        .ok_or_else(|| INVALID.into())
+}
+
 fn validate_name(name: &str) -> Result<(), Box<dyn Error>> {
     if name.is_empty()
         || !name
@@ -120,8 +127,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     let mut args = words.into_iter();
     let first = args.next().unwrap_or_default();
     if first == "ssh-gate" {
-        let role = args.next().ok_or(INVALID)?;
-        gate::serve(role.to_str().ok_or(INVALID)?)?;
+        gate::serve(&word(&mut args)?)?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "checkpoint-active" {
@@ -150,8 +156,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         queue::enter_scheduler();
     }
     if first == "scheduler-space" || first == "queue-space" {
-        let target = args.next().ok_or(INVALID)?;
-        println!("{}", storage::probe(target.to_str().ok_or(INVALID)?)?);
+        println!("{}", storage::probe(&word(&mut args)?)?);
         return Ok(ExitCode::SUCCESS);
     }
     if first == "dispatch" {
@@ -159,22 +164,22 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-hold" {
-        let target = args.next().ok_or(INVALID)?;
-        let wake = args.next().ok_or(INVALID)?;
-        let token = args.next();
+        let target = word(&mut args)?;
+        let wake = word(&mut args)?;
         let mut origin = None;
-        let token = match token
-            .as_deref()
-            .map(|s| s.to_str().ok_or(INVALID))
-            .transpose()?
-        {
-            // A job ID asks for a copy of that job's original inputs.
-            Some(source) if queue::is_id(source) => {
-                let token = scheduler::fork_input(source)?;
-                origin = Some(scheduler::origin(&queue::root().join(source)));
-                Some(token)
+        let token = match args.next() {
+            None => None,
+            Some(arg) => {
+                let token = arg.into_string().map_err(|_| INVALID)?;
+                // A job ID asks for a copy of that job's original inputs.
+                if queue::is_id(&token) {
+                    let copy = scheduler::fork_input(&token)?;
+                    origin = Some(scheduler::origin(&queue::root().join(&token)));
+                    Some(copy)
+                } else {
+                    Some(token)
+                }
             }
-            other => other.map(str::to_owned),
         };
         let release = args.next().is_some_and(|arg| arg == "release");
         println!(
@@ -183,7 +188,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 &queue::payload()?,
                 token.as_deref(),
                 origin.as_deref(),
-                target.to_str().ok_or(INVALID)?,
+                &target,
                 wake == "1",
                 release,
             )?
@@ -194,41 +199,26 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         first.to_str(),
         Some("queue-deliver" | "queue-poll" | "queue-withdraw" | "queue-ack")
     ) {
-        let id = args.next().ok_or(INVALID)?;
-        let key = args.next().ok_or(INVALID)?;
-        let host = args.next();
-        scheduler::worker(
-            first.to_str().unwrap(),
-            id.to_str().ok_or(INVALID)?,
-            key.to_str().ok_or(INVALID)?,
-            host.as_deref()
-                .map(|h| h.to_str().ok_or(INVALID))
-                .transpose()?,
-        )?;
+        let (id, key) = (word(&mut args)?, word(&mut args)?);
+        let host = args
+            .next()
+            .map(|host| host.into_string().map_err(|_| INVALID))
+            .transpose()?;
+        scheduler::worker(first.to_str().unwrap(), &id, &key, host.as_deref())?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-reuse" || first == "queue-keep" {
-        let origin = args.next().ok_or(INVALID)?;
-        let key = args.next().ok_or(INVALID)?;
-        let (origin, key) = (
-            origin.to_str().ok_or(INVALID)?,
-            key.to_str().ok_or(INVALID)?,
-        );
+        let (origin, key) = (word(&mut args)?, word(&mut args)?);
         if first == "queue-reuse" {
-            transfer::reuse(origin, key)?;
+            transfer::reuse(&origin, &key)?;
         } else {
-            transfer::keep(origin, key)?;
+            transfer::keep(&origin, &key)?;
         }
         return Ok(ExitCode::SUCCESS);
     }
     if first == "worker-control" {
-        let id = args.next().ok_or(INVALID)?;
-        let key = args.next().ok_or(INVALID)?;
-        scheduler::control(
-            id.to_str().ok_or(INVALID)?,
-            key.to_str().ok_or(INVALID)?,
-            args.collect(),
-        )?;
+        let (id, key) = (word(&mut args)?, word(&mut args)?);
+        scheduler::control(&id, &key, args.collect())?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "scheduler" || first == "worker" {
@@ -239,9 +229,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         client::manage(env::args_os().skip(1).collect(), true)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let action = args.next().ok_or(INVALID)?;
-    let name = args.next().ok_or(INVALID)?;
-    let dir = job_dir(name.to_str().ok_or(INVALID)?)?;
+    let action = word(&mut args)?;
+    let dir = job_dir(&word(&mut args)?)?;
     // The drain runs every job inside its sandbox, from the job's directory.
     let root = dir
         .ancestors()
@@ -261,17 +250,12 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     // Some(job) launches with CRIU, and Some(None) resumes with CRIU.
     let mut criu_job = None;
     let open_snapshots = || snapshot::Snapshots::open(&dir, root.join("work"));
-    match action.to_str() {
-        Some("run") => {
+    match action.as_str() {
+        "run" => {
             let mut separator = args.next().ok_or(INVALID)?;
             let mut interval = NonZeroU32::new(3600).unwrap();
             if separator == "--interval" {
-                interval = args
-                    .next()
-                    .ok_or(INVALID)?
-                    .to_str()
-                    .ok_or(INVALID)?
-                    .parse()?;
+                interval = word(&mut args)?.parse()?;
                 separator = args.next().ok_or(INVALID)?;
             }
             let criu = separator == "--criu";
@@ -335,7 +319,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                     .args(job);
             }
         }
-        Some("resume") if args.len() == 0 => {
+        "resume" if args.len() == 0 => {
             lock = File::open(&dir)?;
             lock.try_lock()?;
             if dir.join("finished").exists() {
