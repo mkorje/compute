@@ -389,12 +389,17 @@ pkgs.testers.runNixOSTest {
         worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {queue}/{kept}/log", timeout=90)
         damaged = worker.succeed(f"readlink {ktask}/current").strip()
         worker.succeed(f"${python} ${damage} $(ls -S {ktask}/current/pages-*.img | head -1)")
+        # Each generation records its host, and a restore says what changed since.
+        worker.succeed(f"grep -qx \"kernel $(uname -r)\" {ktask}/current/host")
+        previous = worker.succeed(f"ls {ktask}/images | grep -x '[0-9]*' | sort -n | head -1").strip()
+        worker.succeed(f"sed -i 's/^kernel .*/kernel 0.0.0/' {ktask}/images/{previous}/host")
         as_tester(f"compute worker resume {kept}")
         worker.wait_until_succeeds(
             f"grep -q 'restored the job from its last CRIU checkpoint' {queue}/{kept}/log", timeout=60
         )
         report = worker.succeed(f"cat {queue}/{kept}/log")
         t.assertIn(f"generation {damaged.removeprefix('images/')} is damaged", report)
+        t.assertIn("written under kernel 0.0.0", report)
         worker.succeed(f"test ! -e {ktask}/{damaged}")
         worker.succeed(f"touch {queue}/{kept}/work/stop")
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{kept}/result", timeout=60)

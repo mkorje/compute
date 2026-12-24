@@ -780,6 +780,9 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
     }
     let pids: Vec<_> = suspended.iter().map(u32::to_string).collect();
     fs::write(partial.join("cuda"), pids.join("\n"))?;
+    if let Err(err) = crate::compat::record(&partial) {
+        eprintln!("compute: cannot record where the checkpoint was written: {err}");
+    }
     // Without checksums the generation is still usable, but unverified.
     if let Err(err) = record_checksums(&partial) {
         eprintln!("compute: cannot record the checkpoint's checksums: {err}");

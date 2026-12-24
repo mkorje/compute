@@ -260,6 +260,24 @@ pub fn sync_images(dir: &Path, images: &[PathBuf]) -> io::Result<()> {
     sync_dir(dir)
 }
 
+/// Record the host in the newest complete generation in DIR, unless it was
+/// RECORDED already.
+fn record_host(dir: &Path, recorded: &mut Option<u32>) -> io::Result<()> {
+    for (number, generation) in generations(dir)?.into_iter().rev() {
+        if Some(number) == *recorded {
+            return Ok(());
+        }
+        if complete(&generation)? {
+            if !generation.join(crate::compat::RECORD).exists() {
+                crate::compat::record(&generation)?;
+            }
+            *recorded = Some(number);
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 /// Once a newer checkpoint is complete, make it durable and remove the
 /// generations before it, including any images of exited processes, but
 /// keep the last complete one to fall back on if the newest is damaged.
@@ -465,6 +483,9 @@ impl Snapshots {
             let name = image.file_name().ok_or(io::ErrorKind::InvalidInput)?;
             fs::hard_link(image, slot.join(name))?;
         }
+        if let Err(err) = crate::compat::record(&slot) {
+            eprintln!("compute: cannot record where the checkpoint was written: {err}");
+        }
         if let Err(err) = clone_tree(work, &slot.join("work"), true).and_then(|_| sync_tree(&slot))
         {
             let _ = crate::btrfs::remove(&slot);
@@ -562,6 +583,8 @@ pub fn run(
     let mut child = command.spawn()?;
     let mut several = false;
     let mut retiring = true;
+    let mut recording = snapshots.is_none();
+    let mut recorded = None;
     let mut partial = None;
     // Hooks waiting for their checkpoint's pair, with the job stopped.
     let mut asking = Vec::new();
@@ -604,6 +627,11 @@ pub fn run(
                     }
                 }
             }
+        }
+        // A paired job's pairs record their host as they are saved.
+        if recording && let Err(error) = record_host(dir, &mut recorded) {
+            eprintln!("compute: cannot record where the checkpoint was written: {error}");
+            recording = false;
         }
         if retiring && let Err(error) = retire(dir) {
             // Older images only cost space, so say so once.

@@ -76,7 +76,9 @@ practical and ordinary commands such as `compute status` over SSH.
   removes newer and partial sets before a restore and retires all but the
   last two whole sets once a newer one is durable. Paired jobs keep the
   pair before as previous, and CRIU jobs the generation before, with BLAKE2
-  checksums that src/criu.rs checks before a restore. Jobs started under an older hook still write
+  checksums that src/criu.rs checks before a restore. src/compat.rs records
+  the host in each checkpoint and notes in the job log what differs at a
+  restore. It only explains, and never refuses a restore. Jobs started under an older hook still write
   every image into the job's directory, where several images mean an
   unrestorable checkpoint. DMTCP syncs compressed images, but compute must
   sync its own job metadata before launch. DMTCP ends a job whose image it

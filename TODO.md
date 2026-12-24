@@ -30,7 +30,7 @@ Checked items track implementation. Hardware validation is tracked separately.
 | 2 | Return a worker that compute woke to sleep, unless someone used it | §6 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
 | 4 | Avoid the second input transfer when a job runs on the submitting host | §5 |
-| 5 | Keep several checkpoint generations and verify them | §7 |
+| 5 | Fall back to an older checkpoint when an intact image fails to restore | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
 between them. The scheduler withdraws unstarted jobs and the worker now
@@ -324,9 +324,12 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [ ] Let users select an older generation to restore from.
 - [ ] Fall back when an intact image fails to restore, not only when its
   check fails.
-- [ ] Verify integrity and record kernel, driver and environment compatibility.
-  gzip's checksum now covers DMTCP's images, and CRIU's images carry BLAKE2
-  checksums written with them.
+- [x] Verify integrity and record kernel, driver and environment compatibility.
+  gzip's checksum covers DMTCP's images, and CRIU's images carry BLAKE2
+  checksums written with them. Each checkpoint records the kernel, NVIDIA
+  driver, CPU features and compute build, whose store path also names its
+  DMTCP and CRIU. A restore notes what changed in the job log. The VM tests
+  check a changed kernel.
 - [ ] Adapt intervals to cost and potential lost work.
 - [ ] Explore incremental images and CRIU compression (§8.1 phase 6).
 - [x] Pair DMTCP images with optional working-tree reflinks.

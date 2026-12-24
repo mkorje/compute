@@ -941,7 +941,11 @@ pointer is durable. Before a restore the worker checks the newest images:
 gzip's checksum covers DMTCP's compressed images, and CRIU's carry BLAKE2
 checksums recorded when they were written. If they are damaged, the job
 resumes from the checkpoint before, with its files, and the job log says
-so. On recovery it restores the paired files before resuming the process. The displaced tree
+so. Each checkpoint also records the kernel, NVIDIA driver, CPU features
+and compute build that wrote it. A restore notes in the job log whatever
+differs, such as a kernel updated since, or CPU features the job may have
+used and this CPU lacks. On recovery it restores the paired files before
+resuming the process. The displaced tree
 is retained in `compute/jobs/task/interrupted` inside the job directory
 until the next restore. Allow space for the images and changed file data.
 

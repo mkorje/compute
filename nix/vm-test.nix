@@ -499,9 +499,14 @@ pkgs.testers.runNixOSTest {
         as_tester(f"compute worker pause {kept}")
         worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {queue}/{kept}/log", timeout=90)
         worker.succeed(f"${python} ${damage} {ktask}/current/*.dmtcp")
+        # Each pair records its host, and a restore says what changed since.
+        worker.succeed(f"grep -qx \"kernel $(uname -r)\" {ktask}/current/host")
+        worker.succeed(f"sed -i 's/^kernel .*/kernel 0.0.0/' {ktask}/previous/host")
         as_tester(f"compute worker resume {kept}")
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{kept}/result", timeout=120)
-        t.assertIn("so the job resumes from the one before it", worker.succeed(f"cat {queue}/{kept}/log"))
+        report = worker.succeed(f"cat {queue}/{kept}/log")
+        t.assertIn("so the job resumes from the one before it", report)
+        t.assertIn(f"written under kernel 0.0.0, and this host has {worker.succeed('uname -r').strip()}", report)
         # The pair before rolls the job's files back with it.
         counted = worker.succeed(f"cat {queue}/{kept}/work/count").split()
         t.assertEqual(counted, [str(i) for i in range(40)])

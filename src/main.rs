@@ -5,6 +5,7 @@ mod btrfs;
 mod caps;
 mod client;
 mod clock;
+mod compat;
 mod criu;
 mod gate;
 mod jobs;
@@ -326,6 +327,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             if dir.join("criu").exists() {
                 // Choose the images first, since the working tree pairs with them.
                 criu::choose(&dir)?;
+                compat::compare(&dir.join("current"));
                 if dir.join("paired").exists() {
                     snapshot::restore_work(&dir, &root.join("work"))?;
                 }
@@ -355,6 +357,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 } else {
                     snapshot::restore_point(&dir)?
                 };
+                if let Some(checkpoint) = images[0].parent() {
+                    compat::compare(checkpoint);
+                }
                 // Discard what other checkpoints and a failed dump left, so
                 // that the drain cannot mistake a later failure of the job
                 // itself for another.
