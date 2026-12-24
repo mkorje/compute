@@ -389,13 +389,23 @@ impl Submission {
     }
 }
 
+/// The most a submission may hold, far more than a command line can.
+const MAX_PAYLOAD: u64 = 16 << 20;
+
 pub fn payload() -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut input = io::stdin().lock();
+    read_payload(io::stdin().lock())
+}
+
+fn read_payload(mut input: impl Read) -> Result<Vec<u8>> {
     let mut header = [0; 8];
     input.read_exact(&mut header)?;
-    input.read_to_end(&mut data)?;
-    if data.len() as u64 != u64::from_be_bytes(header) {
+    let length = u64::from_be_bytes(header);
+    if length > MAX_PAYLOAD {
+        return Err("submission too large".into());
+    }
+    let mut data = Vec::new();
+    input.take(length + 1).read_to_end(&mut data)?;
+    if data.len() as u64 != length {
         return Err("truncated submission".into());
     }
     Ok(data)
@@ -2618,6 +2628,15 @@ mod tests {
         }
         assert!(submission(&["--no-checkpoint", "--preflight", "1m", "--", "true"]).is_err());
         assert!(submission(&["--no-checkpoint", "--no-preflight", "--", "true"]).is_ok());
+    }
+
+    #[test]
+    fn a_submission_is_its_announced_length_and_bounded() {
+        let framed = |length: u64, body: &[u8]| [&length.to_be_bytes()[..], body].concat();
+        assert_eq!(read_payload(&framed(3, b"abc")[..]).unwrap(), b"abc");
+        assert!(read_payload(&framed(4, b"abc")[..]).is_err());
+        assert!(read_payload(&framed(2, b"abc")[..]).is_err());
+        assert!(read_payload(&framed(MAX_PAYLOAD + 1, b"")[..]).is_err());
     }
 
     #[test]
