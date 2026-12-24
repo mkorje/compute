@@ -1,11 +1,23 @@
 //! Prefer native snapshots where supported. Keep supporting old, ordinary work directories.
 use std::{
+    ffi::{CStr, CString, OsStr, c_char, c_int},
     fs::{self, File},
     io,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
     path::Path,
     process::Command,
 };
+
+unsafe extern "C" {
+    fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    fn unlinkat(dir: c_int, path: *const c_char, flags: c_int) -> c_int;
+}
+
+const AT_REMOVEDIR: c_int = 0x200;
+const O_CLOEXEC: c_int = 0o2_000_000;
 
 fn run(cmd: &mut Command) -> io::Result<()> {
     let out = cmd.output()?;
@@ -72,33 +84,100 @@ pub fn snapshot(source: &Path, target: &Path, readonly: bool) -> io::Result<()> 
     run(inherit(&mut cmd).arg(source).arg(target))
 }
 
-// Called only for inactive trees under the job lock or private snapshot
-// slots. Never descend into a symlink or try to unlink read-only contents.
-pub fn remove(path: &Path) -> io::Result<()> {
-    if path.is_symlink() {
-        return fs::remove_file(path);
+/// Where a helper finds the open directory DIR: a child process changes
+/// into this between fork and exec, while it still shares the descriptor.
+fn inside(dir: &File) -> String {
+    format!("/proc/self/fd/{}", dir.as_raw_fd())
+}
+
+fn unlink_at(dir: &File, name: &CStr, flags: c_int) -> io::Result<()> {
+    // SAFETY: DIR is open and NAME is a C string.
+    if unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } < 0 {
+        return Err(io::Error::last_os_error());
     }
-    if native(path)? {
-        // With user_subvol_rm_allowed, deletion still requires write access
-        // on the retired subvolume. Never change the published snapshot.
-        if run(subvolume().arg("delete").arg(path)).is_err() {
-            run(btrfs()
-                .args(["property", "set", "-ts"])
-                .arg(path)
-                .args(["ro", "false"]))?;
-            run(subvolume().arg("delete").arg(path))?;
-        }
+    Ok(())
+}
+
+// Open the directory NAME in DIR, failing if it is anything else, such as
+// a symlink that replaced it.
+fn open_dir_at(dir: &File, name: &CStr) -> io::Result<File> {
+    use crate::queue::{O_NOFOLLOW, O_NONBLOCK};
+    // SAFETY: DIR is open, NAME is a C string, and these flags take no mode.
+    let fd = unsafe {
+        openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor that nothing else owns.
+    let opened = unsafe { File::from_raw_fd(fd) };
+    if !opened.metadata()?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} changed while it was being removed",
+            name.to_string_lossy()
+        )));
+    }
+    Ok(opened)
+}
+
+/// Remove PATH and everything below it. A running job can replace any
+/// directory in its own tree with a symlink at any moment, so after PATH's
+/// parent, every step works relative to a directory already open, and
+/// nothing below PATH is ever followed or opened except as a directory.
+pub fn remove(path: &Path) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other(format!("cannot remove {}", path.display())))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    remove_at(&File::open(parent)?, name)
+}
+
+fn remove_at(parent: &File, name: &OsStr) -> io::Result<()> {
+    let name = CString::new(name.as_bytes())?;
+    // Files, symlinks and FIFOs go without being opened.
+    match unlink_at(parent, &name, 0) {
+        Err(err) if err.kind() == io::ErrorKind::IsADirectory => {}
+        other => return other,
+    }
+    let dir = open_dir_at(parent, &name)?;
+    if native_dir(&dir)? {
+        return destroy(parent, &name, dir);
+    }
+    for entry in fs::read_dir(inside(&dir))? {
+        remove_at(&dir, &entry?.file_name())?;
+    }
+    unlink_at(parent, &name, AT_REMOVEDIR)
+}
+
+// Delete the subvolume NAME in PARENT, open as SUBVOLUME_DIR. Deletion
+// goes by name within PARENT, and the kernel refuses anything there but a
+// subvolume.
+fn destroy(parent: &File, name: &CStr, subvolume_dir: File) -> io::Result<()> {
+    // A leading "./" keeps a name that starts with "-" from being an option.
+    let relative = Path::new(".").join(OsStr::from_bytes(name.to_bytes()));
+    let delete = || {
+        run(subvolume()
+            .current_dir(inside(parent))
+            .arg("delete")
+            .arg(&relative))
+    };
+    if delete().is_ok() {
         return Ok(());
     }
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            remove(&entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    fs::remove_dir(path)
+    // With user_subvol_rm_allowed, deletion still requires write access on
+    // the retired subvolume. Callers never remove a published snapshot.
+    run(btrfs()
+        .current_dir(inside(&subvolume_dir))
+        .args(["property", "set", "-ts", ".", "ro", "false"]))?;
+    drop(subvolume_dir);
+    delete()
 }
 
 // Check the exact mount before creating anything we may be unable to remove.
@@ -204,7 +283,7 @@ pub fn native_dir(source: &File) -> io::Result<bool> {
         return Ok(false);
     }
     let mut stat = Command::new("stat");
-    stat.current_dir(format!("/proc/self/fd/{}", source.as_raw_fd()))
+    stat.current_dir(inside(source))
         .args(["-f", "-c", "%T", "."]);
     Ok(stat.output()?.stdout.trim_ascii() == b"btrfs")
 }
@@ -215,18 +294,69 @@ pub fn native_dir(source: &File) -> io::Result<bool> {
 /// copied file by file, so hold the job still first.
 pub fn freeze(source: &File, target: &Path) -> io::Result<()> {
     // Each helper starts inside the directory through its inherited handle.
-    let inside = format!("/proc/self/fd/{}", source.as_raw_fd());
     if native_dir(source)? {
         let mut cmd = subvolume();
-        cmd.current_dir(&inside).args(["snapshot", "-r"]);
+        cmd.current_dir(inside(source)).args(["snapshot", "-r"]);
         return run(inherit(&mut cmd).arg(".").arg(target));
     }
-    copy_tree_in(Some(&inside), Path::new("./."), target)
+    copy_tree_in(Some(&inside(source)), Path::new("./."), target)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("compute-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn removal_never_follows_or_opens_what_a_job_planted() {
+        let root = scratch("remove");
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("record"), "kept").unwrap();
+        let tree = root.join("tree");
+        fs::create_dir_all(tree.join("a/b")).unwrap();
+        fs::write(tree.join("a/b/file"), "x").unwrap();
+        symlink(&outside, tree.join("a/link")).unwrap();
+        symlink(outside.join("record"), tree.join("a/b/record")).unwrap();
+        let fifo = tree.join("a/fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // A symlink given as the tree itself goes, not what it names.
+        symlink(&outside, root.join("named")).unwrap();
+        remove(&root.join("named")).unwrap();
+        remove(&tree).unwrap();
+        let kept = fs::read_to_string(outside.join("record"));
+        let gone = tree.symlink_metadata().is_err();
+        remove(&root).unwrap();
+        assert_eq!(kept.unwrap(), "kept");
+        assert!(gone);
+    }
+
+    #[test]
+    fn a_directory_swapped_for_a_symlink_is_not_entered() {
+        let root = scratch("swapped");
+        fs::create_dir(root.join("outside")).unwrap();
+        fs::write(root.join("outside/record"), "kept").unwrap();
+        // As if a job replaced the directory after removal found it.
+        symlink("outside", root.join("generation")).unwrap();
+        let parent = File::open(&root).unwrap();
+        let entered = open_dir_at(&parent, c"generation");
+        let kept = fs::read_to_string(root.join("outside/record"));
+        remove(&root).unwrap();
+        assert!(entered.is_err());
+        assert_eq!(kept.unwrap(), "kept");
+    }
     #[test]
     fn clone_preserves_source() {
         let root = std::env::temp_dir().join(format!("compute-copy-{}", std::process::id()));

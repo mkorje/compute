@@ -570,12 +570,14 @@ Keep old queues recoverable and leave quota provisioning explicit.
 - [x] 7. Collect running results from a stable read-only snapshot and clean up after failed transfers. `compute fetch --snapshot` copies a running job's tree through a handle that cannot follow a planted symlink. Native workers snapshot atomically, and other workers freeze the job's cgroup while they copy. Failed fetches and local uploads remove partial trees. Cargo tests cover the copy backend and the symlink. The Btrfs VM covers native snapshots and the SSH VM the scheduler path and a frozen copy.
 - [x] 8. Fork jobs from shared inputs with independent writable workspaces and scheduler IDs. `compute submit --input-from ID` clones a held, running or finished job's original inputs on the scheduler. The SSH VM covers forks before and after the source's collection.
 - [x] 9. Share inputs among jobs on the same worker, so that forks placed together transfer their inputs once. Array elements, forks and retries record their inputs' origin. A worker keeps the first copy it receives until an hour after its last use, or until space runs short, and stages later jobs from it. Older workers refuse the request and receive every copy. The SSH VM covers an array, a fork and a removed copy.
-- [ ] 10. Remove trees relative to directory descriptors. `btrfs::remove`
-  checks that a path is not a symlink, then reads it by path, so a running
-  job that swaps a directory for a link in between could steer the
-  removal of its own old checkpoints to other files in its directory. Its
-  recursion also handles read-only native subvolumes, which
-  `std::fs::remove_dir_all` cannot remove.
+- [x] 10. Remove trees relative to directory descriptors. `btrfs::remove`
+  checked that a path was not a symlink, then read it by path, so a
+  running job that swapped a directory for a link in between could steer
+  the removal of its own old checkpoints to other files in its directory.
+  It now unlinks each name within its parent's open descriptor, opens only
+  directories, without following links, and deletes native subvolumes by
+  name within their parent. Cargo tests cover planted links, a FIFO and a
+  swapped directory, and the Btrfs VM covers native subvolumes.
 
 ## Deployment notes
 

@@ -45,7 +45,8 @@ practical and ordinary commands such as `compute status` over SSH.
   subreaper so that they reach daemonized processes such as DMTCP's
   coordinator. The drain collects orphans that exit while the job runs,
   such as DMTCP's image compressors. Jobs can plant symlinks in their own directory, so open
-  job files with open_job_file and replace them with publish. sshd reads
+  job files with open_job_file, replace them with publish and remove
+  trees with btrfs::remove, which works relative to open directories. sshd reads
   only the module's keys for the dedicated accounts. Preflight stops each
   checkpointed job once, early, to test a restore through the pause path,
   and blames a failure soon after that restore on the checkpoint. Its
