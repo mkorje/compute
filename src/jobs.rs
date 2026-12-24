@@ -22,6 +22,9 @@ pub struct Metadata {
     pub limit: u64,
     pub retries: u32,
     pub priority: String,
+    /// Seconds before a test of the job's restore, zero for none, or the
+    /// default if unset.
+    pub preflight: Option<u64>,
 }
 
 pub fn seconds(s: &str) -> Result<u64> {
@@ -64,6 +67,8 @@ impl Metadata {
             "description" => self.description = val.into(),
             "time-limit" => self.limit = seconds(val)?,
             "retries" => self.retries = val.parse()?,
+            "preflight" if val == "0" => self.preflight = Some(0),
+            "preflight" => self.preflight = Some(seconds(val)?),
             "priority" if matches!(val, "high" | "normal" | "low") => self.priority = val.into(),
             _ => return Err("invalid job option or priority".into()),
         }
@@ -101,6 +106,11 @@ impl Metadata {
         }
         if self.retries > 0 {
             out.push_str(&format!(" retries={}", self.retries));
+        }
+        // Workers from before preflights reject the field, so send it only
+        // when set.
+        if let Some(seconds) = self.preflight {
+            out.push_str(&format!(" preflight={seconds}"));
         }
         out
     }
@@ -578,6 +588,16 @@ pub fn inspect(id: &str, json: bool) -> Result<()> {
         ),
         ("checkpoint_bytes", bytes.to_string()),
         ("output_bytes", size(&d.join("work")).to_string()),
+        (
+            "preflight",
+            quote(&match (job.interval, meta.preflight) {
+                (0, _) => "none".into(),
+                (_, Some(0)) => "off".into(),
+                _ => Some(read(&d, queue::PREFLIGHT))
+                    .filter(|state| !state.is_empty())
+                    .unwrap_or_else(|| "pending".into()),
+            }),
+        ),
         ("time_limit_s", meta.limit.to_string()),
         ("retry_limit", meta.retries.to_string()),
     ];

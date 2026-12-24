@@ -239,6 +239,12 @@ CAP_SYS_ADMIN and CAP_SYS_TIME to create one without. Wall-clock time
 follows the host. Images from before clocks were recorded restore with the
 host's clocks, so a sleep that the job was in can last until the host's
 uptime passes the job's old one.
+Ten minutes into a checkpointed job, the worker takes a checkpoint, stops
+the job and restores it, as a stop or reboot would. A job that fails soon
+after this test restore fails with `failed (restore preflight, ...)` and a
+note in its log, rather than at a stop days later. Any earlier restore that
+the job survives counts as the test. `--preflight DURATION` runs the test
+sooner or later, and `--no-preflight` skips it.
 `--no-checkpoint` runs without DMTCP and marks interrupted commands instead
 of replaying them. If SSH disconnects before an ID comes back, check status
 before resubmitting. Keep completed directories or configure retention below.
@@ -532,6 +538,7 @@ the JSON form also has these fields:
 | `submitted_at`, `started_at`, `finished_at` | Unix times in seconds, or null |
 | `start_error` | Why compute last failed to start the job, or null |
 | `progress` | The last line the job reported, or null |
+| `preflight` | Whether a restore from the job's checkpoint has worked: `pending`, `testing`, `passed` or `failed`, why it could not be tested, `off`, or `none` without checkpoints |
 
 A job can report progress by writing lines to the file named in
 `$COMPUTE_PROGRESS`, for example `echo "37 of 120" > "$COMPUTE_PROGRESS"`.

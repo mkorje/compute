@@ -43,7 +43,10 @@ practical and ordinary commands such as `compute status` over SSH.
   coordinator. The drain collects orphans that exit while the job runs,
   such as DMTCP's image compressors. Jobs can plant symlinks in their own directory, so open
   job files with open_job_file and replace them with publish. sshd reads
-  only the module's keys for the dedicated accounts.
+  only the module's keys for the dedicated accounts. Preflight stops each
+  checkpointed job once, early, to test a restore through the pause path,
+  and blames a failure soon after that restore on the checkpoint. Its
+  submission field is sent only when set, since older workers reject it.
 - src/landlock.rs confines each queued job's writes to its work, home and
   progress file, the runtime directory, temporary directories and /dev,
   and scopes its signals and abstract sockets. The drain enters the

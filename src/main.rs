@@ -41,6 +41,7 @@ const HELP: &str = "Usage:
     [--devshell FLAKE | --package INSTALLABLE | --flake INSTALLABLE]
     [--array FIRST-LAST] [--after ID|NAME] [--after-all ID|NAME]
     [--name TEXT] [--description TEXT] [--time-limit 2h] [--retries N] [--priority high|normal|low]
+    [--preflight 10m|--no-preflight]
   compute nodes
   compute status [ID]
   compute checkpoint|retry|pause|resume|cancel ID

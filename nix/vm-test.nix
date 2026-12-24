@@ -43,6 +43,18 @@ let
     sys.exit("no dump started")
   '';
   # Reports what a queued job can reach outside its own directory.
+  # Counts for a while, and fails once its home holds a file named fail.
+  # Its home survives restores, unlike its working tree.
+  counter = pkgs.writeText "counter.py" ''
+    import os, sys, time
+    fail = os.path.join(os.environ["HOME"], "fail")
+    for i in range(40):
+        if os.path.exists(fail):
+            sys.exit("told to fail")
+        with open("count", "a") as out:
+            print(i, file=out)
+        time.sleep(0.5)
+  '';
   probe = pkgs.writeText "probe.py" ''
     import os, socket, sys
     print("interfaces", *sorted(name for _, name in socket.if_nameindex()))
@@ -448,5 +460,24 @@ pkgs.testers.runNixOSTest {
         as_tester("compute worker resume")
         worker.wait_until_fails("systemctl is-active compute-queue.service", timeout=30)
         worker.fail("pgrep -u tester -f 'sleep 600'")
+
+    with subtest("an early restore test passes, or fails a job that cannot survive one"):
+        tested = "stopped after a checkpoint to test a restore"
+        survivor = as_tester("compute worker submit --preflight 3s -- ${python} ${counter}").strip()
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{survivor}/result", timeout=120)
+        report = worker.succeed(f"cat {queue}/{survivor}/log")
+        t.assertIn(tested, report)
+        t.assertIn("the job survived a restore from its checkpoint", report)
+        t.assertIn('"preflight":"passed"', as_tester(f"compute worker inspect {survivor} --json"))
+        # The test restore neither loses nor repeats any of the job's work.
+        counted = worker.succeed(f"cat {queue}/{survivor}/work/count").split()
+        t.assertEqual(counted, [str(i) for i in range(40)])
+        broken = as_tester("compute worker submit --preflight 3s -- ${python} ${counter}").strip()
+        worker.wait_until_succeeds(f"grep -q '{tested}' {queue}/{broken}/log", timeout=60)
+        worker.succeed(f"touch {queue}/{broken}/home/fail")
+        worker.wait_until_succeeds(f"test -e {queue}/{broken}/result", timeout=60)
+        t.assertIn("failed (restore preflight", worker.succeed(f"cat {queue}/{broken}/result"))
+        t.assertIn("would not survive a stop or reboot", worker.succeed(f"cat {queue}/{broken}/log"))
+        t.assertIn('"preflight":"failed"', as_tester(f"compute worker inspect {broken} --json"))
   '';
 }

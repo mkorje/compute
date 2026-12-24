@@ -30,7 +30,7 @@ Checked items track implementation. Hardware validation is tracked separately.
 | 2 | Return a worker that compute woke to sleep, unless someone used it | §6 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
 | 4 | Avoid the second input transfer when a job runs on the submitting host | §5 |
-| 5 | Preflight checkpoints and keep several generations | §7 |
+| 5 | Keep several checkpoint generations and verify them | §7 |
 
 Real-host steps need someone at the machines, so code work can continue
 between them. The scheduler withdraws unstarted jobs and the worker now
@@ -308,7 +308,13 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 
 ## 7. Checkpointing and recovery · medium–high
 
-- [ ] Preflight an early checkpoint and restore before committing days of work.
+- [x] Preflight an early checkpoint and restore before committing days of work.
+  Ten minutes into a checkpointed job, or after `--preflight DURATION`, the
+  drain takes a checkpoint, stops the job and restores it through the usual
+  path. A job that fails within ten seconds of that restore, plus the time
+  to read its image, fails with a preflight result. Any restore it survives
+  counts. The VM tests cover a passing and a failing DMTCP job and a
+  passing CRIU job.
 - [ ] Check executable compatibility beyond the current CPU/GPU choice in `--checkpoint auto` and offer `--require-checkpoint`.
 - [ ] Retain multiple selectable generations and fall back on corruption.
 - [ ] Verify integrity and record kernel, driver and environment compatibility.

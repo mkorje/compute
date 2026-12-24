@@ -200,6 +200,7 @@ pub fn decode(data: &[u8]) -> Result<Submission> {
                         | "retries"
                         | "priority"
                         | "time-limit"
+                        | "preflight"
                 ) {
                     meta.decode(key, value)?;
                 } else {
@@ -262,7 +263,7 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
         match flag {
             "--" => break,
             "--after" | "--after-all" | "--array" | "--name" | "--description" | "--priority"
-            | "--retries" | "--time-limit" => job
+            | "--retries" | "--time-limit" | "--preflight" => job
                 .meta
                 .set(&flag[2..], value()?.to_str().ok_or(crate::HELP)?)?,
             "--criu" => job.criu = true,
@@ -282,6 +283,7 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
             "--release-input" => release = true,
             "--host" if host.is_none() => host = Some(value()?.clone()),
             "--no-checkpoint" => job.interval = 0,
+            "--no-preflight" => job.meta.preflight = Some(0),
             "--checkpoint" if value()? == "auto" => {}
             "--interval" => {
                 job.interval = value()?
@@ -301,6 +303,9 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
     }
     if release && input.is_none() && fork.is_none() {
         return Err("--release-input needs --input or --input-from".into());
+    }
+    if job.interval == 0 && job.meta.preflight.is_some_and(|s| s > 0) {
+        return Err("--preflight tests a restore, so it needs checkpoints".into());
     }
     job.criu |= job.request.gpu && job.interval != 0;
     job.args = args.cloned().collect();
@@ -1097,6 +1102,95 @@ struct Launch {
     gpu: bool,
     limit: u64,
     restoring: bool,
+    preflight: Option<Duration>,
+}
+
+/// Records whether a restore from the job's checkpoint has worked: absent
+/// before a test, then `testing`, `passed`, `failed` or why the test could
+/// not happen.
+pub const PREFLIGHT: &str = "preflight";
+/// How long after a checkpointed job starts compute tests a restore.
+const DEFAULT_PREFLIGHT: u64 = 600;
+/// How long a restored job must run for its restore to count as working,
+/// beyond the time it may take to read the image at 100 MB/s. A restore
+/// that fails usually does so as soon as it has read the image.
+const SURVIVAL: Duration = Duration::from_secs(10);
+
+fn survival(dir: &Path) -> Duration {
+    SURVIVAL + Duration::from_millis(crate::jobs::checkpoint(dir).0 / 100_000)
+}
+
+/// Stops a checkpointed job once, early on, to test a restore from its
+/// image. A job that cannot survive one then fails within minutes rather
+/// than at its first stop, which may come days later.
+struct Preflight {
+    after: Option<Duration>,
+    /// How long a restored job must run before its restore counts.
+    restoring: Option<Duration>,
+    since: Instant,
+}
+
+impl Preflight {
+    fn state(dir: &Path) -> String {
+        crate::jobs::read(dir, PREFLIGHT)
+    }
+
+    /// Whether the job ended in the restore that tested it.
+    fn failed(&self, dir: &Path) -> bool {
+        self.after.is_some()
+            && self
+                .restoring
+                .is_some_and(|window| self.since.elapsed() < window)
+            && Self::state(dir) == "testing"
+    }
+
+    fn check(&mut self, dir: &Path, child: &mut Child) -> Result<Option<Outcome>> {
+        let Some(after) = self.after else {
+            return Ok(None);
+        };
+        let state = Self::state(dir);
+        if !state.is_empty() && state != "testing" {
+            self.after = None;
+            return Ok(None);
+        }
+        // Any restore tests the same path, whatever caused it.
+        if let Some(window) = self.restoring {
+            if self.since.elapsed() >= window {
+                self.after = None;
+                publish(dir, PREFLIGHT, b"passed")?;
+                note(dir, "the job survived a restore from its checkpoint");
+            }
+            return Ok(None);
+        }
+        if self.since.elapsed() < after || crate::shutdown::stopping() {
+            return Ok(None);
+        }
+        self.after = None;
+        let Some(runtime) =
+            crate::shutdown::runtime().filter(|runtime| crate::shutdown::registered(runtime))
+        else {
+            return Ok(None);
+        };
+        match crate::shutdown::request(&runtime) {
+            Ok(()) => {
+                publish(dir, PREFLIGHT, b"testing")?;
+                let status = supervise::kill_all(child)?;
+                if status.signal() != Some(supervise::SIGKILL) {
+                    return Ok(Some(finished(status)));
+                }
+                note(dir, "stopped after a checkpoint to test a restore from it");
+                Ok(Some(Outcome::Paused))
+            }
+            // The watch loop handles a job that the attempt ended.
+            Err(_) if child.try_wait()?.is_some() => Ok(None),
+            Err(err) => {
+                let why = format!("untested, since its checkpoint failed: {err}");
+                publish(dir, PREFLIGHT, why.as_bytes())?;
+                note(dir, &format!("cannot test a restore: {err}"));
+                Ok(None)
+            }
+        }
+    }
 }
 
 fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
@@ -1110,6 +1204,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         gpu,
         limit,
         restoring,
+        preflight,
     } = match prepare(root, dir, cores) {
         Ok(Ok(launch)) => launch,
         Ok(Err(outcome)) => return Ok(outcome),
@@ -1128,7 +1223,12 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         .spawn()?;
     drop(keeper);
     let mut usage = crate::jobs::Usage::new(dir, budget.as_ref(), limit, restoring, gpu);
-    let outcome = watch(root, dir, &mut child, interval, criu, &mut usage);
+    let preflight = Preflight {
+        after: preflight,
+        restoring: (preflight.is_some() && restoring).then(|| survival(dir)),
+        since: Instant::now(),
+    };
+    let outcome = watch(root, dir, &mut child, interval, criu, preflight, &mut usage);
     if outcome.is_err() {
         let _ = supervise::kill_all(&mut child);
     }
@@ -1279,6 +1379,11 @@ fn prepare(
         gpu: request.gpu,
         limit: meta.limit,
         restoring: state.exists(),
+        preflight: match meta.preflight.unwrap_or(DEFAULT_PREFLIGHT) {
+            0 => None,
+            _ if interval == 0 => None,
+            seconds => Some(Duration::from_secs(seconds)),
+        },
     }))
 }
 
@@ -1315,6 +1420,7 @@ fn watch(
     child: &mut Child,
     interval: u32,
     criu: bool,
+    mut preflight: Preflight,
     usage: &mut crate::jobs::Usage<'_>,
 ) -> Result<Outcome> {
     let checkpointed = interval != 0;
@@ -1354,6 +1460,22 @@ fn watch(
                 }
                 Ok(())
             })?;
+            if !status.success() && preflight.failed(dir) {
+                with_room(dir, || Ok(publish(dir, PREFLIGHT, b"failed")?))?;
+                note(
+                    dir,
+                    &format!(
+                        "the job failed within {} seconds of the restore that tested its \
+                         checkpoint, so it would not survive a stop or reboot either. \
+                         Resubmit it {}with --no-checkpoint",
+                        preflight.since.elapsed().as_secs(),
+                        if criu { "" } else { "with --criu, or " }
+                    ),
+                );
+                return Ok(Outcome::Finished(format!(
+                    "failed (restore preflight, {status})"
+                )));
+            }
             return Ok(finished(status));
         }
         if usage.tick(false) {
@@ -1405,6 +1527,9 @@ fn watch(
         }
         if dir.join("cancel").exists() {
             return cancel_running(dir, child);
+        }
+        if checkpointed && let Some(outcome) = preflight.check(dir, child)? {
+            return Ok(outcome);
         }
         if pause_wanted(root, dir)
             && !crate::shutdown::stopping()
@@ -2046,7 +2171,15 @@ fn settle(root: &Path, id: &str, result: &str) -> Result<()> {
                 crate::roots::release(&state.join("jobs/task"))?;
                 fs::rename(&state, dir.join(format!("failed-{retries}")))?;
             }
-            for name in ["started", "exit", "signal", "oom", "checkpoint", PROGRESS] {
+            for name in [
+                "started",
+                "exit",
+                "signal",
+                "oom",
+                "checkpoint",
+                PREFLIGHT,
+                PROGRESS,
+            ] {
                 let _ = fs::remove_file(dir.join(name));
             }
             note(
@@ -2420,6 +2553,25 @@ mod tests {
         assert!(submit(&["--input-from", "..", "--", "true"].map(OsString::from)).is_err());
         // Older workers wrote the interval alone.
         assert!(decode(b"3600\0true\0").is_ok_and(|s| !s.criu));
+    }
+
+    #[test]
+    fn a_preflight_is_recorded_only_when_chosen() {
+        let default = submission(&["--", "true"]).unwrap();
+        // Workers from before preflights would reject the field.
+        assert!(!String::from_utf8_lossy(&default.encode()).contains("preflight"));
+        assert_eq!(default.meta.preflight, None);
+        for (flags, seconds) in [(&["--preflight", "2m"][..], 120), (&["--no-preflight"], 0)] {
+            let args: Vec<_> = flags.iter().chain(&["--", "true"]).copied().collect();
+            let chosen = submission(&args).unwrap();
+            assert_eq!(chosen.meta.preflight, Some(seconds));
+            assert_eq!(
+                decode(&chosen.encode()).unwrap().meta.preflight,
+                Some(seconds)
+            );
+        }
+        assert!(submission(&["--no-checkpoint", "--preflight", "1m", "--", "true"]).is_err());
+        assert!(submission(&["--no-checkpoint", "--no-preflight", "--", "true"]).is_ok());
     }
 
     #[test]
