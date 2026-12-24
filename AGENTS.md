@@ -72,8 +72,11 @@ practical and ordinary commands such as `compute status` over SSH.
   otherwise look live. DMTCP renames a generation's images together, so a
   finished image and no partial one mean a whole set, and DMTCP numbers
   generations on across restores. src/snapshot.rs restores the newest
-  whole set, removes the rest before a restore and retires older sets once
-  a newer one is durable. Jobs started under an older hook still write
+  whole set that passes gzip's check, falling back to the one before,
+  removes newer and partial sets before a restore and retires all but the
+  last two whole sets once a newer one is durable. Paired jobs keep the
+  pair before as previous, and CRIU jobs the generation before, with BLAKE2
+  checksums that src/criu.rs checks before a restore. Jobs started under an older hook still write
   every image into the job's directory, where several images mean an
   unrestorable checkpoint. DMTCP syncs compressed images, but compute must
   sync its own job metadata before launch. DMTCP ends a job whose image it

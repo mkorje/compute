@@ -547,31 +547,168 @@ fn generations(images: &Path) -> io::Result<Vec<u64>> {
     Ok(found)
 }
 
-// Only the supervisor calls this, between dumps. Never guess the active
-// generation if a damaged or legacy pointer is encountered.
+/// The generation `current` points to in the CRIU job's directory DIR.
+/// Never guess the active generation from a damaged or legacy pointer.
+fn current(dir: &Path) -> io::Result<u64> {
+    let current = dir.join("current").read_link()?;
+    let number = current
+        .strip_prefix("images")
+        .ok()
+        .and_then(|rest| rest.to_str())
+        .and_then(|rest| rest.parse::<u64>().ok());
+    match number {
+        Some(number) if generations(&dir.join("images"))?.contains(&number) => Ok(number),
+        _ => Err(io::Error::other("invalid CRIU checkpoint pointer")),
+    }
+}
+
+// Only the supervisor calls this, between dumps. Keep the current generation
+// and the one before it, to fall back on if the current one is damaged.
 fn retire(dir: &Path) -> io::Result<()> {
     let images = dir.join("images");
     if !images.is_dir() {
         return Ok(());
     }
-    let current = dir.join("current").read_link()?;
-    if !generations(&images)?
-        .iter()
-        .any(|n| current == PathBuf::from("images").join(n.to_string()))
-    {
-        return Err(io::Error::other("invalid CRIU checkpoint pointer"));
-    }
+    let current = current(dir)?;
+    let previous = generations(&images)?
+        .into_iter()
+        .filter(|&n| n < current)
+        .max();
     for item in fs::read_dir(&images)? {
         let item = item?;
         let name = item.file_name();
         let Some(s) = name.to_str() else { continue };
-        if s.strip_prefix('.').unwrap_or(s).parse::<u64>().is_ok()
-            && Path::new("images").join(&name) != current
-            && item.file_type()?.is_dir()
-        {
-            crate::btrfs::remove(&item.path())?;
+        let Ok(number) = s.strip_prefix('.').unwrap_or(s).parse::<u64>() else {
+            continue;
+        };
+        let kept = !s.starts_with('.') && (number == current || Some(number) == previous);
+        if !kept && item.file_type()?.is_dir() {
+            // Mark it partial first, since its removal can be interrupted.
+            let partial = images.join(format!(".{number}"));
+            if !s.starts_with('.') {
+                if partial.try_exists()? {
+                    crate::btrfs::remove(&partial)?;
+                }
+                fs::rename(item.path(), &partial)?;
+            }
+            crate::btrfs::remove(&partial)?;
         }
     }
+    Ok(())
+}
+
+/// Lists the checksums of a generation's images.
+const MANIFEST: &str = "manifest";
+
+// The process images in GENERATION, by name.
+fn image_names(generation: &Path) -> io::Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(generation)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if Path::new(&name).extension().is_some_and(|e| e == "img") {
+            if !entry.file_type()?.is_file() {
+                return Err(io::Error::other(format!(
+                    "{} is not a regular file",
+                    name.to_string_lossy()
+                )));
+            }
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Record the checksums of the images in GENERATION, so that a restore can
+/// tell whether they have changed since.
+fn record_checksums(generation: &Path) -> Result<()> {
+    let names = image_names(generation)?;
+    let summed = Command::new("b2sum")
+        .arg("--")
+        .args(&names)
+        .current_dir(generation)
+        .stdin(Stdio::null())
+        .output()?;
+    if !summed.status.success() {
+        return Err(String::from_utf8_lossy(&summed.stderr)
+            .trim()
+            .to_owned()
+            .into());
+    }
+    queue::publish(generation, MANIFEST, &summed.stdout)?;
+    Ok(())
+}
+
+/// Check the images in GENERATION against their checksums. Generations from
+/// before checksums pass unchecked.
+fn verify(generation: &Path) -> std::result::Result<(), String> {
+    let manifest = match queue::read_job_file(&generation.join(MANIFEST)) {
+        Ok(manifest) => manifest,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("cannot read its checksums: {err}")),
+    };
+    let mut listed: Vec<&[u8]> = manifest
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| line.splitn(2, |&b| b == b' ').nth(1).unwrap_or_default())
+        .map(|name| name.strip_prefix(b" ").unwrap_or(name))
+        .collect();
+    listed.sort();
+    let present = image_names(generation).map_err(|err| err.to_string())?;
+    if listed
+        != present
+            .iter()
+            .map(|name| name.as_bytes())
+            .collect::<Vec<_>>()
+    {
+        return Err("its images differ from those it recorded".into());
+    }
+    let checked = Command::new("b2sum")
+        .args(["--check", "--strict", "--quiet", "--", MANIFEST])
+        .current_dir(generation)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("cannot check it: {err}"))?;
+    if checked.status.success() {
+        return Ok(());
+    }
+    let mut why = String::from_utf8_lossy(&checked.stdout).into_owned();
+    why.push_str(&String::from_utf8_lossy(&checked.stderr));
+    Err(why.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Before a restore, make sure that `current` names intact images, falling
+/// back to the generation before it if not.
+pub fn choose(dir: &Path) -> Result<()> {
+    let images = dir.join("images");
+    // Jobs dumped before generations keep a single image in place.
+    if !images.is_dir() {
+        return Ok(());
+    }
+    let newest = current(dir)?;
+    let Err(why) = verify(&images.join(newest.to_string())) else {
+        return Ok(());
+    };
+    let previous = generations(&images)?
+        .into_iter()
+        .filter(|&n| n < newest)
+        .max();
+    let Some(previous) = previous.filter(|n| verify(&images.join(n.to_string())).is_ok()) else {
+        return Err(format!("no intact checkpoint (generation {newest}: {why})").into());
+    };
+    eprintln!(
+        "compute: checkpoint generation {newest} is damaged ({why}), \
+         so the job resumes from generation {previous}"
+    );
+    let link = dir.join(".current.tmp");
+    if link.is_symlink() {
+        fs::remove_file(&link)?;
+    }
+    symlink(PathBuf::from("images").join(previous.to_string()), &link)?;
+    fs::rename(&link, dir.join("current"))?;
+    File::open(dir)?.sync_all()?;
+    crate::btrfs::remove(&images.join(newest.to_string()))?;
     Ok(())
 }
 
@@ -643,6 +780,10 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
     }
     let pids: Vec<_> = suspended.iter().map(u32::to_string).collect();
     fs::write(partial.join("cuda"), pids.join("\n"))?;
+    // Without checksums the generation is still usable, but unverified.
+    if let Err(err) = record_checksums(&partial) {
+        eprintln!("compute: cannot record the checkpoint's checksums: {err}");
+    }
     sync_dir(&partial)?;
     let complete = images.join(number.to_string());
     fs::rename(&partial, &complete)?;
@@ -875,21 +1016,59 @@ mod tests {
         let job = env::temp_dir().join(format!("compute-criu-pair-{}", std::process::id()));
         let work = job.join("work");
         let task = job.join("compute/jobs/task");
-        let slot = task.join("images/1");
+        let slot = task.join("images/2");
         fs::create_dir_all(&slot).unwrap();
         fs::create_dir(&work).unwrap();
         fs::write(work.join("numbers"), "1").unwrap();
         crate::snapshot::save_work(&work, &slot.join("work")).unwrap();
-        symlink("images/1", task.join("current")).unwrap();
-        fs::create_dir(task.join("images/.2")).unwrap();
+        symlink("images/2", task.join("current")).unwrap();
+        fs::create_dir(task.join("images/.3")).unwrap();
+        fs::create_dir(task.join("images/1")).unwrap();
         fs::create_dir(task.join("images/0")).unwrap();
         retire(&task).unwrap();
-        assert!(!task.join("images/.2").exists());
+        assert!(!task.join("images/.3").exists());
         assert!(!task.join("images/0").exists());
+        // The one before the current generation remains to fall back on.
+        assert!(task.join("images/1").exists());
         fs::write(work.join("numbers"), "12").unwrap();
         crate::snapshot::restore_work(&task, &work).unwrap();
         assert_eq!(fs::read(work.join("numbers")).unwrap(), b"1");
         assert_eq!(fs::read(task.join("interrupted/numbers")).unwrap(), b"12");
         fs::remove_dir_all(job).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_generation_falls_back_to_the_one_before() {
+        let task = env::temp_dir().join(format!("compute-criu-verify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&task);
+        for n in ["1", "2"] {
+            let generation = task.join("images").join(n);
+            fs::create_dir_all(&generation).unwrap();
+            fs::write(generation.join("pages-1.img"), format!("pages {n}")).unwrap();
+            fs::write(generation.join("core-7.img"), "core").unwrap();
+            record_checksums(&generation).unwrap();
+            assert!(verify(&generation).is_ok());
+        }
+        symlink("images/2", task.join("current")).unwrap();
+        choose(&task).unwrap();
+        assert_eq!(current(&task).unwrap(), 2);
+        // A changed byte, or a missing image, fails the check.
+        fs::write(task.join("images/1/pages-1.img"), "pages X").unwrap();
+        assert!(verify(&task.join("images/1")).is_err());
+        fs::write(task.join("images/1/pages-1.img"), "pages 1").unwrap();
+        fs::remove_file(task.join("images/1/core-7.img")).unwrap();
+        assert!(verify(&task.join("images/1")).is_err());
+        fs::write(task.join("images/1/core-7.img"), "core").unwrap();
+        fs::write(task.join("images/2/pages-1.img"), "pages X").unwrap();
+        choose(&task).unwrap();
+        assert_eq!(current(&task).unwrap(), 1);
+        assert!(!task.join("images/2").exists());
+        // With nothing intact to fall back on, the restore fails.
+        fs::write(task.join("images/1/pages-1.img"), "pages X").unwrap();
+        assert!(choose(&task).is_err());
+        // Generations from before checksums pass unchecked.
+        fs::remove_file(task.join("images/1/manifest")).unwrap();
+        choose(&task).unwrap();
+        fs::remove_dir_all(task).unwrap();
     }
 }

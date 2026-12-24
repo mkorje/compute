@@ -68,10 +68,12 @@ pub fn image(job: &crate::queue::Submission) -> u64 {
         job.request.memory.saturating_add(job.request.vram)
     }
 }
+/// The space a job may need: its request, the image it is writing and the
+/// two complete ones kept to restore from.
 pub fn budget(job: &crate::queue::Submission) -> u64 {
     job.request
         .disk
-        .saturating_add(image(job).saturating_mul(2))
+        .saturating_add(image(job).saturating_mul(3))
 }
 pub fn check(path: &Path, bytes: u64) -> io::Result<()> {
     if available(path)? <= bytes {

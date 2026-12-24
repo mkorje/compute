@@ -59,6 +59,12 @@ pub const MULTIPROCESS: &str = "multiprocess";
 /// named after DMTCP's generation number.
 const GENERATION: &str = "generation-";
 
+/// A paired job's pair before its current one.
+const PREVIOUS: &str = "previous";
+/// A checkpoint on its way out. Removal can be interrupted, so it happens
+/// only under this name.
+const RETIRED: &str = ".retired";
+
 // DMTCP writes one image per process and renames each from a .temp file when complete.
 fn images(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut images = Vec::new();
@@ -105,6 +111,35 @@ fn complete(generation: &Path) -> io::Result<bool> {
     Ok(!images(generation)?.is_empty() && temporary(generation)?.is_empty())
 }
 
+/// Check that IMAGES are whole. DMTCP compresses images with gzip, whose
+/// trailer holds a checksum and the length of the data, so a damaged or
+/// truncated image fails the test. Uncompressed images go unchecked.
+pub fn intact(images: &[PathBuf]) -> Result<(), String> {
+    use std::io::Read;
+    for image in images {
+        let name = image.file_name().unwrap_or_default().to_string_lossy();
+        let mut magic = [0; 2];
+        let opened = crate::queue::open_job_file(image, fs::OpenOptions::new().read(true));
+        if let Err(err) = opened.and_then(|mut file| file.read_exact(&mut magic)) {
+            return Err(format!("{name}: {err}"));
+        }
+        if magic != [0x1f, 0x8b] {
+            continue;
+        }
+        let tested = Command::new("gzip")
+            .args(["-t", "--"])
+            .arg(image)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|err| format!("cannot test {name}: {err}"))?;
+        if !tested.status.success() {
+            let why = String::from_utf8_lossy(&tested.stderr);
+            return Err(format!("{name}: {}", why.trim()));
+        }
+    }
+    Ok(())
+}
+
 /// The images of the newest complete checkpoint in DIR, a DMTCP job's
 /// directory or a paired slot. Empty before the first.
 pub fn newest(dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -124,27 +159,58 @@ pub fn newest(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(Vec::new())
 }
 
-/// The images to restore the DMTCP job in DIR from. Older hooks wrote every
-/// image into DIR itself, where an exited child's image looks like a live
-/// one, so only a single image counts there.
+/// The images to restore the DMTCP job in DIR from: those of the newest
+/// complete checkpoint that is intact, falling back to the one kept before
+/// it. Older hooks wrote every image into DIR itself, where an exited
+/// child's image looks like a live one, so only a single image counts there.
 pub fn restore_point(dir: &Path) -> io::Result<Vec<PathBuf>> {
     if !generational(dir)? {
         return Ok(vec![single_image(dir)?]);
     }
-    let images = newest(dir)?;
-    if images.is_empty() {
-        return Err(io::Error::other("no complete checkpoint"));
+    let mut damaged = None;
+    for (number, generation) in generations(dir)?.into_iter().rev() {
+        if !complete(&generation)? {
+            continue;
+        }
+        let images = images(&generation)?;
+        match intact(&images) {
+            Ok(()) => {
+                if let Some(why) = damaged {
+                    eprintln!(
+                        "compute: a newer checkpoint is damaged ({why}), \
+                         so the job resumes from generation {number}"
+                    );
+                }
+                return Ok(images);
+            }
+            Err(why) => {
+                eprintln!("compute: checkpoint generation {number} is damaged: {why}");
+                damaged.get_or_insert(why);
+            }
+        }
     }
-    Ok(images)
+    Err(io::Error::other(match damaged {
+        Some(why) => format!("no intact checkpoint ({why})"),
+        None => "no complete checkpoint".into(),
+    }))
 }
 
-/// Before a restore from the checkpoint holding KEEP, remove every other
-/// generation, partial images and the hook's temporary clock records. The
-/// restored job numbers its next checkpoint after the one it came from,
-/// and a newer leftover would collide with it.
+/// Before a restore from the checkpoint holding KEEP, remove every newer or
+/// incomplete generation, partial images and the hook's temporary clock
+/// records. The restored job numbers its next checkpoint after the one it
+/// came from, and a newer leftover would collide with it. Older complete
+/// generations remain to fall back on.
 pub fn tidy(dir: &Path, keep: &Path) -> io::Result<()> {
-    for (_, generation) in generations(dir)? {
-        if !keep.starts_with(&generation) {
+    let generations = generations(dir)?;
+    let kept = generations
+        .iter()
+        .find(|(_, generation)| keep.starts_with(generation))
+        .map(|(number, _)| *number);
+    for (number, generation) in generations {
+        if kept.is_some_and(|kept| number == kept) {
+            continue;
+        }
+        if kept.is_none_or(|kept| number > kept) || !complete(&generation)? {
             crate::btrfs::remove(&generation)?;
         }
     }
@@ -195,25 +261,41 @@ pub fn sync_images(dir: &Path, images: &[PathBuf]) -> io::Result<()> {
 }
 
 /// Once a newer checkpoint is complete, make it durable and remove the
-/// generations before it, including any images of exited processes.
+/// generations before it, including any images of exited processes, but
+/// keep the last complete one to fall back on if the newest is damaged.
 fn retire(dir: &Path) -> io::Result<()> {
     let generations = generations(dir)?;
     if generations.len() < 2 {
         return Ok(());
     }
-    let mut newest = None;
-    for (index, (_, generation)) in generations.iter().enumerate().rev() {
+    let mut whole = Vec::new();
+    for (index, (_, generation)) in generations.iter().enumerate() {
         if complete(generation)? {
-            newest = Some(index);
-            break;
+            whole.push(index);
         }
     }
-    let Some(index) = newest.filter(|&index| index > 0) else {
+    let Some(&newest) = whole.last() else {
         return Ok(());
     };
-    sync_images(dir, &images(&generations[index].1)?)?;
-    for (_, old) in &generations[..index] {
-        crate::btrfs::remove(old)?;
+    let previous = whole.iter().rev().nth(1).copied();
+    let stale: Vec<_> = generations[..newest]
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != previous)
+        .map(|(_, (_, generation))| generation)
+        .collect();
+    if stale.is_empty() {
+        return Ok(());
+    }
+    sync_images(dir, &images(&generations[newest].1)?)?;
+    // A partly removed generation could look complete with fewer processes.
+    let retired = dir.join(RETIRED);
+    for old in stale {
+        if retired.try_exists()? {
+            crate::btrfs::remove(&retired)?;
+        }
+        fs::rename(old, &retired)?;
+        crate::btrfs::remove(&retired)?;
     }
     Ok(())
 }
@@ -395,24 +477,77 @@ impl Snapshots {
         symlink(next, &link)?;
         fs::rename(link, current)?;
         File::open(dir)?.sync_all()?;
-        // Only retire the previous pair after the pointer is durable.
+        // Keep the pair before as the one to fall back on, once the pointer
+        // is durable, and retire the one before that.
         let old = dir.join(if next == "a" { "b" } else { "a" });
         if old.exists()
-            && let Err(err) = crate::btrfs::remove(&old)
+            && let Err(err) = Self::keep_previous(dir, &old)
         {
             eprintln!("compute: could not retire old checkpoint: {err}");
         }
         Ok(())
     }
 
+    // The drain may kill the supervisor at any point once the new pair is
+    // current, so rename before removing, and a kept pair is never partial.
+    fn keep_previous(dir: &Path, old: &Path) -> io::Result<()> {
+        let previous = dir.join(PREVIOUS);
+        let retired = dir.join(RETIRED);
+        if retired.try_exists()? {
+            crate::btrfs::remove(&retired)?;
+        }
+        if previous.try_exists()? {
+            fs::rename(&previous, &retired)?;
+        }
+        fs::rename(old, previous)?;
+        File::open(dir)?.sync_all()?;
+        if retired.try_exists()? {
+            crate::btrfs::remove(&retired)?;
+        }
+        Ok(())
+    }
+
     /// Put back the working tree of the current pair, and return its images.
+    /// If they are damaged, fall back to the pair before.
     pub fn restore(&self) -> io::Result<Vec<PathBuf>> {
-        let images = images(&self.dir.join("current"))?;
-        if images.is_empty() {
+        let current = self.dir.join("current");
+        let newest = images(&current)?;
+        if newest.is_empty() {
             return Err(io::Error::other("no checkpoint image"));
         }
+        if let Err(why) = intact(&newest) {
+            let previous = self.dir.join(PREVIOUS);
+            let older = if previous.is_dir() {
+                images(&previous)?
+            } else {
+                Vec::new()
+            };
+            if older.is_empty() || intact(&older).is_err() {
+                return Err(io::Error::other(format!("no intact checkpoint ({why})")));
+            }
+            eprintln!(
+                "compute: the newest checkpoint is damaged ({why}), \
+                 so the job resumes from the one before it"
+            );
+            // Name the previous pair as the free slot and point to it.
+            let damaged = current.read_link()?;
+            let free = if damaged == Path::new("a") { "b" } else { "a" };
+            let slot = self.dir.join(free);
+            if slot.try_exists()? {
+                crate::btrfs::remove(&slot)?;
+            }
+            fs::rename(&previous, &slot)?;
+            let link = self.dir.join("next");
+            if link.is_symlink() {
+                fs::remove_file(&link)?;
+            }
+            symlink(free, &link)?;
+            fs::rename(link, &current)?;
+            File::open(&self.dir)?.sync_all()?;
+            crate::btrfs::remove(&self.dir.join(damaged))?;
+        }
         restore_work(&self.dir, &self.work)?;
-        Ok(images)
+        images(&current)
     }
 }
 
@@ -495,7 +630,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("compute-rotate-{}", std::process::id()));
         fs::create_dir_all(dir.join("work")).unwrap();
         let save = || Snapshots::save(&dir, &dir.join("work"), &[dir.join("test.dmtcp")]);
-        File::create(dir.join("test.dmtcp")).unwrap();
+        fs::write(dir.join("test.dmtcp"), "image").unwrap();
         save().unwrap();
         save().unwrap();
         assert!(!dir.join("a").exists());
@@ -515,11 +650,11 @@ mod tests {
         for n in [1, 2] {
             fs::create_dir_all(generation(n)).unwrap();
         }
-        File::create(generation(1).join("ckpt_sh_1.dmtcp")).unwrap();
-        File::create(generation(1).join("ckpt_sleep_2.dmtcp")).unwrap();
+        fs::write(generation(1).join("ckpt_sh_1.dmtcp"), "image").unwrap();
+        fs::write(generation(1).join("ckpt_sleep_2.dmtcp"), "image").unwrap();
         // The child that wrote sleep_2 has exited, and a new one is still saving.
-        File::create(generation(2).join("ckpt_sh_1.dmtcp")).unwrap();
-        File::create(generation(2).join("ckpt_sleep_3.dmtcp.temp")).unwrap();
+        fs::write(generation(2).join("ckpt_sh_1.dmtcp"), "image").unwrap();
+        fs::write(generation(2).join("ckpt_sleep_3.dmtcp.temp"), "image").unwrap();
         // The job can plant anything here.
         symlink(generation(1), dir.join("generation-9")).unwrap();
         File::create(dir.join("generation-8")).unwrap();
@@ -550,11 +685,17 @@ mod tests {
             ]
         );
         retire(&dir).unwrap();
-        assert!(!generation(1).exists());
+        // The checkpoint before the newest remains to fall back on.
+        assert!(generation(1).exists());
+        fs::create_dir(generation(3)).unwrap();
+        fs::write(generation(3).join("ckpt_sh_1.dmtcp"), "image").unwrap();
+        retire(&dir).unwrap();
+        assert!(!generation(1).exists() && generation(2).exists());
+        fs::remove_dir_all(generation(3)).unwrap();
         assert!(!several_processes(&dir));
         // A restore discards a newer partial checkpoint and stray records.
         fs::create_dir(generation(10)).unwrap();
-        File::create(generation(10).join("ckpt_sh_1.dmtcp.temp")).unwrap();
+        fs::write(generation(10).join("ckpt_sh_1.dmtcp.temp"), "image").unwrap();
         File::create(dir.join("clock.1.new")).unwrap();
         File::create(dir.join("clock")).unwrap();
         tidy(&dir, &images[0]).unwrap();
@@ -566,6 +707,87 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn gzipped(path: &Path, text: &str) {
+        let mut gzip = Command::new("gzip")
+            .arg("-cn")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        gzip.stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        fs::write(path, gzip.wait_with_output().unwrap().stdout).unwrap();
+    }
+
+    // Change one byte in the middle of the file at PATH.
+    fn damage(path: &Path) {
+        let mut data = fs::read(path).unwrap();
+        let middle = data.len() / 2;
+        data[middle] ^= 0xff;
+        fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_checkpoint_falls_back_to_the_one_before() {
+        let dir = std::env::temp_dir().join(format!("compute-damaged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let generation = |n: u32| dir.join(format!("generation-{n}"));
+        let image = |n: u32| generation(n).join("ckpt_python3_1.dmtcp");
+        for n in [4, 5] {
+            fs::create_dir_all(generation(n)).unwrap();
+            gzipped(&image(n), &format!("checkpoint {n} ").repeat(1000));
+        }
+        assert!(intact(&[image(4), image(5)]).is_ok());
+        assert_eq!(restore_point(&dir).unwrap(), [image(5)]);
+        damage(&image(5));
+        assert!(intact(&[image(5)]).is_err());
+        assert_eq!(restore_point(&dir).unwrap(), [image(4)]);
+        // The restore removes the damaged checkpoint, which it replaces next.
+        tidy(&dir, &image(4)).unwrap();
+        assert!(!generation(5).exists() && generation(4).exists());
+        damage(&image(4));
+        assert!(restore_point(&dir).is_err());
+        // Uncompressed images go unchecked.
+        fs::write(image(4), "plain").unwrap();
+        assert_eq!(restore_point(&dir).unwrap(), [image(4)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_pair_falls_back_to_the_pair_before() {
+        let dir = std::env::temp_dir().join(format!("compute-pair-damage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("work")).unwrap();
+        let image = dir.join("ckpt_python3_1.dmtcp");
+        for text in ["first", "second", "third"] {
+            fs::write(dir.join("work/out"), text).unwrap();
+            fs::remove_file(&image).ok();
+            gzipped(&image, &text.repeat(1000));
+            Snapshots::save(&dir, &dir.join("work"), std::slice::from_ref(&image)).unwrap();
+        }
+        // Only the current pair and the one before remain.
+        let current = fs::read_link(dir.join("current")).unwrap();
+        let slots = ["a", "b", PREVIOUS].map(|slot| dir.join(slot).exists());
+        assert_eq!(slots.iter().filter(|&&kept| kept).count(), 2);
+        assert!(dir.join(PREVIOUS).exists());
+        let snapshots = Snapshots::open(&dir, dir.join("work")).unwrap();
+        damage(&dir.join("current/ckpt_python3_1.dmtcp"));
+        fs::write(dir.join("work/out"), "later").unwrap();
+        let images = snapshots.restore().unwrap();
+        assert_eq!(images, [dir.join("current/ckpt_python3_1.dmtcp")]);
+        assert_eq!(fs::read_to_string(dir.join("work/out")).unwrap(), "second");
+        assert_ne!(fs::read_link(dir.join("current")).unwrap(), current);
+        assert!(!dir.join(PREVIOUS).exists() && !dir.join(&current).exists());
+        // Without an intact pair, the restore fails.
+        damage(&dir.join("current/ckpt_python3_1.dmtcp"));
+        assert!(snapshots.restore().is_err());
+        drop(snapshots);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn pairs_hold_every_process_once_per_checkpoint() {
         let dir = std::env::temp_dir().join(format!("compute-pairs-{}", std::process::id()));
@@ -574,8 +796,8 @@ mod tests {
         fs::create_dir_all(&generation).unwrap();
         fs::create_dir(dir.join("work")).unwrap();
         fs::write(dir.join("work/out"), "3").unwrap();
-        File::create(generation.join("ckpt_sh_1.dmtcp")).unwrap();
-        File::create(generation.join("ckpt_python3_2.dmtcp.temp")).unwrap();
+        fs::write(generation.join("ckpt_sh_1.dmtcp"), "image").unwrap();
+        fs::write(generation.join("ckpt_python3_2.dmtcp.temp"), "image").unwrap();
         let snapshots = Snapshots::open(&dir, dir.join("work")).unwrap();
         // The first process to ask waits until the other has renamed its image.
         assert_eq!(snapshots.pair(), None);
@@ -610,9 +832,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         assert!(!several_processes(&dir));
-        File::create(dir.join("ckpt_python3_1.dmtcp")).unwrap();
+        fs::write(dir.join("ckpt_python3_1.dmtcp"), "image").unwrap();
         // DMTCP renames an image from .temp once it is complete.
-        File::create(dir.join("ckpt_sleep_2.dmtcp.temp")).unwrap();
+        fs::write(dir.join("ckpt_sleep_2.dmtcp.temp"), "image").unwrap();
         assert!(!several_processes(&dir));
         assert!(single_image(&dir).is_ok());
         assert_eq!(

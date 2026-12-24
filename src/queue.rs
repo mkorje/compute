@@ -2400,12 +2400,12 @@ mod tests {
     }
 
     #[test]
-    fn disk_request_round_trips_and_includes_two_checkpoint_generations() {
+    fn disk_request_round_trips_and_includes_three_checkpoint_generations() {
         let job = submission(&[
             "--disk", "1G", "--memory", "2G", "--vram", "3G", "--", "true",
         ])
         .unwrap();
-        assert_eq!(crate::storage::budget(&job), 11 << 30);
+        assert_eq!(crate::storage::budget(&job), 16 << 30);
         let plain = submission(&[
             "--disk",
             "1G",

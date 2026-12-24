@@ -324,6 +324,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             }
             agree(dir.join("criu").exists())?;
             if dir.join("criu").exists() {
+                // Choose the images first, since the working tree pairs with them.
+                criu::choose(&dir)?;
                 if dir.join("paired").exists() {
                     snapshot::restore_work(&dir, &root.join("work"))?;
                 }

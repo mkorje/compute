@@ -316,8 +316,17 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   counts. The VM tests cover a passing and a failing DMTCP job and a
   passing CRIU job.
 - [ ] Check executable compatibility beyond the current CPU/GPU choice in `--checkpoint auto` and offer `--require-checkpoint`.
-- [ ] Retain multiple selectable generations and fall back on corruption.
+- [x] Retain multiple generations and fall back on corruption. Both
+  engines keep the checkpoint before the newest, which placement budgets
+  for. A restore falls back to it, with its paired files, when the newest
+  images fail their check. Unit tests cover both engines and paired slots,
+  and the VM tests damage a paused job's image.
+- [ ] Let users select an older generation to restore from.
+- [ ] Fall back when an intact image fails to restore, not only when its
+  check fails.
 - [ ] Verify integrity and record kernel, driver and environment compatibility.
+  gzip's checksum now covers DMTCP's images, and CRIU's images carry BLAKE2
+  checksums written with them.
 - [ ] Adapt intervals to cost and potential lost work.
 - [ ] Explore incremental images and CRIU compression (§8.1 phase 6).
 - [x] Pair DMTCP images with optional working-tree reflinks.

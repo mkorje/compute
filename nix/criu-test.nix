@@ -15,6 +15,17 @@ let
         i += 1
         time.sleep(0.1)
   '';
+  # Flips a byte in the middle of each file, as a failing disk might.
+  damage = pkgs.writeText "damage.py" ''
+    import sys
+    for path in sys.argv[1:]:
+        with open(path, "r+b") as image:
+            middle = image.seek(0, 2) // 2
+            image.seek(middle)
+            byte = image.read(1)[0]
+            image.seek(middle)
+            image.write(bytes([byte ^ 0xFF]))
+  '';
   # Marks a stored submission as a CRIU job, as the job itself could.
   flip = pkgs.writeText "flip.py" ''
     import sys
@@ -367,6 +378,27 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"touch {queue}/{tested}/work/stop")
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{tested}/result", timeout=60)
         counted = [int(n) for n in worker.succeed(f"cat {queue}/{tested}/work/numbers").split()]
+        t.assertEqual(counted, list(range(len(counted))))
+        only_keepers_hold_capabilities()
+
+    with subtest("a damaged CRIU checkpoint falls back to the one before"):
+        kept = as_tester("compute worker submit --criu --interval 2 -- ${python} ${counting} stop").strip()
+        ktask = f"{queue}/{kept}/compute/jobs/task"
+        worker.wait_until_succeeds(f"test $(ls {ktask}/images | grep -cx '[0-9]*') -ge 2", timeout=90)
+        as_tester(f"compute worker pause {kept}")
+        worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {queue}/{kept}/log", timeout=90)
+        damaged = worker.succeed(f"readlink {ktask}/current").strip()
+        worker.succeed(f"${python} ${damage} $(ls -S {ktask}/current/pages-*.img | head -1)")
+        as_tester(f"compute worker resume {kept}")
+        worker.wait_until_succeeds(
+            f"grep -q 'restored the job from its last CRIU checkpoint' {queue}/{kept}/log", timeout=60
+        )
+        report = worker.succeed(f"cat {queue}/{kept}/log")
+        t.assertIn(f"generation {damaged.removeprefix('images/')} is damaged", report)
+        worker.succeed(f"test ! -e {ktask}/{damaged}")
+        worker.succeed(f"touch {queue}/{kept}/work/stop")
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{kept}/result", timeout=60)
+        counted = [int(n) for n in worker.succeed(f"cat {queue}/{kept}/work/numbers").split()]
         t.assertEqual(counted, list(range(len(counted))))
         only_keepers_hold_capabilities()
   '';

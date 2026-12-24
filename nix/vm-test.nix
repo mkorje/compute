@@ -43,6 +43,17 @@ let
     sys.exit("no dump started")
   '';
   # Reports what a queued job can reach outside its own directory.
+  # Flips a byte in the middle of each file, as a failing disk might.
+  damage = pkgs.writeText "damage.py" ''
+    import sys
+    for path in sys.argv[1:]:
+        with open(path, "r+b") as image:
+            middle = image.seek(0, 2) // 2
+            image.seek(middle)
+            byte = image.read(1)[0]
+            image.seek(middle)
+            image.write(bytes([byte ^ 0xFF]))
+  '';
   # Counts for a while, and fails once its home holds a file named fail.
   # Its home survives restores, unlike its working tree.
   counter = pkgs.writeText "counter.py" ''
@@ -375,8 +386,9 @@ pkgs.testers.runNixOSTest {
         worker.fail(f"grep -q \"'s clocks\" {job}/log")
         worker.fail(f"find {job}/work -name 'extra*' -o -name blocker | grep .")
         worker.fail(f"find {task} -name '*.temp' | grep .")
-        # Superseded checkpoints, with any exited process's image, are gone.
-        worker.succeed(f"test $(find {task} -maxdepth 1 -name 'generation-*' | wc -l) -le 1")
+        # Superseded checkpoints, with any exited process's image, are gone,
+        # but for the one kept to fall back on.
+        worker.succeed(f"test $(find {task} -maxdepth 1 -name 'generation-*' | wc -l) -le 2")
         t.assertIn(f"{job_id}  completed", worker.succeed("runuser -u tester -- compute worker status"))
         worker.succeed(f"test ! -e {job}/roots", f"test ! -e {task}/roots")
         worker.fail(f"grep -q 'not protected' {job}/log")
@@ -479,5 +491,19 @@ pkgs.testers.runNixOSTest {
         t.assertIn("failed (restore preflight", worker.succeed(f"cat {queue}/{broken}/result"))
         t.assertIn("would not survive a stop or reboot", worker.succeed(f"cat {queue}/{broken}/log"))
         t.assertIn('"preflight":"failed"', as_tester(f"compute worker inspect {broken} --json"))
+
+    with subtest("a damaged checkpoint falls back to the pair before it"):
+        kept = as_tester("compute worker submit --interval 2 -- ${python} ${counter}").strip()
+        ktask = f"{queue}/{kept}/compute/jobs/task"
+        worker.wait_until_succeeds(f"test -d {ktask}/previous", timeout=60)
+        as_tester(f"compute worker pause {kept}")
+        worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {queue}/{kept}/log", timeout=90)
+        worker.succeed(f"${python} ${damage} {ktask}/current/*.dmtcp")
+        as_tester(f"compute worker resume {kept}")
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{kept}/result", timeout=120)
+        t.assertIn("so the job resumes from the one before it", worker.succeed(f"cat {queue}/{kept}/log"))
+        # The pair before rolls the job's files back with it.
+        counted = worker.succeed(f"cat {queue}/{kept}/work/count").split()
+        t.assertEqual(counted, [str(i) for i in range(40)])
   '';
 }

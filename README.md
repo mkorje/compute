@@ -331,7 +331,9 @@ compute nodes
 ```
 
 `--disk` requests additional scratch and output space on the worker. In
-this example placement budgets 30 GiB plus the input and two 8 GiB images.
+this example placement budgets 30 GiB plus the input and three 8 GiB
+images: the two newest checkpoints, which the worker keeps, and one being
+written.
 Checkpoint estimates use requested RAM plus VRAM. Unspecified amounts count
 as zero. Before a managed dump the worker also checks the last image size.
 Actual usage depends on compression, application writes and changed snapshot
@@ -933,8 +935,13 @@ DMTCP jobs and CRIU jobs, including CUDA. Ordinary foreground commands and jobs 
 
 A DMTCP plugin pauses the application while the worker pairs its new image
 with a copy-on-write clone of `work`. The worker alternates between two
-slots and publishes a pair only after the copy succeeds. Both engines retire the previous generation after the new pointer is durable. On recovery it
-restores the paired files before resuming the process. The displaced tree
+slots and publishes a pair only after the copy succeeds. Both engines keep
+the checkpoint before the newest, and retire older ones once the new
+pointer is durable. Before a restore the worker checks the newest images:
+gzip's checksum covers DMTCP's compressed images, and CRIU's carry BLAKE2
+checksums recorded when they were written. If they are damaged, the job
+resumes from the checkpoint before, with its files, and the job log says
+so. On recovery it restores the paired files before resuming the process. The displaced tree
 is retained in `compute/jobs/task/interrupted` inside the job directory
 until the next restore. Allow space for the images and changed file data.
 
