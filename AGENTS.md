@@ -158,7 +158,12 @@ practical and ordinary commands such as `compute status` over SSH.
   poll, and the scheduler clears the assignment only after that answer. `clean ID` waits for the
   worker to acknowledge collection, then asks it to remove its copy.
   With --release-input the scheduler drops its input copy once the worker
-  reports the job running, so retry needs a new submission.
+  reports the job running, so retry needs a new submission. Array
+  elements, forks and retries record the job whose original inputs they
+  copy. A worker keeps the first copy it receives of an origin's inputs,
+  and the scheduler asks it to stage that before sending them again.
+  Copies appear whole by rename and are renamed away before removal, so
+  a kept tree is never partial.
   A worker voids a delivery that never reached its queue, under the
   pending lock, only when its staged input or a partial copy proves the
   delivery came. Otherwise a lost receipt requires investigation. The SSH

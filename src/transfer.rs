@@ -113,6 +113,92 @@ pub fn stage(root: &str, host: Option<&OsStr>, input: &Path) -> Result<String> {
     Ok(token)
 }
 
+/// A worker's copy of the original inputs that jobs with ORIGIN share, kept
+/// beside the queue where jobs cannot read it.
+fn cached(origin: &str) -> PathBuf {
+    queue::root().join(format!(".input-{origin}"))
+}
+
+fn shared(origin: &str, key: &str) -> Result<()> {
+    if !queue::is_id(origin) {
+        return Err("expected the job ID of an input's origin".into());
+    }
+    crate::scheduler::token(key)
+}
+
+// Make a new tree durable before anything refers to it.
+fn sync(path: &Path) -> io::Result<()> {
+    let status = Command::new("sync").arg("-f").arg(path).status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("cannot sync {}", path.display())));
+    }
+    Ok(())
+}
+
+/// Stage the inputs this worker keeps for ORIGIN as upload KEY, so that a
+/// job sharing them needs no transfer. Fails if it keeps none.
+pub fn reuse(origin: &str, key: &str) -> Result<()> {
+    shared(origin, key)?;
+    let root = queue::root();
+    // Reclaim removes kept inputs only while holding this exclusively.
+    let lock = crate::reclaim::upload_lock(&root)?;
+    lock.lock_shared()?;
+    crate::storage::check(&root, 0)?;
+    let cache = cached(origin);
+    let tree = cache.join("tree");
+    if !tree.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err("no kept inputs".into());
+    }
+    let upload = root.join(format!(".upload-{key}"));
+    if upload.symlink_metadata().is_ok() {
+        return Err("upload already exists".into());
+    }
+    if let Err(err) = crate::btrfs::copy_tree(&tree, &upload).and_then(|_| sync(&upload)) {
+        if upload.symlink_metadata().is_ok() {
+            crate::btrfs::remove(&upload)?;
+        }
+        return Err(err.into());
+    }
+    // Keep them for another hour.
+    queue::publish(&cache, "used", queue::timestamp().as_bytes())?;
+    Ok(())
+}
+
+/// Keep a copy of upload KEY, the original inputs of ORIGIN, for later jobs
+/// that share them.
+pub fn keep(origin: &str, key: &str) -> Result<()> {
+    shared(origin, key)?;
+    let root = queue::root();
+    let lock = crate::reclaim::upload_lock(&root)?;
+    lock.lock_shared()?;
+    let cache = cached(origin);
+    if cache.join("tree").symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    crate::storage::check(&root, 0)?;
+    let upload = root.join(format!(".upload-{key}"));
+    if !upload.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err("missing upload directory".into());
+    }
+    // A cache appears whole, by rename, so concurrent copies cannot mix.
+    let partial = root.join(format!(".input-{origin}.{key}"));
+    fs::create_dir(&partial)?;
+    let kept = crate::btrfs::copy_tree(&upload, &partial.join("tree"))
+        .and_then(|_| sync(&partial))
+        .and_then(|_| queue::publish(&partial, "used", queue::timestamp().as_bytes()))
+        .and_then(|_| fs::rename(&partial, &cache));
+    if let Err(err) = kept {
+        crate::btrfs::remove(&partial)?;
+        // Another copy won the race.
+        if cache.join("tree").symlink_metadata().is_ok() {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    File::open(&root)?.sync_all()?;
+    Ok(())
+}
+
 /// A worker's read-only copy of a job's working tree, kept beside the
 /// queue where jobs cannot write, until its scheduler collects it.
 fn frozen(id: &str) -> PathBuf {

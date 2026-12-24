@@ -18,6 +18,30 @@ fn stale_snapshot(name: &str, changed: i64, now: i64) -> bool {
         && now.saturating_sub(changed) > 3600
 }
 
+// Inputs a worker keeps for later jobs that share them, unused for an hour,
+// or an interrupted copy or removal of them.
+fn stale_input(name: &str, changed: i64, now: i64) -> bool {
+    name.strip_prefix(".input-")
+        .map(|rest| rest.split_once('.').map_or(rest, |(origin, _)| origin))
+        .is_some_and(crate::queue::is_id)
+        && now.saturating_sub(changed) > 3600
+}
+
+// Rename kept inputs out of use before removing them, since an interrupted
+// removal would otherwise leave a partial tree to serve later jobs.
+fn retire_input(root: &Path, name: &str) -> io::Result<()> {
+    let path = root.join(name);
+    if name[".input-".len()..].contains('.') {
+        return crate::btrfs::remove(&path);
+    }
+    let retired = root.join(format!("{name}.removed"));
+    if retired.symlink_metadata().is_ok() {
+        crate::btrfs::remove(&retired)?;
+    }
+    fs::rename(&path, &retired)?;
+    crate::btrfs::remove(&retired)
+}
+
 pub fn upload_lock(root: &Path) -> io::Result<File> {
     crate::queue::open_job_file(
         &root.join(".uploads.lock"),
@@ -36,8 +60,9 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
+        // Retiring kept inputs renames them, so list the queue first.
+        let entries = fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()?;
+        for entry in entries {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
@@ -47,6 +72,17 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
                 crate::btrfs::remove(&entry.path())?;
             } else if !scheduler && stale_snapshot(&name, changed, now) {
                 crate::transfer::discard(&entry.path())?;
+            } else if !scheduler && stale_input(&name, changed, now) {
+                retire_input(root, &name)?;
+            }
+        }
+        // Kept inputs only save transfers, so they go first.
+        if !scheduler && crate::storage::available(root)? == 0 {
+            for entry in fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()? {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type()?.is_dir() && stale_input(&name, 0, i64::MAX) {
+                    retire_input(root, &name)?;
+                }
             }
         }
     }
@@ -92,6 +128,17 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kept_inputs_expire_after_an_hour_unused() {
+        let name = "q-01797914845536547937";
+        assert!(stale_input(&format!(".input-{name}"), 0, 3601));
+        let key = "0123456789abcdef0123456789abcdef";
+        assert!(stale_input(&format!(".input-{name}.{key}"), 0, 3601));
+        assert!(stale_input(&format!(".input-{name}.removed"), 0, 3601));
+        assert!(!stale_input(&format!(".input-{name}"), 1, 3601));
+        assert!(!stale_input(".input-other", 0, 3601));
+    }
+
     #[test]
     fn snapshot_copies_expire_after_an_hour() {
         let name = "q-01797914845536547937";

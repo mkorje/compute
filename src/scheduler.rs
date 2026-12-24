@@ -54,6 +54,23 @@ const HELD_SINCE: &str = "held_since";
 pub const RELEASE: &str = "release_input";
 /// Marks a job whose inputs the scheduler has dropped.
 const RELEASED: &str = "input_released";
+/// The job whose original inputs this job's inputs copy. Forks, array
+/// elements and retries share their source's origin, so a worker that
+/// already holds those inputs needs no second copy.
+pub const ORIGIN: &str = "origin";
+
+/// The origin of the inputs of the job in DIR. Jobs from before origins
+/// were recorded are their own.
+pub fn origin(dir: &Path) -> String {
+    let origin = read(dir, ORIGIN);
+    if queue::is_id(&origin) {
+        return origin;
+    }
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned()
+}
 
 // Collection renames the pristine tree before installing results, so until
 // then work still holds it. Callers hold the job lock, as collection does.
@@ -103,15 +120,18 @@ pub fn fork_input(source: &str) -> Result<String> {
     clone_input(&dir)
 }
 
+/// Hold a job for placement. ORIGIN names the job whose original inputs
+/// INPUT copies, if not its own.
 pub fn hold(
     data: &[u8],
     input: Option<&str>,
+    origin: Option<&str>,
     target: &str,
     wake: bool,
     release: bool,
 ) -> Result<String> {
-    let result =
-        eligible(target).and_then(|_| crate::batch::submit(data, input, target, wake, release));
+    let result = eligible(target)
+        .and_then(|_| crate::batch::submit(data, input, origin, target, wake, release));
     if result.is_err()
         && let Some(key) = input
     {
@@ -149,6 +169,36 @@ fn release_input(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// Stage the inputs of job ID in DIR on HOST. A worker that already holds
+// inputs from the same origin copies them locally instead of receiving
+// them again, and one that receives them keeps a copy for the next job.
+// Workers that predate this refuse both requests and receive every copy.
+fn stage_inputs(dir: &Path, id: &str, host: &str) -> Result<String> {
+    let shared = read(dir, "input_bytes").parse::<u64>().unwrap_or(0) > 0;
+    let origin = origin(dir);
+    let quiet = |verb: &str, key: &str| {
+        ssh(host)
+            .args([verb, &origin, key])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if shared {
+        let key = transfer::upload_token()?;
+        if quiet("queue-reuse", &key) {
+            eprintln!("compute: {id} reuses the inputs of {origin} already on {host}");
+            return Ok(key);
+        }
+    }
+    let key = transfer::stage(queue::DEFAULT_ROOT, Some(host.as_ref()), &dir.join("work"))?;
+    if shared {
+        quiet("queue-keep", &key);
+    }
+    Ok(key)
+}
+
 pub fn ssh(host: &str) -> Command {
     let mut cmd = Command::new("ssh");
     if Path::new(SSH_CONFIG).is_file() {
@@ -167,7 +217,7 @@ pub fn ssh(host: &str) -> Command {
     cmd
 }
 
-fn token(s: &str) -> Result<()> {
+pub fn token(s: &str) -> Result<()> {
     if s.len() != 32 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err("invalid delivery token".into());
     }
@@ -580,7 +630,7 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet) -> Result<()> {
         let (_, path) = env.split_once('=').ok_or("missing environment")?;
         crate::nix::copy(&host, Path::new(path), true)?;
     }
-    let key = transfer::stage(queue::DEFAULT_ROOT, Some(host.as_ref()), &dir.join("work"))?;
+    let key = stage_inputs(dir, id, &host)?;
     let mut child = ssh(&host)
         .args(["queue-deliver", id, &key, &host])
         .stdin(Stdio::piped())

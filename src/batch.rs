@@ -51,6 +51,7 @@ fn rollback(root: &Path) -> Result<()> {
 pub fn submit(
     data: &[u8],
     input: Option<&str>,
+    origin: Option<&str>,
     target: &str,
     wake: bool,
     release: bool,
@@ -108,6 +109,12 @@ pub fn submit(
                     scheduler::discard_upload(&key);
                 }
                 return Err(err);
+            }
+            // Every element copies the first's inputs, which may themselves
+            // copy another job's.
+            if input.is_some() {
+                let origin = origin.unwrap_or(&ids[0]);
+                queue::publish(&root.join(id), scheduler::ORIGIN, origin.as_bytes())?;
             }
             if !job.meta.dependencies.is_empty() {
                 queue::publish(

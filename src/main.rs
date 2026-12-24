@@ -150,13 +150,18 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         let target = args.next().ok_or(HELP)?;
         let wake = args.next().ok_or(HELP)?;
         let token = args.next();
+        let mut origin = None;
         let token = match token
             .as_deref()
             .map(|s| s.to_str().ok_or(HELP))
             .transpose()?
         {
             // A job ID asks for a copy of that job's original inputs.
-            Some(source) if queue::is_id(source) => Some(scheduler::fork_input(source)?),
+            Some(source) if queue::is_id(source) => {
+                let token = scheduler::fork_input(source)?;
+                origin = Some(scheduler::origin(&queue::root().join(source)));
+                Some(token)
+            }
             other => other.map(str::to_owned),
         };
         let release = args.next().is_some_and(|arg| arg == "release");
@@ -165,6 +170,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             scheduler::hold(
                 &queue::payload()?,
                 token.as_deref(),
+                origin.as_deref(),
                 target.to_str().ok_or(HELP)?,
                 wake == "1",
                 release,
@@ -187,6 +193,17 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 .map(|h| h.to_str().ok_or(HELP))
                 .transpose()?,
         )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "queue-reuse" || first == "queue-keep" {
+        let origin = args.next().ok_or(HELP)?;
+        let key = args.next().ok_or(HELP)?;
+        let (origin, key) = (origin.to_str().ok_or(HELP)?, key.to_str().ok_or(HELP)?);
+        if first == "queue-reuse" {
+            transfer::reuse(origin, key)?;
+        } else {
+            transfer::keep(origin, key)?;
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if first == "worker-control" {

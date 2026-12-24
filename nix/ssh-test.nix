@@ -264,6 +264,30 @@ pkgs.testers.runNixOSTest {
         for job in [source, early, late]:
             alice(f"compute clean {job}")
 
+    with subtest("jobs that share inputs transfer them to a worker once"):
+        members = alice(
+            "compute submit --array 1-3 --host worker2 --input project --no-checkpoint -- cat input"
+        ).splitlines()
+        alice(f"timeout 150 compute wait {' '.join(members)}")
+        origin = members[0]
+        dispatched = worker1.succeed("journalctl -u compute-dispatch.service -o cat")
+        t.assertEqual(dispatched.count(f"reuses the inputs of {origin} already on worker2"), 2)
+        kept = f"{queue}/.input-{origin}/tree/input"
+        # A fork shares the origin of the job it copies. Changing the kept
+        # copy shows that the worker used it instead of receiving another.
+        worker2.succeed(f"echo kept > {kept}")
+        fork = alice(f"compute submit --host worker2 --input-from {members[1]} --no-checkpoint -- cat input").strip()
+        alice(f"compute wait {fork}")
+        t.assertEqual(alice(f"compute logs {fork}").strip(), "kept")
+        # Without a kept copy, the scheduler sends the inputs again.
+        worker2.succeed(f"rm -r {queue}/.input-{origin}")
+        again = alice(f"compute submit --host worker2 --input-from {fork} --no-checkpoint -- cat input").strip()
+        alice(f"compute wait {again}")
+        t.assertEqual(alice(f"compute logs {again}").strip(), "data")
+        t.assertEqual(worker2.succeed(f"cat {kept}"), "data\n")
+        for job in members + [fork, again]:
+            alice(f"compute clean {job}")
+
     with subtest("a running job's working tree can be fetched from a snapshot"):
         steps = "echo half > partial; while ! test -e finish; do sleep 1; done; echo whole > partial"
         job = alice(f"compute submit --host worker2 --no-checkpoint -- sh -c '{steps}'").strip()

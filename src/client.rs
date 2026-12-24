@@ -99,10 +99,19 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
             .transpose()?;
         let Some(host) = remote else {
             let id = if queue::scheduling() {
+                let mut origin = None;
                 if let Some(source) = &fork {
                     upload = Some(crate::scheduler::fork_input(source)?);
+                    origin = Some(crate::scheduler::origin(&queue::root().join(source)));
                 }
-                crate::scheduler::hold(&data, upload.as_deref(), target, wake, release)?
+                crate::scheduler::hold(
+                    &data,
+                    upload.as_deref(),
+                    origin.as_deref(),
+                    target,
+                    wake,
+                    release,
+                )?
             } else if fork.is_some() {
                 return Err("--input-from needs a scheduler".into());
             } else {

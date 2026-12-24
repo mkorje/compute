@@ -511,8 +511,11 @@ tree as usual.
 `compute submit --input-from ID [OPTIONS] -- COMMAND` starts a new job, with
 its own ID and writable tree, from the original inputs of job ID instead of
 an upload. The scheduler clones them as a retry does, whether ID is held,
-running or finished, so many jobs can share one upload. Each worker still
-receives its own copy. A job whose inputs were released cannot be forked.
+running or finished, so many jobs can share one upload. A worker receives
+the inputs that array elements, forks and retries share only once. It
+keeps a copy hidden from jobs until an hour after the last job used it, or
+until it runs short of space, and copies it locally for later jobs. A job
+whose inputs were released cannot be forked.
 
 Inspect reports logical work-tree bytes (including staged inputs), image
 bytes and age, restore attempts, runtime and per-cgroup CPU and memory.
