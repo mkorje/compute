@@ -1153,11 +1153,11 @@ impl Preflight {
             self.after = None;
             return Ok(None);
         }
-        // Any restore tests the same path, whatever caused it.
+        // Any restore tests the same path, whatever caused it. On a full
+        // disk, try to record the result again later.
         if let Some(window) = self.restoring {
-            if self.since.elapsed() >= window {
+            if self.since.elapsed() >= window && publish(dir, PREFLIGHT, b"passed").is_ok() {
                 self.after = None;
-                publish(dir, PREFLIGHT, b"passed")?;
                 note(dir, "the job survived a restore from its checkpoint");
             }
             return Ok(None);
@@ -1173,7 +1173,11 @@ impl Preflight {
         };
         match crate::shutdown::request(&runtime) {
             Ok(()) => {
-                publish(dir, PREFLIGHT, b"testing")?;
+                // Without the record, a failed restore would go unexplained.
+                if let Err(err) = publish(dir, PREFLIGHT, b"testing") {
+                    note(dir, &format!("cannot test a restore: {err}"));
+                    return Ok(None);
+                }
                 let status = supervise::kill_all(child)?;
                 if status.signal() != Some(supervise::SIGKILL) {
                     return Ok(Some(finished(status)));
@@ -1185,7 +1189,7 @@ impl Preflight {
             Err(_) if child.try_wait()?.is_some() => Ok(None),
             Err(err) => {
                 let why = format!("untested, since its checkpoint failed: {err}");
-                publish(dir, PREFLIGHT, why.as_bytes())?;
+                let _ = publish(dir, PREFLIGHT, why.as_bytes());
                 note(dir, &format!("cannot test a restore: {err}"));
                 Ok(None)
             }
