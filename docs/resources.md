@@ -1,0 +1,194 @@
+# Resources and placement
+
+```sh
+compute nodes
+compute submit --cpus 4 --memory 8G --threads 4 --input . -- ./simulate
+compute submit --gpu --vram 6G --input . -- python train.py
+compute submit --disk 30G --memory 8G --input . -- ./simulate
+```
+
+## Requests
+
+| Option | Effect |
+|---|---|
+| `--cpus N` | Reserves N logical CPUs and sets the job's affinity to them |
+| `--memory SIZE` | Reserves RAM and kills the job if it uses more |
+| `--threads N` | Sets OMP_NUM_THREADS, OPENBLAS_NUM_THREADS, MKL_NUM_THREADS and RAYON_NUM_THREADS |
+| `--gpu` | Runs the job on the worker's GPU |
+| `--vram SIZE` | Requires this much free VRAM, and implies `--gpu` |
+| `--disk SIZE` | Reserves scratch and output space beside inputs and checkpoints |
+
+Sizes take bytes or a binary K, M, G or T suffix. Programs may change
+their thread counts or need flags of their own. No request changes a
+job's idle CPU priority.
+
+`--memory` is enforced with a cgroup v2 `memory.max` inside the limit
+shared by all of compute. Leave room for checkpoint helpers and file
+cache. A job that exceeds its limit is killed at once, without swapping
+first. `wait` then returns 137 and the result reads
+`failed (out of memory at the 16 GiB limit)`.
+
+## Running jobs side by side
+
+A worker runs as many CPU jobs at once as fit, up to its number of CPUs
+and `worker.maxJobs`. Only jobs with both `--cpus` and `--memory` share a
+worker. A job that omits either runs alone. The worker gives concurrent jobs
+disjoint CPUs. Each running job has its own service, with its own
+`/tmp`, network namespace, cgroup and checkpoint coordinator, so jobs
+cannot reach each other's temporary files.
+
+With the [monitor](workers.md#automatic-resource-management) enabled, the
+first CPU job and the GPU job start whenever they fit. A further CPU job
+starts only if its CPUs fit beside the CPUs that other work has recently
+used and a reserve of `worker.automatic.reserveCpuPercent` of all cores.
+None start while the monitor throttles compute, and starts are at least
+five seconds apart. Outside use counts at once when it rises and fades
+over about half a minute, so a brief lull starts nothing. Running jobs
+are never stopped to make room, though pressure can pause them.
+
+## How the scheduler places jobs
+
+Clients name no workers. The scheduler holds each job, shown as
+`waiting`, until some worker could start it at once: enough free CPUs,
+RAM, VRAM and disk, a GPU or CRIU if the job needs one, and no pause or
+drain. Among those workers it prefers the shortest queue, then for a job
+without `--gpu` a worker without a GPU, so that CPU work leaves GPU
+workers' CPUs and memory for GPU jobs, then the lowest load per CPU.
+
+Each pass probes every worker once and counts the jobs it assigns against
+that worker's free capacity. Jobs are placed by priority, then in
+submission order, and smaller jobs may start beside one that waits. Once
+a job has waited five minutes, it reserves the eligible worker with the
+most free CPUs, then RAM. Its request then counts against that worker in
+every pass, so later jobs cannot take what it waits for, while jobs that
+fit in the rest still start. Its status adds `held for this job`, and
+other jobs show `kept free for ID`. A job still unstarted two minutes
+after delivery, while another worker could start it, is withdrawn and
+placed again. Workers also check every request when a job arrives.
+
+`--host WORKER` limits a job to one worker. If every worker lacks enough
+CPUs, a GPU or CRIU, status says that no worker can run the job, and it
+waits until you cancel it or the fleet changes.
+
+`--wake` asks the scheduler to wake a worker by
+[Wake-on-LAN](workers.md#waking-workers) when no worker can start the
+job.
+
+## Reading compute nodes
+
+`compute nodes` probes every worker. FREE-CPUS and FREE-RAM-GiB are what
+running jobs, and the queued jobs a worker would start next, leave free,
+by the same calculation a worker makes before it starts a job: unclaimed
+cores, and RAM after the unused part of running jobs' requests. A job
+without `--cpus` or `--memory` leaves nothing free. RAM is the smaller of
+available memory and what compute's shared limit still allows. RUNNING
+counts started jobs and QUEUED the rest. Workers check again at launch,
+since a probe can go stale.
+
+ARCH and KERNEL identify the platform. ACCELERATOR shows the worker's GPU
+policy, and VRAM the free memory on its first NVIDIA GPU, or a dash if GPU
+access is off or `nvidia-smi` could not report it. Configured RAM and VRAM
+reserves reduce what is advertised, and a parked GPU offers no VRAM.
+DISK-GiB is queue capacity after the reserve and active commitments.
+
+STATE is online, draining, paused or unreachable. A paused worker says
+why: `manual`, `manual, GPU jobs only` or the monitor's reason, such as
+`monitor: io pressure`.
+
+`compute nodes --json` prints one record per worker, with `host`, `state`,
+`reason` (null unless paused), `cpus`, `free_cpus`, `load`,
+`memory_bytes`, `free_memory_bytes`, `vram_bytes`, `gpu_running`, `criu`,
+`running`, `queued`, `arch`, `accelerator`, `kernel` and `disk_bytes`. An
+unreachable worker has only `host` and `state`.
+
+## GPUs
+
+`worker.gpu.enable` adds a dedicated service that may open NVIDIA device
+zero. CPU services cannot open GPU devices. One queued GPU job runs at a
+time and reserves the whole device among compute's jobs, though programs
+outside compute can still use VRAM. At launch the worker checks VRAM
+again and sets `CUDA_VISIBLE_DEVICES` to the GPU's UUID. A failed check
+fails the job.
+
+`--gpu` jobs checkpoint with CRIU, which needs `worker.criu.enable`, unless
+they are submitted with `--no-checkpoint`. See
+[GPU jobs and CRIU](checkpoints.md#gpu-jobs-and-criu).
+
+Parking a GPU job, or a CRIU dump of one, moves its VRAM into host memory.
+The worker measures each GPU job's VRAM every two seconds and keeps that
+much host RAM, or `--vram` if larger, out of other jobs' admission. A GPU
+job's memory limit grows by the same amount, so its own parked state
+cannot exceed it. Before parking or dumping, the worker checks that the
+host can take the state now. If not, the job's CPU threads stop but its
+state stays on the device, and status shows `paused, GPU state on the
+device` with the shortfall. The worker retries every five seconds while
+the pause lasts. A dump that does not fit is skipped, and a planned stop
+then falls back as for any failed checkpoint.
+
+Parked state returns to the device only when it has free VRAM for the
+job's footprint. Until then the job stays stopped, and status shows
+`GPU state in host memory` with the reason. If the driver runs out of
+memory while restoring, the worker stops the job again and retries with
+backoff, up to every 30 seconds.
+
+## Disk space
+
+`--disk` requests space beyond the job's inputs and checkpoints. With
+`--disk 30G --memory 8G`, placement budgets 30 GiB, the inputs and three
+8 GiB images: the two newest checkpoints, which the worker keeps, and one
+being written. Checkpoint estimates use requested RAM plus VRAM, and
+before each dump the worker also checks the last image's size. Actual use
+depends on compression, the job's writes and changed snapshot extents.
+`--disk` is an admission request, not an enforced limit.
+
+`storage.reserveMiB` keeps space free on every filesystem compute writes,
+on workers and the scheduler alike. By default it keeps 5%, between
+64 MiB and 8 GiB. Input staging, collection, fetches and Nix copies check
+the destination first, and receiving rsync processes check during the
+transfer. The Nix estimate counts the entire closure, even paths already
+present.
+
+The worker checks free space about once a second. At the reserve it stops
+the job in RAM, without starting a dump, and resumes it when space
+returns. These checks cannot prevent bursts, other writers or a transfer
+in flight from using up the rest. Use a dedicated volume or quota where a
+full filesystem would harm other services.
+
+If a checkpoint cannot be finished, as on a full disk, the worker discards
+the partial image and later resumes the job from its last complete
+checkpoint, so work since then repeats. The job fails instead if its
+first checkpoint fails, or after three failed dumps without a newer
+image.
+
+Every five minutes the scheduler and workers remove abandoned uploads
+older than a day. Under disk pressure they also remove working trees and
+checkpoints of jobs whose results are safely collected.
+
+### Btrfs storage
+
+```nix
+services.compute.worker = {
+  snapshotWork = true;
+  storage.backend = "btrfs";
+  # Only after provisioning a dedicated parent qgroup for this queue
+  storage.quota = { group = "1/42"; limitMiB = 102400; };
+};
+```
+
+The default backend, `"auto"`, probes for native Btrfs snapshots, then
+falls back to reflinks and then to checked copies. Native mode makes a
+subvolume for each job's working tree, snapshots it with each checkpoint
+and restores by cloning the snapshot. Do not nest other subvolumes inside
+a job's tree, since snapshots would miss their contents. Native mode
+needs a dedicated Btrfs filesystem mounted with `user_subvol_rm_allowed`,
+which affects unprivileged deletion across that filesystem. The module
+never changes mount options or enables quota accounting.
+
+For an aggregate limit, start with an empty queue at the root of a Btrfs
+subvolume. Enable quotas and assign that subvolume to an existing,
+dedicated level-one qgroup before you set `storage.quota`. The
+`compute-quota` service checks the queue's membership and applies the
+limit to the group, and compute adds new job trees to it. The worker
+reads the group's counters and keeps another 5% of the limit, up to
+64 MiB, for metadata. The limit covers only the worker's queue. Removing
+the option leaves the limit on disk until an administrator changes it.

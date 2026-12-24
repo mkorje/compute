@@ -4,7 +4,7 @@ The goal is to submit a project from a laptop at university, close the laptop
 and collect results later. Workers should yield to foreground work and retain
 progress through interruptions. All clients submit through one scheduler.
 Checked items are implemented. Examples here describe the intended interface.
-See [README.md](README.md) for current behaviour and limitations.
+See [README.md](README.md) and [docs/](docs/) for current behaviour and limitations.
 
 ## Target workflow
 
@@ -209,7 +209,7 @@ compute submit --after-all process -- ./aggregate
 - [x] Implement named dependencies and joins across arrays.
 - [x] Specify failure, retry, cancellation and input handoff semantics.
 
-See README.md for success-only joins, per-element IDs and explicit data
+See [docs/jobs.md](docs/jobs.md#dependencies) for success-only joins, per-element IDs and explicit data
 handoff. tests/control.rs exercises submission recovery, worker execution,
 cleanup, retries and failure propagation. nix/ssh-test.nix follows a named
 dependency through an array and a join over SSH. The named three-element
@@ -408,7 +408,7 @@ Implemented `compute mode` choices are `unlimited`, `background`, `quiet`, `idle
 
 ### 8.1. Disk space · critical
 
-Phases 1–5 have initial implementations. See [Disk space](README.md#disk-space)
+Phases 1–5 have initial implementations. See [Disk space](docs/resources.md#disk-space)
 for the CLI, defaults and Btrfs prerequisites. Keep the reflink path available
 when upgrading old queues. Phases 6 and 7 are future work.
 
