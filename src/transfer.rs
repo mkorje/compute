@@ -275,10 +275,8 @@ pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path, snapshot: bool)
     let mut local = false;
     match host {
         Some(alias) if snapshot => {
-            let reply = Command::new("ssh")
-                .arg("--")
-                .arg(alias)
-                .args(["compute", "scheduler", "snapshot", id])
+            let reply = crate::client::on_scheduler(alias, "snapshot")
+                .arg(id)
                 .stderr(Stdio::inherit())
                 .output()?;
             if !reply.status.success() {
@@ -291,10 +289,8 @@ pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path, snapshot: bool)
             };
         }
         Some(alias) => {
-            if !Command::new("ssh")
-                .arg("--")
-                .arg(alias)
-                .args(["compute", "scheduler", "ready", id])
+            if !crate::client::on_scheduler(alias, "ready")
+                .arg(id)
                 .status()?
                 .success()
             {

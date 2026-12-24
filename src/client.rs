@@ -1,13 +1,21 @@
 use crate::{queue, select, transfer};
 use std::env;
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 use crate::help::usage;
 use crate::validate_name;
+
+/// `compute scheduler VERB ARGS` on the scheduler, over SSH. SSH runs it
+/// through a shell, so pass only fixed verbs and validated names.
+pub fn on_scheduler(host: &OsStr, verb: &str) -> Command {
+    let mut ssh = Command::new("ssh");
+    ssh.arg("--").arg(host).args(["compute", "scheduler", verb]);
+    ssh
+}
 
 pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error>> {
     let action = args
@@ -58,10 +66,8 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         if clean {
             // The fetched files are already synced, so a failed cleanup only warns.
             let removed = match &remote {
-                Some(host) => Command::new("ssh")
-                    .arg("--")
-                    .arg(host)
-                    .args(["compute", "scheduler", "clean", id])
+                Some(host) => on_scheduler(host, "clean")
+                    .arg(id)
                     .stdout(Stdio::null())
                     .status()?
                     .success(),
@@ -213,11 +219,8 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
 
     // SSH invokes a shell. Forward only the fixed verbs and validated names.
     if let Some(host) = remote {
-        return Err(Command::new("ssh")
-            .arg("--")
-            .arg(host)
-            .args(["compute", "scheduler"])
-            .args(args)
+        return Err(on_scheduler(&host, action)
+            .args(&args[1..])
             .args(worker.iter().flat_map(|w| ["--host", w]))
             .exec()
             .into());
@@ -297,10 +300,7 @@ fn wait(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error
         return Err(usage("wait").into());
     }
     if let Some(host) = remote {
-        return Err(Command::new("ssh")
-            .arg("--")
-            .arg(host)
-            .args(["compute", "scheduler", "wait"])
+        return Err(on_scheduler(&host, "wait")
             .args(any.then_some("--any"))
             .args(json.then_some("--json"))
             .args(&ids)
