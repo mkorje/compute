@@ -16,7 +16,6 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -702,13 +701,11 @@ pub fn choose(dir: &Path) -> Result<()> {
         "compute: checkpoint generation {newest} is damaged ({why}), \
          so the job resumes from generation {previous}"
     );
-    let link = dir.join(".current.tmp");
-    if link.is_symlink() {
-        fs::remove_file(&link)?;
-    }
-    symlink(PathBuf::from("images").join(previous.to_string()), &link)?;
-    fs::rename(&link, dir.join("current"))?;
-    File::open(dir)?.sync_all()?;
+    queue::repoint(
+        dir,
+        "current",
+        &Path::new("images").join(previous.to_string()),
+    )?;
     crate::btrfs::remove(&images.join(newest.to_string()))?;
     Ok(())
 }
@@ -800,13 +797,11 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
     let complete = images.join(number.to_string());
     fs::rename(&partial, &complete)?;
     File::open(&images)?.sync_all()?;
-    let link = dir.join(".current.tmp");
-    if link.is_symlink() {
-        fs::remove_file(&link)?;
-    }
-    symlink(PathBuf::from("images").join(number.to_string()), &link)?;
-    fs::rename(&link, dir.join("current"))?;
-    File::open(dir)?.sync_all()?;
+    queue::repoint(
+        dir,
+        "current",
+        &Path::new("images").join(number.to_string()),
+    )?;
     if let Err(err) = retire(dir) {
         eprintln!("compute: could not retire old CRIU checkpoint: {err}");
     }
@@ -1028,6 +1023,7 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn a_planted_fifo_or_link_in_a_generation_is_never_opened() {

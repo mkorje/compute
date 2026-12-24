@@ -177,6 +177,18 @@ pub fn publish(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// Point the symlink NAME in DIR at TARGET, atomically and durably.
+pub fn repoint(dir: &Path, name: &str, target: &Path) -> io::Result<()> {
+    let tmp = dir.join(format!(".{name}.tmp"));
+    match fs::remove_file(&tmp) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    std::os::unix::fs::symlink(target, &tmp)?;
+    fs::rename(tmp, dir.join(name))?;
+    File::open(dir)?.sync_all()
+}
+
 pub struct Submission {
     pub environment: Option<String>,
     pub request: crate::resources::Request,

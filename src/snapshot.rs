@@ -1,7 +1,6 @@
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -475,13 +474,7 @@ impl Snapshots {
             let _ = crate::btrfs::remove(&slot);
             return Err(err);
         }
-        let link = dir.join("next");
-        if link.is_symlink() {
-            fs::remove_file(&link)?;
-        }
-        symlink(next, &link)?;
-        fs::rename(link, current)?;
-        File::open(dir)?.sync_all()?;
+        crate::queue::repoint(dir, "current", Path::new(next))?;
         // Keep the pair before as the one to fall back on, once the pointer
         // is durable, and retire the one before that.
         let old = dir.join(if next == "a" { "b" } else { "a" });
@@ -542,13 +535,7 @@ impl Snapshots {
                 crate::btrfs::remove(&slot)?;
             }
             fs::rename(&previous, &slot)?;
-            let link = self.dir.join("next");
-            if link.is_symlink() {
-                fs::remove_file(&link)?;
-            }
-            symlink(free, &link)?;
-            fs::rename(link, &current)?;
-            File::open(&self.dir)?.sync_all()?;
+            crate::queue::repoint(&self.dir, "current", Path::new(free))?;
             crate::btrfs::remove(&self.dir.join(damaged))?;
         }
         restore_work(&self.dir, &self.work)?;
@@ -636,6 +623,7 @@ impl Drop for Snapshots {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn rotation_preserves_current_even_on_failure() {
