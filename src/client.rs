@@ -6,9 +6,24 @@ use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-use crate::{HELP, validate_name};
+use crate::help::usage;
+use crate::validate_name;
 
 pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error>> {
+    let action = args
+        .first()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let mut action = action.as_str();
+    // Other compute processes also send these internal verbs.
+    if crate::help::find(action).is_none()
+        && !matches!(action, "follow" | "ready" | "load" | "snapshot")
+    {
+        return Err(crate::help::unknown(action).into());
+    }
+    // Usage errors name the command as the user typed it.
+    let topic = action;
     let remote = if client {
         let name = env::var("COMPUTE_SCHEDULER")
             .map_err(|_| "set COMPUTE_SCHEDULER to the scheduler SSH alias")?;
@@ -20,32 +35,24 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     } else {
         None
     };
-    if args.first().is_some_and(|a| a == "logs") && args.get(1).is_some_and(|a| a == "-f") {
+    if action == "logs" && args.get(1).is_some_and(|a| a == "-f") {
         args.remove(1);
         args[0] = "follow".into();
+        action = "follow";
     }
-    if args.first().is_some_and(|a| a == "inspect")
-        && args.get(1).is_some_and(|a| a == "--json")
-        && args.len() == 3
-    {
+    if action == "inspect" && args.get(1).is_some_and(|a| a == "--json") && args.len() == 3 {
         args.swap(1, 2);
     }
-    if args.first().is_some_and(|a| a == "wait") {
+    if action == "wait" {
         return wait(&args[1..], remote);
     }
-    let action = args
-        .first()
-        .and_then(|s| s.to_str())
-        .ok_or(HELP)?
-        .to_owned();
-    let action = action.as_str();
     let option = args
         .get(1)
         .filter(|a| action == "fetch" && (*a == "--clean" || *a == "--snapshot"));
     let clean = option.is_some_and(|a| a == "--clean");
     let skip = option.is_some() as usize;
     if action == "fetch" && args.len() == 3 + skip {
-        let id = args[1 + skip].to_str().ok_or(HELP)?;
+        let id = args[1 + skip].to_str().ok_or_else(|| usage(topic))?;
         let snapshot = option.is_some_and(|a| a == "--snapshot");
         transfer::fetch(remote.as_deref(), id, args[2 + skip].as_ref(), snapshot)?;
         if clean {
@@ -80,7 +87,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
             .as_deref()
             .unwrap_or("auto".as_ref())
             .to_str()
-            .ok_or(HELP)?;
+            .ok_or_else(|| usage(topic))?;
         validate_name(target)?;
         if target.starts_with('-') {
             return Err("invalid worker".into());
@@ -151,19 +158,25 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     if matches!(action, "pause" | "resume" | "mode")
         && let Some(i) = args.iter().position(|arg| arg == "--host")
     {
-        let host = args.get(i + 1).and_then(|s| s.to_str()).ok_or(HELP)?;
+        let host = args
+            .get(i + 1)
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| usage(topic))?;
         validate_name(host)?;
         if host.starts_with('-') || !(client || queue::scheduling()) {
-            return Err(HELP.into());
+            return Err(usage(topic).into());
         }
         worker = Some(host.to_owned());
         args.drain(i..i + 2);
     }
     let name = args
         .get(1)
-        .map(|arg| arg.to_str().ok_or(HELP))
+        .map(|arg| arg.to_str().ok_or_else(|| usage(topic)))
         .transpose()?;
-    let extra = args.get(2).map(|s| s.to_str().ok_or(HELP)).transpose()?;
+    let extra = args
+        .get(2)
+        .map(|s| s.to_str().ok_or_else(|| usage(topic)))
+        .transpose()?;
     let queued = name.is_some_and(queue::is_id);
     let valid = match (action, name, extra) {
         ("clean", Some("--older-than"), Some(age)) => {
@@ -189,12 +202,12 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         _ => false,
     };
     if args.len() > 3 || !valid {
-        return Err(HELP.into());
+        return Err(usage(topic).into());
     }
     if let Some(name) = name {
         validate_name(name)?;
         if action == "drain" && name.starts_with('-') {
-            return Err(HELP.into());
+            return Err(usage(topic).into());
         }
     }
 
@@ -226,7 +239,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
                 println!("{id}");
                 Ok(())
             }
-            _ => crate::jobs::clean(extra.ok_or(HELP)?),
+            _ => crate::jobs::clean(extra.ok_or_else(|| usage(topic))?),
         };
     }
     if let ("wake", Some(target)) = (action, name) {
@@ -253,7 +266,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
             println!("No queue on this host");
             Ok(())
         }
-        _ => Err(HELP.into()),
+        _ => Err(usage(topic).into()),
     }
 }
 
@@ -269,7 +282,7 @@ fn remove(id: &str) -> Result<(), Box<dyn Error>> {
 fn wait(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error>> {
     let (mut any, mut json, mut ids) = (false, false, Vec::new());
     for arg in args {
-        match arg.to_str().ok_or(HELP)? {
+        match arg.to_str().ok_or_else(|| usage("wait"))? {
             "--any" => any = true,
             "--json" => json = true,
             id if queue::is_id(id) => {
@@ -277,11 +290,11 @@ fn wait(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error
                     ids.push(id);
                 }
             }
-            _ => return Err(HELP.into()),
+            _ => return Err(usage("wait").into()),
         }
     }
     if ids.is_empty() {
-        return Err(HELP.into());
+        return Err(usage("wait").into());
     }
     if let Some(host) = remote {
         return Err(Command::new("ssh")

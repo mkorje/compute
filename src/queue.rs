@@ -257,15 +257,24 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
     let mut host = None;
     let mut release = false;
     let mut fork = None;
+    let usage = crate::help::usage;
     loop {
-        let flag = args.next().and_then(|a| a.to_str()).ok_or(crate::HELP)?;
-        let mut value = || args.next().ok_or(crate::HELP);
+        let flag = args
+            .next()
+            .ok_or_else(|| format!("missing -- before the command\n{}", usage("submit")))?
+            .to_str()
+            .ok_or_else(|| usage("submit"))?;
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("{flag} needs a value\n{}", usage("submit")))
+        };
         match flag {
             "--" => break,
             "--after" | "--after-all" | "--array" | "--name" | "--description" | "--priority"
-            | "--retries" | "--time-limit" | "--preflight" => job
-                .meta
-                .set(&flag[2..], value()?.to_str().ok_or(crate::HELP)?)?,
+            | "--retries" | "--time-limit" | "--preflight" => job.meta.set(
+                &flag[2..],
+                value()?.to_str().ok_or_else(|| usage("submit"))?,
+            )?,
             "--criu" => job.criu = true,
             "--devshell" | "--flake" | "--package" if nix.is_none() => {
                 nix = Some((flag[2..].to_owned(), value()?.clone()))
@@ -276,7 +285,7 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
                 let id = value()?
                     .to_str()
                     .filter(|id| is_id(id))
-                    .ok_or(crate::HELP)?;
+                    .ok_or_else(|| usage("submit"))?;
                 fork = Some(id.to_owned());
             }
             "--wake" => wake = true,
@@ -288,14 +297,15 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
             "--interval" => {
                 job.interval = value()?
                     .to_str()
-                    .ok_or(crate::HELP)?
+                    .ok_or_else(|| usage("submit"))?
                     .parse::<std::num::NonZeroU32>()?
                     .get()
             }
-            "--disk" | "--cpus" | "--memory" | "--threads" | "--vram" => job
-                .request
-                .set(&flag[2..], value()?.to_str().ok_or(crate::HELP)?)?,
-            _ => return Err(crate::HELP.into()),
+            "--disk" | "--cpus" | "--memory" | "--threads" | "--vram" => job.request.set(
+                &flag[2..],
+                value()?.to_str().ok_or_else(|| usage("submit"))?,
+            )?,
+            _ => return Err(format!("unknown option {flag}\n{}", usage("submit")).into()),
         }
     }
     if input.is_some() && fork.is_some() {

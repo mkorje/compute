@@ -319,6 +319,36 @@ fn management() {
 }
 
 #[test]
+fn help_lists_every_command_and_a_bad_call_shows_its_usage() {
+    let compute = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_compute"))
+            .env("COMPUTE_SCHEDULER", "invalid-test")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let text = |out: Output| String::from_utf8(out.stdout).unwrap();
+    let overview = text(compute(&["--help"]));
+    for verb in [
+        "submit", "inspect", "clean", "nodes", "drain", "mode", "wake",
+    ] {
+        assert!(
+            overview.contains(&format!("\n  {verb} ")),
+            "{verb} in {overview}"
+        );
+    }
+    let page = text(compute(&["help", "submit"]));
+    assert!(page.contains("--preflight DURATION"), "{page}");
+    assert_eq!(text(compute(&["submit", "--gpu", "--help"])), page);
+    assert_eq!(text(compute(&["worker", "submit", "--help"])), page);
+    let bad = compute(&["logs"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("usage: compute logs [-f] ID"));
+    let unknown = compute(&["frobnicate"]);
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown command 'frobnicate'"));
+}
+
+#[test]
 fn jobs_report_one_line_of_progress() {
     let q = Queue::new("progress");
     let script = "printf 'first\\nsecond\\tline\\n\\n' >> \"$COMPUTE_PROGRESS\" && touch reported \

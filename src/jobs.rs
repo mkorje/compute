@@ -913,7 +913,7 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             publish(&d, "checkpoint", b"")?;
             println!("checkpoint requested");
         }
-        _ => return Err(crate::HELP.into()),
+        _ => return Err(crate::help::usage(action).into()),
     }
     Ok(())
 }

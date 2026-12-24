@@ -8,6 +8,7 @@ mod clock;
 mod compat;
 mod criu;
 mod gate;
+mod help;
 mod jobs;
 mod keeper;
 mod landlock;
@@ -36,31 +37,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-const HELP: &str = "Usage:
-  compute submit [--host WORKER] [--wake] [--input DIR|--input-from ID [--release-input]] [--criu] [--interval SECONDS|--no-checkpoint] -- COMMAND [ARG...]
-    [--cpus N] [--memory SIZE] [--disk SIZE] [--threads N] [--gpu] [--vram SIZE] (before --)
-    [--devshell FLAKE | --package INSTALLABLE | --flake INSTALLABLE]
-    [--array FIRST-LAST] [--after ID|NAME] [--after-all ID|NAME]
-    [--name TEXT] [--description TEXT] [--time-limit 2h] [--retries N] [--priority high|normal|low]
-    [--preflight 10m|--no-preflight]
-  compute nodes
-  compute status [ID]
-  compute checkpoint|retry|pause|resume|cancel ID
-  compute inspect ID [--json]
-  compute wait [--any] [--json] ID...
-  compute logs [-f] ID
-  compute priority ID high|normal|low
-  compute clean ID | --older-than 30d
-  compute wake WORKER
-  compute fetch [--clean|--snapshot] ID NEW_DIR
-  compute pause [--gpu] [--host WORKER] | resume [--host WORKER]
-  compute drain WORKER
-  compute mode [--host WORKER] [background|quiet|idle-only|disabled|unlimited|default]
-
-Set COMPUTE_SCHEDULER to the scheduler SSH alias. Submissions are durable.
-Omit --host for automatic placement. Use the returned ID for all controls.
---criu checkpoints with CRIU, which also saves CUDA state, on workers that
-enable it.";
+/// Internal commands that other compute processes run report only this.
+const INVALID: &str = "invalid arguments for an internal command";
 
 fn validate_name(name: &str) -> Result<(), Box<dyn Error>> {
     if name.is_empty()
@@ -95,6 +73,24 @@ fn agree(criu: bool) -> Result<(), Box<dyn Error>> {
     }
 }
 
+/// What a request for help asks about: None for the overview, or one
+/// command. Help for a job's own command, after "--", is not compute's.
+fn help_topic<'a>(words: &[&'a str]) -> Option<Option<&'a str>> {
+    match words {
+        [] | ["--help" | "-h"] | ["help"] => Some(None),
+        ["help", topic, ..] => Some(Some(topic)),
+        ["scheduler" | "worker", rest @ ..]
+            if rest.first().is_some_and(|w| help::find(w).is_some()) =>
+        {
+            help_topic(rest)
+        }
+        [verb, rest @ ..] if help::find(verb).is_some() && help::requested(rest) => {
+            Some(Some(verb))
+        }
+        _ => None,
+    }
+}
+
 fn run() -> Result<ExitCode, Box<dyn Error>> {
     // Only compute-keeper uses a CRIU worker's capabilities, which systemd
     // also hands to the unit's other processes, such as ExecStop.
@@ -103,15 +99,29 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     if let Some(action) = env::var_os("CRTOOLS_SCRIPT_ACTION") {
         return Ok(criu::hook(&action));
     }
-    let mut args = env::args_os().skip(1);
-    let first = args.next().unwrap_or_default();
-    if first.is_empty() || first == "--help" || first == "-h" {
-        println!("{HELP}");
+    let words: Vec<OsString> = env::args_os().skip(1).collect();
+    let text: Vec<&str> = words.iter().map(|w| w.to_str().unwrap_or("")).collect();
+    if let Some(topic) = help_topic(&text) {
+        match topic {
+            None => println!("{}", help::overview()),
+            Some(name) => {
+                println!(
+                    "{}",
+                    help::page(help::find(name).ok_or_else(|| help::unknown(name))?)
+                )
+            }
+        }
         return Ok(ExitCode::SUCCESS);
     }
+    if text == ["--version"] {
+        println!("compute {}", env!("CARGO_PKG_VERSION"));
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut args = words.into_iter();
+    let first = args.next().unwrap_or_default();
     if first == "ssh-gate" {
-        let role = args.next().ok_or(HELP)?;
-        gate::serve(role.to_str().ok_or(HELP)?)?;
+        let role = args.next().ok_or(INVALID)?;
+        gate::serve(role.to_str().ok_or(INVALID)?)?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "checkpoint-active" {
@@ -140,8 +150,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         queue::enter_scheduler();
     }
     if first == "scheduler-space" || first == "queue-space" {
-        let target = args.next().ok_or(HELP)?;
-        println!("{}", storage::probe(target.to_str().ok_or(HELP)?)?);
+        let target = args.next().ok_or(INVALID)?;
+        println!("{}", storage::probe(target.to_str().ok_or(INVALID)?)?);
         return Ok(ExitCode::SUCCESS);
     }
     if first == "dispatch" {
@@ -149,13 +159,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-hold" {
-        let target = args.next().ok_or(HELP)?;
-        let wake = args.next().ok_or(HELP)?;
+        let target = args.next().ok_or(INVALID)?;
+        let wake = args.next().ok_or(INVALID)?;
         let token = args.next();
         let mut origin = None;
         let token = match token
             .as_deref()
-            .map(|s| s.to_str().ok_or(HELP))
+            .map(|s| s.to_str().ok_or(INVALID))
             .transpose()?
         {
             // A job ID asks for a copy of that job's original inputs.
@@ -173,7 +183,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 &queue::payload()?,
                 token.as_deref(),
                 origin.as_deref(),
-                target.to_str().ok_or(HELP)?,
+                target.to_str().ok_or(INVALID)?,
                 wake == "1",
                 release,
             )?
@@ -184,23 +194,26 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         first.to_str(),
         Some("queue-deliver" | "queue-poll" | "queue-withdraw" | "queue-ack")
     ) {
-        let id = args.next().ok_or(HELP)?;
-        let key = args.next().ok_or(HELP)?;
+        let id = args.next().ok_or(INVALID)?;
+        let key = args.next().ok_or(INVALID)?;
         let host = args.next();
         scheduler::worker(
             first.to_str().unwrap(),
-            id.to_str().ok_or(HELP)?,
-            key.to_str().ok_or(HELP)?,
+            id.to_str().ok_or(INVALID)?,
+            key.to_str().ok_or(INVALID)?,
             host.as_deref()
-                .map(|h| h.to_str().ok_or(HELP))
+                .map(|h| h.to_str().ok_or(INVALID))
                 .transpose()?,
         )?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-reuse" || first == "queue-keep" {
-        let origin = args.next().ok_or(HELP)?;
-        let key = args.next().ok_or(HELP)?;
-        let (origin, key) = (origin.to_str().ok_or(HELP)?, key.to_str().ok_or(HELP)?);
+        let origin = args.next().ok_or(INVALID)?;
+        let key = args.next().ok_or(INVALID)?;
+        let (origin, key) = (
+            origin.to_str().ok_or(INVALID)?,
+            key.to_str().ok_or(INVALID)?,
+        );
         if first == "queue-reuse" {
             transfer::reuse(origin, key)?;
         } else {
@@ -209,11 +222,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::SUCCESS);
     }
     if first == "worker-control" {
-        let id = args.next().ok_or(HELP)?;
-        let key = args.next().ok_or(HELP)?;
+        let id = args.next().ok_or(INVALID)?;
+        let key = args.next().ok_or(INVALID)?;
         scheduler::control(
-            id.to_str().ok_or(HELP)?,
-            key.to_str().ok_or(HELP)?,
+            id.to_str().ok_or(INVALID)?,
+            key.to_str().ok_or(INVALID)?,
             args.collect(),
         )?;
         return Ok(ExitCode::SUCCESS);
@@ -226,9 +239,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         client::manage(env::args_os().skip(1).collect(), true)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let action = args.next().ok_or(HELP)?;
-    let name = args.next().ok_or(HELP)?;
-    let dir = job_dir(name.to_str().ok_or(HELP)?)?;
+    let action = args.next().ok_or(INVALID)?;
+    let name = args.next().ok_or(INVALID)?;
+    let dir = job_dir(name.to_str().ok_or(INVALID)?)?;
     // The drain runs every job inside its sandbox, from the job's directory.
     let root = dir
         .ancestors()
@@ -250,19 +263,24 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     let open_snapshots = || snapshot::Snapshots::open(&dir, root.join("work"));
     match action.to_str() {
         Some("run") => {
-            let mut separator = args.next().ok_or(HELP)?;
+            let mut separator = args.next().ok_or(INVALID)?;
             let mut interval = NonZeroU32::new(3600).unwrap();
             if separator == "--interval" {
-                interval = args.next().ok_or(HELP)?.to_str().ok_or(HELP)?.parse()?;
-                separator = args.next().ok_or(HELP)?;
+                interval = args
+                    .next()
+                    .ok_or(INVALID)?
+                    .to_str()
+                    .ok_or(INVALID)?
+                    .parse()?;
+                separator = args.next().ok_or(INVALID)?;
             }
             let criu = separator == "--criu";
             if criu {
-                separator = args.next().ok_or(HELP)?;
+                separator = args.next().ok_or(INVALID)?;
             }
             agree(criu)?;
             if separator != "--" || args.len() == 0 {
-                return Err(HELP.into());
+                return Err(INVALID.into());
             }
             let job: Vec<OsString> = args.collect();
             DirBuilder::new()
@@ -384,7 +402,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                     .args(images);
             }
         }
-        _ => return Err(HELP.into()),
+        _ => return Err(INVALID.into()),
     }
     if criu_job.is_none() {
         // DMTCP's coordinator and the job write only their own trees and

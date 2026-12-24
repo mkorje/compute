@@ -24,6 +24,8 @@ practical and ordinary commands such as `compute status` over SSH.
   live job tree. Snapshots copy through an O_NOFOLLOW handle instead.
   Without a native Btrfs snapshot, the copy locks the job's freeze file,
   and its drain freezes the job's cgroup until the lock is released.
+- src/help.rs holds a help page for each user command. Give every new
+  command or option one, since `compute help` lists only those pages.
 - src/client.rs and transfer.rs handle client SSH and rsync.
   Preserve argument boundaries. Submission uses a length-prefixed payload.
   Clients use COMPUTE_SCHEDULER only. src/select.rs probes the scheduler inventory.

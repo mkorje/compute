@@ -127,7 +127,7 @@ pub fn command(choice: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
                     fs::File::open(queue::root())?.sync_all()?;
                 }
             }
-            _ => return Err(crate::HELP.into()),
+            _ => return Err(crate::help::usage("mode").into()),
         }
     }
     println!("Requested mode: {}", profile());
