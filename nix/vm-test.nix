@@ -22,6 +22,26 @@ let
     if not child:
         sys.exit(helper.wait())
   '';
+  # Freezes a job's cgroup as soon as one of its processes starts writing a
+  # checkpoint image, before most of the image reaches the disk.
+  freezeOnDump = pkgs.writeText "freeze-on-dump.py" ''
+    import os, sys, time
+    task, control = sys.argv[1:]
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        for generation in os.scandir(task):
+            if not generation.name.startswith("generation-"):
+                continue
+            try:
+                names = os.listdir(generation.path)
+            except OSError:
+                continue
+            if any(name.endswith(".temp") for name in names):
+                with open(control, "w") as freeze:
+                    freeze.write("1")
+                sys.exit()
+    sys.exit("no dump started")
+  '';
   # Reports what a queued job can reach outside its own directory.
   probe = pkgs.writeText "probe.py" ''
     import os, socket, sys
@@ -266,40 +286,29 @@ pkgs.testers.runNixOSTest {
         count = wait_for_lines(count + 20)
 
     with subtest("a dump that runs out of space resumes from the last complete pair"):
-        group = "/run/compute-quota/group"
         filler = f"{queue}/filler"
         worker.succeed(job_running)
-        # The dump must still be writing when the quota fills, so try again
-        # if it finished first.
-        for attempt in range(3):
-            worker.succeed(f"btrfs filesystem sync {queue}")
-            limit = int(worker.succeed(f"cat {group}/max_referenced"))
-            used = int(worker.succeed(f"cat {group}/referenced"))
-            image = sum(map(int, worker.succeed(f"stat -L -c %s {task}/current/*.dmtcp").split()))
-            reserve = min(limit // 20, 64 << 20)
-            # Leave room for the checkpoint's own disk check, then use up the
-            # rest of the quota once the next periodic dump has begun.
-            worker.succeed(
-                f"fallocate -l {limit - used - reserve - image - (2 << 20)} {filler}",
-                f"btrfs filesystem sync {queue}",
-                f"timeout 30 sh -c 'until ls {task}/generation-*/*.temp; do :; done' > /dev/null 2>&1"
-                f" && dd if=/dev/zero of={filler}2 bs=64k 2> /dev/null || true",
-            )
-            try:
-                # A job that finished its dump stays suspended in memory instead.
-                worker.wait_until_fails(job_running, timeout=15)
-                break
-            except Exception:
-                worker.succeed(f"rm -f {filler} {filler}2", f"btrfs filesystem sync {queue}")
-        else:
-            print(worker.execute(f"tail -n 20 {job}/log; ls -la {task}")[1])
-            raise Exception("every dump finished before the quota filled")
+        # The job freezes as soon as a dump starts writing, and the test fills
+        # the quota before thawing it. A manual checkpoint waits for the
+        # frozen coordinator meanwhile, so the drain cannot notice the full
+        # disk and suspend the job first.
+        group = worker.succeed("systemctl show -P ControlGroup compute-queue.service").strip()
+        freeze = f"/sys/fs/cgroup{group}/workload/cgroup.freeze"
+        worker.succeed(f"systemd-run --unit=freeze-on-dump --collect ${python} ${freezeOnDump} {task} {freeze}")
+        as_tester(f"compute worker checkpoint {job_id}")
+        worker.wait_until_succeeds(f"grep -qx 'frozen 1' {freeze.removesuffix('freeze')}events", timeout=60)
+        worker.wait_until_succeeds(f"test ! -e {job}/checkpoint", timeout=10)
+        worker.succeed(
+            f"dd if=/dev/zero of={filler} bs=64k 2> /dev/null || true",
+            f"echo 0 > {freeze}",
+        )
+        worker.wait_until_fails(job_running, timeout=15)
         count = lines()
         # The job waits for room, and its drain neither exits nor fails it.
         worker.sleep(3)
         worker.fail(job_running)
         worker.succeed("systemctl is-active compute-queue.service", f"test ! -e {job}/result")
-        worker.succeed(f"rm -f {filler} {filler}2", f"btrfs filesystem sync {queue}")
+        worker.succeed(f"rm -f {filler}", f"btrfs filesystem sync {queue}")
         # If a process other than the job's first ended, the others wait
         # half a minute for its image before the job ends.
         try:
