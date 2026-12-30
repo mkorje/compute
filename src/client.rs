@@ -4,6 +4,7 @@ use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::help::usage;
@@ -180,17 +181,32 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
 }
 
 fn fetch(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error>> {
-    let (option, rest) = match args {
-        [flag, rest @ ..] if flag == "--clean" || flag == "--snapshot" => (Some(flag), rest),
-        rest => (None, rest),
+    let (mut clean, mut snapshot, mut input, mut rest) = (false, false, None, args);
+    let (id, destination) = loop {
+        rest = match rest {
+            [flag, rest @ ..] if flag == "--clean" => {
+                clean = true;
+                rest
+            }
+            [flag, rest @ ..] if flag == "--snapshot" => {
+                snapshot = true;
+                rest
+            }
+            [flag, dir, rest @ ..] if flag == "--input" => {
+                input = Some(Path::new(dir));
+                rest
+            }
+            [id, destination] => break (id, destination),
+            _ => return Err(usage("fetch").into()),
+        };
     };
-    let [id, destination] = rest else {
+    // Cleaning needs a finished job, and a snapshot is for an unfinished one.
+    if clean && snapshot {
         return Err(usage("fetch").into());
-    };
+    }
     let id = id.to_str().ok_or_else(|| usage("fetch"))?;
-    let snapshot = option.is_some_and(|a| a == "--snapshot");
-    transfer::fetch(remote.as_deref(), id, destination.as_ref(), snapshot)?;
-    if option.is_some_and(|a| a == "--clean") {
+    transfer::fetch(remote.as_deref(), id, destination.as_ref(), snapshot, input)?;
+    if clean {
         // The fetched files are already synced, so a failed cleanup only warns.
         let removed = match &remote {
             Some(host) => on_scheduler(host, "clean")

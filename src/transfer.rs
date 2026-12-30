@@ -45,13 +45,24 @@ pub fn receive(cmd: &mut Command, dir: &Path) -> Result<()> {
     }
 }
 
-// With a BASIS, the receiver links the files it already holds in that
-// directory, once their checksums match.
-fn rsync(source: &OsStr, destination: &OsStr, basis: Option<&OsStr>) -> Command {
+/// A directory whose files the receiver uses instead of receiving them, once
+/// their checksums match.
+#[derive(Clone, Copy)]
+enum Basis<'a> {
+    /// Link them, so nobody may change them in place afterwards.
+    Link(&'a OsStr),
+    Copy(&'a OsStr),
+}
+
+fn rsync(source: &OsStr, destination: &OsStr, basis: Option<Basis>) -> Command {
     let mut cmd = Command::new("rsync");
     cmd.args(["-rltp", "--safe-links", "--chmod=Du+rwx", "--fsync"]);
     if let Some(basis) = basis {
-        cmd.arg("--checksum").arg("--link-dest").arg(basis);
+        let (option, dir) = match basis {
+            Basis::Link(dir) => ("--link-dest", dir),
+            Basis::Copy(dir) => ("--copy-dest", dir),
+        };
+        cmd.arg("--checksum").arg(option).arg(dir);
     }
     cmd.arg("--").arg(source).arg(destination);
     cmd
@@ -122,7 +133,11 @@ pub fn stage_as(
         None
     };
     let basis = offered.then(|| crate::offer::basis(token));
-    let mut cmd = rsync(&source, &dest, basis.as_deref().map(OsStr::new));
+    let mut cmd = rsync(
+        &source,
+        &dest,
+        basis.as_deref().map(|dir| Basis::Link(dir.as_ref())),
+    );
     if let Err(err) = run(&mut cmd, host.is_none().then(queue::root).as_deref()) {
         // A remote host reclaims an abandoned upload after a day.
         if host.is_none() && Path::new(&dest).symlink_metadata().is_ok() {
@@ -283,7 +298,7 @@ pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path) -> Result<()> {
         fs::create_dir(dest)?;
     }
     let config = crate::scheduler::SSH_CONFIG;
-    let copy = |basis: Option<&OsStr>| {
+    let copy = |basis: Option<Basis>| {
         let mut cmd = rsync(&source, dest.as_os_str(), basis);
         if Path::new(config).is_file() {
             cmd.env("RSYNC_RSH", format!("ssh -F {config}"));
@@ -291,7 +306,7 @@ pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path) -> Result<()> {
         receive(&mut cmd, dir)
     };
     if let Some(inputs) = crate::scheduler::inputs(dir) {
-        match copy(Some(inputs.canonicalize()?.as_os_str())) {
+        match copy(Some(Basis::Link(inputs.canonicalize()?.as_os_str()))) {
             // rsync syncs only the files it receives, not the links.
             Ok(()) => return Ok(sync(dest)?),
             // A worker from before this refuses to compare checksums.
@@ -302,10 +317,22 @@ pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path) -> Result<()> {
 }
 
 /// Copy a job's collected working tree to DESTINATION. With SNAPSHOT, an
-/// unfinished job's tree comes from a stable copy taken now.
-pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path, snapshot: bool) -> Result<()> {
+/// unfinished job's tree comes from a stable copy taken now. Files that this
+/// host already HOLDS in a directory, such as the job's inputs, are copied
+/// from there.
+pub fn fetch(
+    host: Option<&OsStr>,
+    id: &str,
+    destination: &Path,
+    snapshot: bool,
+    holds: Option<&Path>,
+) -> Result<()> {
     if !queue::is_id(id) {
         return Err("expected a queue job ID".into());
+    }
+    let holds = holds.map(Path::canonicalize).transpose()?;
+    if holds.as_ref().is_some_and(|dir| !dir.is_dir()) {
+        return Err("input must be a directory".into());
     }
     let mut part = "work".to_owned();
     let mut local = false;
@@ -345,7 +372,7 @@ pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path, snapshot: bool)
     } else {
         format!("{id}/{part}/")
     };
-    let copied = copy_out(host, id, &relative, destination);
+    let copied = copy_out(host, id, &relative, destination, holds.as_deref());
     if local {
         let removed = freeze(id, true);
         return copied.and(removed);
@@ -357,7 +384,13 @@ pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path, snapshot: bool)
 /// another two connections.
 const WORTHWHILE: u64 = 4 << 20;
 
-fn copy_out(host: Option<&OsStr>, id: &str, relative: &str, destination: &Path) -> Result<()> {
+fn copy_out(
+    host: Option<&OsStr>,
+    id: &str,
+    relative: &str,
+    destination: &Path,
+    holds: Option<&Path>,
+) -> Result<()> {
     let source = location(queue::SCHEDULER_ROOT, host, relative)?;
     fs::create_dir(destination)?;
     let dest = destination.canonicalize()?;
@@ -380,11 +413,19 @@ fn copy_out(host: Option<&OsStr>, id: &str, relative: &str, destination: &Path) 
         let near = host
             .filter(|_| bytes >= WORTHWHILE)
             .and_then(|alias| crate::offer::fetch(alias, id, &dest, bytes));
-        let basis = near.as_deref().map(Path::as_os_str);
+        // rsync cannot both link and copy, and the worker's copy holds the
+        // inputs too.
+        let basis = match (&near, holds) {
+            (Some(near), _) => Some(Basis::Link(near.as_os_str())),
+            (None, Some(holds)) if host.is_some() => Some(Basis::Copy(holds.as_os_str())),
+            _ => None,
+        };
         receive(&mut rsync(&source, dest.as_os_str(), basis), &dest)?;
-        if let Some(near) = near {
+        if let Some(near) = &near {
             fs::remove_dir_all(near)?;
-            // rsync syncs only the files it receives, not the links.
+        }
+        if basis.is_some() {
+            // rsync syncs only the files it receives.
             sync(&dest)?;
         }
         Ok(())
@@ -469,12 +510,24 @@ mod tests {
         }
         let mut source = tree.into_os_string();
         source.push("/");
-        let mut cmd = rsync(&source, dest.as_os_str(), Some(inputs.as_os_str()));
+        let mut cmd = rsync(
+            &source,
+            dest.as_os_str(),
+            Some(Basis::Link(inputs.as_os_str())),
+        );
         run(&mut cmd, None).unwrap();
         let inode = |path: PathBuf| path.metadata().unwrap().ino();
         assert_eq!(inode(dest.join("kept")), inode(inputs.join("kept")));
         assert_eq!(fs::read_to_string(dest.join("changed")).unwrap(), "fake");
         assert_eq!(fs::read_to_string(inputs.join("changed")).unwrap(), "data");
+        // A client's own files are never shared with what it fetched.
+        let copy = dir.join("copy");
+        let basis = Basis::Copy(inputs.as_os_str());
+        let mut cmd = rsync(&source, copy.as_os_str(), Some(basis));
+        run(&mut cmd, None).unwrap();
+        assert_eq!(fs::read_to_string(copy.join("kept")).unwrap(), "data");
+        assert_ne!(inode(copy.join("kept")), inode(inputs.join("kept")));
+        assert_eq!(fs::read_to_string(copy.join("changed")).unwrap(), "fake");
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -89,6 +89,8 @@ All client jobs go through one scheduler.
   reach the socket, so the client names a one-time grant that comes from the
   worker through the scheduler. Pass it on standard output and the socket
   only. The delivery receipt cannot serve, since `ps` shows it.
+- `fetch --input` copies matching files from the user's directory rather
+  than linking them, since the user may edit either copy in place.
 - Collected trees share unchanged files with the scheduler's copy of the
   inputs through hard links, so never change either in place. rsync
   compares checksums, since a job can keep a file's size and time. It does

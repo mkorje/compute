@@ -68,6 +68,11 @@ the worker there, and only what differs from the scheduler's copy crosses
 the network. This needs a worker whose name on the scheduler is its host
 name, and a result of at least 4 MiB.
 
+Elsewhere, `compute fetch --input DIR ID NEW_DIR` avoids receiving inputs
+that this host still has. Files whose checksums match those at the same
+path in DIR, usually the submitted project, are copied from there. DIR
+may have changed since, and is never modified.
+
 `compute fetch --snapshot ID NEW_DIR` copies an unfinished job's tree as
 it is now. On a native Btrfs workspace this is an atomic snapshot. Other
 storage copies file by file while the job is frozen, so the job pauses

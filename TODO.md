@@ -30,7 +30,7 @@ Checked items track implementation. Hardware validation is tracked separately.
 | 1 | Run CUDA jobs through the deployed keeper, then restore one after a real reboot | §8.6 |
 | 2 | Verify a real return to sleep after a wake | §6 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 4 | Leave the inputs that the client already has out of a fetch | §5 |
+| 4 | Let short jobs backfill a reserved worker | §1 |
 
 The first three need real hardware and someone beside it, so code work can
 continue between them. The scheduler withdraws unstarted jobs and the
@@ -298,7 +298,9 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   whose change time is before the job arrived. It still counts an input
   that the job only renamed or linked, and those that restoring the tree
   copied where the queue lacks native Btrfs snapshots.
-- [ ] Leave the inputs that the client already has out of a fetch too.
+- [x] Leave the inputs that the client already has out of a fetch too.
+  `compute fetch --input DIR` names them, since compute does not record
+  where a submission came from. The SSH VM counts the bytes received.
 - [ ] Retry from a pristine snapshot on the worker, which could let the
   scheduler drop its copy of the inputs by default. Results would then
   need another way to leave out unchanged inputs.

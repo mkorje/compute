@@ -394,6 +394,15 @@ pkgs.testers.runNixOSTest {
         worker2.succeed(f"rm {copy}/sub/data")
         t.assertEqual(local(f"compute fetch {here} again && sha256sum again/sub/data").split()[0], digest)
         t.assertEqual(alice(f"compute fetch {here} far && sha256sum far/sub/data").split()[0], digest)
+        # Without the worker's copy, only the inputs that the client lacks
+        # or has changed cross the network.
+        worker2.succeed(f"rm -r {copy}")
+        local("sh -c 'echo edited > big/run'")
+        before = int(worker2.succeed(received))
+        t.assertEqual(local(f"compute fetch --input big {here} spared && sha256sum spared/sub/data").split()[0], digest)
+        t.assertLess(int(worker2.succeed(received)) - before, 4 << 20)
+        t.assertEqual(local("cat spared/input spared/run big/run").splitlines(), ["fake", "cat input", "edited"])
+        local("test ! spared/sub/data -ef big/sub/data")
         t.assertEqual(alice(f"compute logs {here}").split(), ["data", "data", digest, "sub/data"])
         worker1.succeed(
             f"journalctl -u compute-dispatch.service -o cat | grep -F '{here} was submitted on worker2'"
