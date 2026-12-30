@@ -131,9 +131,11 @@ is also the scheduler, the whole fleet waits while it reboots.
 `compute wake WORKER` makes the scheduler send one Wake-on-LAN packet at
 once, to the target configured in `scheduler.workers.WORKER.wake`. A job
 submitted with `--wake` asks the scheduler to wake unreachable workers
-when no worker can start it, at most once every five minutes per job. A
-worker that wakes from hibernation or power-off with an encrypted disk
-waits for its passphrase, and the job waits with it.
+when no worker can start it, at most once every five minutes per job. If the
+end of a worker's [hours](#hours) stopped the job there, it also asks to wake
+that worker when they start again. A worker that wakes from hibernation or
+power-off with an encrypted disk waits for its passphrase, and the job waits
+with it.
 
 ### Returning to sleep
 
@@ -339,15 +341,22 @@ return to its hours.
 The scheduler places jobs on other workers meanwhile. While a job with
 `--wake` waits for a worker, it does not wake one that sleeps outside its
 hours, but does once they start. It goes by what the worker reported when the
-scheduler last tried to place a job on it, which covers at least the next
+scheduler last tried to place a job on it, or within an hour of its sleep if it
+holds a job with `--wake` that waits for them. That covers at least the next
 week. A worker that went to sleep before it ever reported its hours is woken
 once, and then waits. If you change its hours or mode just before it sleeps,
 the scheduler may still go by the old ones, so use `compute wake`, which wakes
 a worker at any time.
 
-Nothing wakes a worker for jobs that it has already, such as one that stopped
-in the morning, so a worker with hours should be up when they start. One that
-compute woke stays up while it holds unfinished jobs, also outside its hours.
+If a job with `--wake` has stopped because the hours ended and the worker then
+goes to sleep, the scheduler wakes it once they start again, and the job goes
+on. A manual pause before it sleeps, even of GPU jobs alone, prevents that. A
+worker that went to sleep while the job still ran, or waited for another
+reason, is left asleep, also when its hours next start: the scheduler cannot
+tell whether a person or an idle timer did it. Nor does it wake one for jobs
+without `--wake`. Jobs do not keep a worker from going to sleep, so turn off
+automatic suspend during its hours. A worker that compute woke stays up while
+it holds unfinished jobs, also outside its hours.
 
 ### Battery power
 
@@ -387,9 +396,10 @@ The monitor reads `/sys/class/power_supply` every five seconds:
 A laptop that reports no charger at all once its battery is full, or has
 reached a charge limit, counts as on battery power, so keep the minimum below
 that charge. The scheduler cannot tell whether a sleeping laptop is plugged
-in. While a job with `--wake` waits for a worker, it can wake one on its
-battery every five minutes, and one that holds unfinished jobs then stays
-awake. Leave out the laptop's `wake` target if it may sleep unplugged.
+in. While a job with `--wake` waits for a worker, or for the hours of the one
+that holds it, it can wake one on its battery every five minutes, and one that
+holds unfinished jobs then stays awake. Leave out the laptop's `wake` target if
+it may sleep unplugged.
 
 ### Yielding the GPU
 

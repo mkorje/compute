@@ -31,7 +31,8 @@ offer it, for programs that DMTCP cannot save, such as static ones.
 
 Placement:
   --host WORKER          Run only on WORKER instead of choosing automatically
-  --wake                 Wake an unreachable worker when none can start the job
+  --wake                 Wake an unreachable worker when none can start the job,
+                         or when the hours that stopped it there start again
 
 Resources:
   --cpus N               Reserve N logical CPUs

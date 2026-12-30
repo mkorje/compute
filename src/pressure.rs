@@ -197,7 +197,8 @@ pub fn hours() -> Option<Hours> {
         .flatten()
 }
 
-const OUTSIDE_HOURS: &str = "outside-hours";
+pub const OUTSIDE_HOURS: &str = "outside-hours";
+pub const UNAVAILABLE: &str = "monitor-unavailable";
 
 /// Whether jobs wait for the worker's hours or for mains power, which can take
 /// far longer than other work does.

@@ -529,6 +529,11 @@ impl Contact {
         holder.answered = Some(answered || holder.answered == Some(true));
     }
 
+    /// Whether HOST has answered nothing in this pass, though it was asked.
+    pub fn silent(&self, host: &str) -> bool {
+        self.0.get(host).is_some_and(|h| h.answered == Some(false))
+    }
+
     /// Record workers that have been out of reach for a while, and those
     /// that are back.
     pub fn settle(self, root: &Path) -> Result<()> {

@@ -16,7 +16,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -53,6 +53,9 @@ pub fn eligible(target: &str) -> Result<Vec<String>> {
 pub const WAITING: &str = "waiting";
 /// Created when the scheduler starts holding a job, so its age is the wait.
 const HELD_SINCE: &str = "held_since";
+/// Marks a job that waits on its worker for the worker's hours. Its age is
+/// the time since the worker last said when they start.
+const OFF_HOURS: &str = "off_hours";
 /// Marks a job whose inputs the scheduler drops once it starts.
 pub const RELEASE: &str = "release_input";
 /// Marks a job whose inputs the scheduler has dropped.
@@ -601,6 +604,14 @@ const STARVING: Duration = Duration::from_secs(300);
 /// few seconds apart.
 const STUCK: Duration = Duration::from_secs(120);
 
+/// How long until a worker that does not answer gets another wake packet for
+/// the same job.
+const WAKE_AGAIN: Duration = Duration::from_secs(300);
+
+/// How old the hours of a worker that holds a job until they start may get.
+/// It reports at least a week of them, but they could change.
+const ASK_HOURS: Duration = Duration::from_secs(3600);
+
 // The eligible worker that could start the job now, if it has waited
 // unstarted on HOST for too long. That worker's share is counted for the
 // rest of this pass. A worker reports a job that has run there in other
@@ -650,6 +661,73 @@ fn announce(id: &str) {
     }
 }
 
+/// Send each of HOSTS that has a wake target a packet for the job in DIR,
+/// at most every five minutes.
+fn wake_for(dir: &Path, hosts: &[String]) -> Result<()> {
+    let recent = |t: SystemTime| t.elapsed().is_ok_and(|t| t < WAKE_AGAIN);
+    let last = dir.join("wake").metadata().and_then(|m| m.modified());
+    if hosts.is_empty() || last.is_ok_and(recent) {
+        return Ok(());
+    }
+    for host in hosts {
+        if Path::new("/etc/compute/wake").join(host).exists() {
+            crate::wake::send(host)?;
+        }
+    }
+    publish(dir, "wake", b"")?;
+    Ok(())
+}
+
+/// The state of a job that its worker's monitor pauses for REASON.
+fn paused_for(reason: &str) -> String {
+    let cause = queue::describe_pause(&format!("monitor:{reason}"));
+    format!("paused ({cause})")
+}
+
+/// Note whether the job in DIR waits for the hours of HOST, which has just
+/// answered, and keep what the scheduler knows of those hours fresh.
+fn mind_hours(dir: &Path, host: &str, fleet: &mut select::Fleet) -> Result<()> {
+    let marker = dir.join(OFF_HOURS);
+    let state = read(dir, "progress");
+    // Right after a sleep, which may be a short one, the monitor has yet to
+    // say anything.
+    if state.starts_with(&paused_for(crate::pressure::UNAVAILABLE)) {
+        return Ok(());
+    }
+    if dir.join("result").exists()
+        || !state.starts_with(&paused_for(crate::pressure::OUTSIDE_HOURS))
+    {
+        return match fs::remove_file(marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    let recent = |t: SystemTime| t.elapsed().is_ok_and(|t| t < ASK_HOURS);
+    let asked = marker.metadata().and_then(|m| m.modified());
+    if !asked.is_ok_and(recent) && fleet.unreachable(&[host.to_owned()]).is_empty() {
+        // Without them, the worker would seem open at any time.
+        for (_, closed) in fleet.hours().filter(|(h, _)| *h == host) {
+            crate::wake::remember(host, closed)?;
+        }
+        publish(dir, OFF_HOURS, b"")?;
+    }
+    Ok(())
+}
+
+/// Wake HOST, which does not answer, for the job in DIR if that stopped for
+/// the worker's hours and they have started. If the worker went to sleep with
+/// the job for any other reason, that may have been someone's choice.
+fn resume_hours(dir: &Path, host: &str) -> Result<()> {
+    if !dir.join(OFF_HOURS).exists()
+        || dir.join("paused").exists()
+        || queue::paused(&queue::root())
+        || crate::wake::closed(host)
+    {
+        return Ok(());
+    }
+    wake_for(dir, &[host.to_owned()])
+}
+
 fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Contact) -> Result<()> {
     let route = read(dir, "route");
     let Some((target, wake)) = route.split_once(' ') else {
@@ -670,7 +748,16 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
                 Some(_) => "queue-withdraw",
                 None => "queue-poll",
             };
-            collect(dir, id, host, key, verb, contact)?;
+            let collected = collect(dir, id, host, key, verb, contact);
+            let minded = match &collected {
+                Ok(()) if wake == "1" => mind_hours(dir, host, fleet),
+                Err(_) if wake == "1" && contact.silent(host) => resume_hours(dir, host),
+                _ => Ok(()),
+            };
+            if let Err(e) = minded {
+                eprintln!("{id}: cannot follow the hours of {host}: {e}");
+            }
+            collected?;
         }
         if dir.join("result").exists() {
             announce(id);
@@ -753,22 +840,8 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
         if read(dir, WAITING) != reasons {
             publish(dir, WAITING, reasons.as_bytes())?;
         }
-        if wake == "1"
-            && !asleep.is_empty()
-            && dir
-                .join("wake")
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|m| m.elapsed().ok())
-                .is_none_or(|t| t >= Duration::from_secs(300))
-        {
-            for h in asleep {
-                if Path::new("/etc/compute/wake").join(&h).exists() {
-                    crate::wake::send(&h)?;
-                }
-            }
-            publish(dir, "wake", b"")?;
+        if wake == "1" {
+            wake_for(dir, &asleep)?;
         }
         return Ok(());
     };
@@ -1044,6 +1117,14 @@ mod tests {
         // Every worker has failed once, so any may try again.
         assert_eq!(untried(hosts(), &["a", "b"]), Some(hosts()));
         assert_eq!(untried(hosts(), &["a", "b", "a"]), None);
+    }
+
+    #[test]
+    fn a_job_that_waits_for_hours_reads_as_its_worker_reports_it() {
+        assert_eq!(
+            paused_for(crate::pressure::OUTSIDE_HOURS),
+            "paused (monitor: outside hours)"
+        );
     }
 
     #[test]

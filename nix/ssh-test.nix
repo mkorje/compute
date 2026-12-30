@@ -1462,6 +1462,44 @@ pkgs.testers.runNixOSTest {
         )
         worker2.wait_until_succeeds(f"grep -qx completed {queue}/{nightly}/result", timeout=30)
 
+    with subtest("a worker is woken for the jobs it holds once its hours start"):
+        submit = "compute submit --host worker2 --cpus 1 --memory 64M --no-checkpoint"
+        stopped = alice(f"{submit} --wake -- sleep 600").strip()
+        # Nobody asked to wake a worker for this one.
+        unasked = alice(f"{submit} -- sleep 600").strip()
+        for job in [stopped, unasked]:
+            # The worker's own load may leave no room for both at once.
+            worker1.wait_until_succeeds(f"{tick} && test -e {central}/{job}/assigned", timeout=60)
+            worker2.wait_until_succeeds(f"test -e {queue}/{job}/started", timeout=30)
+        # Putting a worker to sleep while it works may be someone's choice.
+        worker1.succeed(tick)
+        worker2.succeed("systemctl stop sshd.service")
+        worker1.succeed(tick, f"test ! -e {central}/{stopped}/wake")
+        worker2.succeed("systemctl start sshd.service")
+        day = worker2.succeed("LC_ALL=C date -d '2 days' +%a").strip()
+        worker2.succeed(f"sed -i 's/^hours=.*/hours={day} 12:00-13:00/' {capacity}")
+        worker2.wait_until_succeeds("grep -q 'reason=outside-hours ' /run/compute-pressure/state")
+        worker1.succeed(tick)
+        t.assertIn("paused (monitor: outside hours)", alice(f"compute status {stopped}"))
+        # The scheduler learns the hours though it has no job to place.
+        worker1.succeed(f"test -e {central}/hours/worker2")
+        worker2.succeed("systemctl stop sshd.service")
+        worker1.succeed(
+            tick,
+            f"test ! -e {central}/{stopped}/wake",
+            f"echo 0-1 > {central}/hours/worker2",
+            tick,
+            f"test -e {central}/{stopped}/wake",
+            f"test -e {central}/woken/worker2",
+            f"test ! -e {central}/{unasked}/wake",
+        )
+        worker2.succeed("systemctl start sshd.service", f"sed -i 's/^hours=.*/hours=/' {capacity}")
+        worker2.wait_until_succeeds("grep -q 'action=run ' /run/compute-pressure/state")
+        worker1.succeed(tick, f"test ! -e {central}/{stopped}/off_hours")
+        for job in [stopped, unasked]:
+            alice(f"compute cancel {job}")
+            worker2.wait_until_succeeds(f"test -e {queue}/{job}/result", timeout=30)
+
     with subtest("unreachable workers are skipped and reported"):
         worker1.succeed("systemctl start compute-dispatch.timer")
         worker2.succeed("systemctl stop sshd.service")

@@ -205,7 +205,8 @@ waits until you cancel it or the fleet changes.
 
 `--wake` asks the scheduler to wake a worker by
 [Wake-on-LAN](workers.md#waking-workers) when no worker can start the
-job.
+job. If the end of a worker's hours stopped the job, it also asks to wake that
+worker when they start again.
 
 ## Reading compute nodes
 
