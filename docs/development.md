@@ -52,6 +52,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/scheduler.rs`, `src/select.rs`, `src/batch.rs` | Dispatch, placement, arrays and dependencies |
 | `src/history.rs` | What earlier runs of a command used |
 | `src/events.rs` | What happened to jobs and workers, and running a command for it |
+| `src/faults.rs` | What went wrong with a job's checkpoints |
 | `src/queue.rs`, `src/supervise.rs`, `src/jobs.rs` | The worker's queue, its processes, job records and controls |
 | `src/resources.rs`, `src/storage.rs`, `src/reclaim.rs`, `src/btrfs.rs` | Admission, disk budgets, cleanup and job trees |
 | `src/snapshot.rs`, `src/hook.c`, `src/shutdown.rs` | DMTCP checkpoints, their paired files and planned stops |

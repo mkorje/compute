@@ -1,0 +1,257 @@
+//! What goes wrong with a job's checkpoints, for its scheduler to announce.
+//!
+//! A job runs on when a checkpoint fails, so its state shows nothing. The
+//! drain keeps the job's last fault in the job's directory, and the worker
+//! adds it to its answer when the scheduler polls the job. A supervisor
+//! cannot write there once it is confined, and systemd's stop command does
+//! not know the job, so they leave a fault in the unit's runtime directory
+//! for the drain to collect.
+//!
+//! What made one checkpoint fail, such as a full disk, usually fails the
+//! next ones too. Faults that follow each other therefore form a run, which
+//! the scheduler announces once. Checkpoints that fail now and then belong
+//! to the same run, but not ones that fail for good after others worked.
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::{jobs, queue, rollback, shutdown};
+
+/// In a job's directory, its last fault: three times in milliseconds since
+/// the epoch, as in `Record`, and what went wrong. In the unit's runtime
+/// directory, only that.
+const FAULT: &str = "fault";
+/// A fault begins a new run if checkpoints have worked for this long.
+const CALM: Duration = Duration::from_secs(6 * 3600);
+/// So do checkpoints that worked once more and have then failed for this
+/// long. A run must not hide that they no longer work at all.
+const LASTING: Duration = Duration::from_secs(3 * 3600);
+/// The most characters of a fault to pass on. The job's log has the rest.
+const LONGEST: usize = 240;
+/// Asks a worker to add a job's fault to its answer about the job. A worker
+/// from before faults ignores it, and a scheduler from before does not ask.
+pub const ASK: &str = "faults";
+
+/// WHY on one line and not too long. Part of it can come from the job.
+fn brief(why: &str) -> String {
+    let line = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line: Vec<char> = line.chars().filter(|c| !c.is_control()).collect();
+    if line.len() <= LONGEST {
+        return line.into_iter().collect();
+    }
+    // It starts with what compute tried, and ends with what a program that
+    // it ran had to say.
+    let (start, end) = (&line[..LONGEST / 3], &line[line.len() - LONGEST / 2..]);
+    format!("{}…{}", String::from_iter(start), String::from_iter(end))
+}
+
+/// The last fault of a job, as its drain keeps it.
+struct Record {
+    /// When the run began that the scheduler announces.
+    since: u64,
+    /// When the first fault happened after the last checkpoint that worked.
+    failing: u64,
+    last: u64,
+    why: String,
+}
+
+impl Record {
+    fn read(dir: &Path) -> Option<Self> {
+        let text = jobs::read(dir, FAULT);
+        let mut parts = text.splitn(4, ' ');
+        let mut time = || parts.next()?.parse().ok();
+        Some(Self {
+            since: time()?,
+            failing: time()?,
+            last: time()?,
+            why: parts.next()?.to_owned(),
+        })
+    }
+}
+
+/// Whether the job in DIR has saved a checkpoint since THEN.
+fn saved_since(dir: &Path, then: u64) -> bool {
+    let then = UNIX_EPOCH + Duration::from_millis(then);
+    rollback::kept(&dir.join("compute/jobs/task"))
+        .iter()
+        .any(|checkpoint| checkpoint.taken > Some(then))
+}
+
+fn note(dir: &Path, why: &str, now: u64) -> io::Result<()> {
+    let (since, failing) = match Record::read(dir) {
+        None => (now, now),
+        Some(record) => {
+            let passed =
+                |since: u64, time: Duration| now.saturating_sub(since) >= time.as_millis() as u64;
+            let worked = saved_since(dir, record.last);
+            let failing = if worked { now } else { record.failing };
+            if (worked && passed(record.last, CALM)) || passed(failing, LASTING) {
+                (failing, failing)
+            } else {
+                (record.since, failing)
+            }
+        }
+    };
+    let record = format!("{since} {failing} {now} {}", brief(why));
+    queue::publish(dir, FAULT, record.as_bytes())
+}
+
+/// Note in the job's directory DIR what went wrong with a checkpoint. Only
+/// the drain does so.
+pub fn record(dir: &Path, why: &str) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_millis() as u64);
+    // The log has it in any case, and the next fault tries again.
+    if let Err(error) = note(dir, why, now) {
+        eprintln!("compute: cannot record a checkpoint error: {error}");
+    }
+}
+
+/// Leave a fault for the drain of this unit, from a process that cannot
+/// record it.
+pub fn leave(why: &str) {
+    if let Some(runtime) = shutdown::runtime()
+        && let Err(error) = queue::publish(&runtime, FAULT, brief(why).as_bytes())
+    {
+        eprintln!("compute: cannot report a checkpoint error: {error}");
+    }
+}
+
+/// Leave a fault as the unit stops, and give its drain a moment to collect
+/// it. The unit's runtime directory does not outlast it.
+pub fn leave_at_stop(runtime: &Path, why: &str) {
+    leave(why);
+    let left = Instant::now();
+    while runtime.join(FAULT).exists() && left.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Record what another process of this unit left about the job in DIR.
+pub fn collect(dir: &Path) {
+    if let Some(runtime) = shutdown::runtime() {
+        collect_from(&runtime, dir);
+    }
+}
+
+fn collect_from(runtime: &Path, dir: &Path) {
+    let path = runtime.join(FAULT);
+    if path.symlink_metadata().is_err() {
+        return;
+    }
+    // The job can write here too, so bound what the drain reads.
+    let mut why = Vec::new();
+    let read = queue::open_job_file(&path, OpenOptions::new().read(true))
+        .and_then(|file| file.take(4096).read_to_end(&mut why));
+    // Remove it first, or it would be recorded again on every pass.
+    if fs::remove_file(&path).is_ok() && read.is_ok_and(|bytes| bytes > 0) {
+        record(dir, &String::from_utf8_lossy(&why));
+    }
+}
+
+/// The line that tells a scheduler of the last fault of the job in DIR.
+pub fn report(dir: &Path) -> Option<String> {
+    let record = Record::read(dir)?;
+    Some(format!("fault {} {}", record.since, record.why))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("compute-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A job whose checkpoints fail or work at given hours.
+    struct Job(PathBuf);
+
+    impl Job {
+        /// Fail a checkpoint, and return the hour that its run began.
+        fn fails(&self, hour: f64) -> f64 {
+            note(&self.0, "disk full", (hour * 3.6e6) as u64).unwrap();
+            Record::read(&self.0).unwrap().since as f64 / 3.6e6
+        }
+
+        fn works(&self, hour: f64) {
+            let images = self.0.join("compute/jobs/task/generation-1");
+            fs::create_dir_all(&images).unwrap();
+            let image = fs::File::create(images.join("job.dmtcp")).unwrap();
+            let at = UNIX_EPOCH + Duration::from_secs_f64(hour * 3600.);
+            image.set_modified(at).unwrap();
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn faults_form_a_run_until_checkpoints_have_worked_for_a_while() {
+        let job = Job(scratch("faults"));
+        assert_eq!(report(&job.0), None);
+        assert_eq!(job.fails(1.), 1.);
+        assert_eq!(report(&job.0).unwrap(), "fault 3600000 disk full");
+        // However long they go on, without a checkpoint they are one run.
+        assert_eq!(job.fails(2.), 1.);
+        assert_eq!(job.fails(50.), 1.);
+        // Nor does it end if they fail every other time.
+        for hour in [51., 53., 55., 57.] {
+            job.works(hour);
+            assert_eq!(job.fails(hour + 1.), 1.);
+        }
+        for hour in 59..64 {
+            job.works(hour.into());
+        }
+        assert_eq!(job.fails(64.), 64.);
+    }
+
+    #[test]
+    fn a_passing_fault_does_not_hide_checkpoints_that_fail_for_good() {
+        let job = Job(scratch("faults-lasting"));
+        assert_eq!(job.fails(1.), 1.);
+        for hour in 2..=6 {
+            job.works(hour.into());
+        }
+        // This could be another one that passes.
+        assert_eq!(job.fails(6.5), 1.);
+        assert_eq!(job.fails(7.5), 1.);
+        assert_eq!(job.fails(8.5), 1.);
+        assert_eq!(job.fails(9.5), 6.5);
+        // Once is enough.
+        assert_eq!(job.fails(10.5), 6.5);
+        assert_eq!(job.fails(50.), 6.5);
+    }
+
+    #[test]
+    fn the_drain_collects_what_others_leave_once() {
+        let runtime = scratch("faults-runtime");
+        let dir = scratch("faults-collected");
+        collect_from(&runtime, &dir);
+        assert_eq!(report(&dir), None);
+        let why = format!("cannot\nsave \x1b[2J{}no room", "x".repeat(3000));
+        fs::write(runtime.join(FAULT), why).unwrap();
+        collect_from(&runtime, &dir);
+        assert!(!runtime.join(FAULT).exists());
+        let why = Record::read(&dir).unwrap().why;
+        assert!(why.starts_with("cannot save [2Jxxx"), "{why}");
+        assert!(why.ends_with("xxxno room"), "{why}");
+        assert!(why.chars().count() <= LONGEST);
+        // The job can plant a link in its place.
+        fs::remove_file(dir.join(FAULT)).unwrap();
+        fs::write(dir.join("secret"), "secret").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), runtime.join(FAULT)).unwrap();
+        collect_from(&runtime, &dir);
+        assert_eq!(report(&dir), None);
+        assert!(runtime.join(FAULT).symlink_metadata().is_err());
+        fs::remove_dir_all(runtime).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

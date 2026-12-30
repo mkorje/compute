@@ -419,6 +419,7 @@ pkgs.testers.runNixOSTest {
         )
         report = worker.succeed(f"cat {queue}/{kept}/log")
         t.assertIn(f"generation {damaged.removeprefix('images/')} is damaged", report)
+        t.assertIn("is damaged", worker.succeed(f"cat {queue}/{kept}/fault"))
         t.assertIn("written under kernel 0.0.0", report)
         worker.succeed(f"test ! -e {ktask}/{damaged}")
         worker.succeed(f"touch {queue}/{kept}/work/stop")
@@ -426,6 +427,27 @@ pkgs.testers.runNixOSTest {
         counted = [int(n) for n in worker.succeed(f"cat {queue}/{kept}/work/numbers").split()]
         t.assertEqual(counted, list(range(len(counted))))
         only_keepers_hold_capabilities()
+
+    with subtest("a planned stop that cannot save a CRIU job says why"):
+        unsaved = as_tester("compute worker submit --criu -- ${python} ${counting} stop").strip()
+        ujob = f"{queue}/{unsaved}"
+        worker.wait_until_succeeds(f"test -s {ujob}/work/numbers", timeout=60)
+        as_tester(f"compute worker checkpoint {unsaved}")
+        worker.wait_until_succeeds(f"grep -q 'manual checkpoint complete' {ujob}/log", timeout=60)
+        worker.fail(f"test -e {ujob}/fault")
+        # The queue's user cannot read this file, so copying the job's files
+        # fails, and with it the dump.
+        worker.succeed(f"install -m 000 /dev/null {ujob}/work/blocker")
+        worker.succeed("systemctl stop compute-queue.path compute-queue.service")
+        report = worker.succeed(f"cat {ujob}/fault {ujob}/log")
+        t.assertIn("the worker stopped without saving the job", report)
+        # It goes on from the last checkpoint, whose files lack that one.
+        worker.succeed("systemctl start compute-queue.path")
+        worker.wait_until_succeeds(f"test ! -e {ujob}/work/blocker", timeout=60)
+        worker.succeed(f"touch {ujob}/work/stop")
+        worker.wait_until_succeeds(f"grep -qx completed {ujob}/result", timeout=60)
+        counted = [int(n) for n in worker.succeed(f"cat {ujob}/work/numbers").split()]
+        t.assertEqual(counted, list(range(len(counted))))
 
     with subtest("a paused or running CRIU job goes back to the checkpoint that the user chose"):
         chosen = as_tester("compute worker submit --criu -- ${python} ${counting} stop").strip()

@@ -238,8 +238,10 @@ pub fn restore_point(dir: &Path, rejected: Option<&str>) -> io::Result<Vec<PathB
         let images = images(&generation)?;
         match usable(&format!("{GENERATION}{number}"), &images, rejected) {
             Ok(()) => {
-                if unusable.is_some() {
-                    eprintln!("compute: the job resumes from checkpoint generation {number}");
+                if let Some(why) = unusable {
+                    let goes_on = format!("the job resumes from checkpoint generation {number}");
+                    eprintln!("compute: {goes_on}");
+                    crate::faults::leave(&format!("checkpoint {why}, so {goes_on}"));
                 }
                 return Ok(images);
             }
@@ -255,7 +257,11 @@ pub fn restore_point(dir: &Path, rejected: Option<&str>) -> io::Result<Vec<PathB
         if intact(&images(&aside)?).is_err() {
             continue;
         }
-        eprintln!("compute: the job returns to checkpoint {number} instead");
+        let goes_on = format!("the job returns to checkpoint {number} instead");
+        eprintln!("compute: {goes_on}");
+        if let Some(why) = &unusable {
+            crate::faults::leave(&format!("checkpoint {why}, so {goes_on}"));
+        }
         // Bring it back first, so that a crash never finds none.
         let generation = reinstate(dir, number, &aside)?;
         for failed in failed.iter().filter(|failed| **failed != generation) {
@@ -864,6 +870,7 @@ impl Snapshots {
             Ok(()) => true,
             Err(error) => {
                 eprintln!("compute: could not save snapshot: {error}");
+                crate::faults::leave(&format!("could not copy the job's files: {error}"));
                 false
             }
         };
@@ -973,10 +980,10 @@ impl Snapshots {
         adopt(&self.dir)?;
         if let Err(why) = usable(&slot.to_string_lossy(), &newest, rejected) {
             let whole = |images: &[PathBuf]| !images.is_empty() && intact(images).is_ok();
+            let goes_on;
             let other = if whole(&previous_pair(&self.dir)?) {
-                eprintln!(
-                    "compute: the newest checkpoint {why}, \
-                     so the job resumes from the one before it"
+                goes_on = format!(
+                    "the newest checkpoint {why}, so the job resumes from the one before it"
                 );
                 self.dir.join(PREVIOUS)
             } else {
@@ -987,12 +994,13 @@ impl Snapshots {
                         "no usable checkpoint (the newest {why})"
                     )));
                 };
-                eprintln!(
-                    "compute: the chosen checkpoint {why}, \
-                     so the job returns to checkpoint {number}"
+                goes_on = format!(
+                    "the chosen checkpoint {why}, so the job returns to checkpoint {number}"
                 );
                 slot
             };
+            eprintln!("compute: {goes_on}");
+            crate::faults::leave(&goes_on);
             crate::btrfs::remove(&point_to(&self.dir, &other)?)?;
         }
         images(&current)

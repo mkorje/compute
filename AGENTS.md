@@ -117,6 +117,16 @@ All client jobs go through one scheduler.
   go back, so a reader needs only the last one it saw. Record an event
   before marking it recorded, and an array's before its last element's
   mark, so that a crash can repeat an event but not lose one.
+- src/faults.rs passes on what goes wrong with a job's checkpoints while the
+  job runs on. Only the drain records it. A supervisor cannot write the
+  job's records once confined, and ExecStop must not follow the links that a
+  job can plant, so both leave it in the unit's runtime directory. A busy
+  DMTCP is no error. Errors that follow each other form a run that keeps the
+  time of its first.
+- The scheduler asks for them with one more argument to queue-poll, which
+  workers have always ignored if they do not know it. An answer without that
+  argument must stay as it was, since an older scheduler takes all of it for
+  the job's state.
 - `compute events --exec` runs its command on the client only. Refuse it on
   the scheduler, where a client key would gain a shell. compute stays
   unaware of what the command does, such as showing a notification.

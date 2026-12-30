@@ -732,10 +732,10 @@ pub fn choose(dir: &Path, rejected: Option<&str>) -> Result<()> {
     let Some(other) = other else {
         return Err(format!("no usable checkpoint (generation {newest} {why})").into());
     };
-    eprintln!(
-        "compute: checkpoint generation {newest} {why}, \
-         so the job resumes from generation {other}"
-    );
+    let why =
+        format!("checkpoint generation {newest} {why}, so the job resumes from generation {other}");
+    eprintln!("compute: {why}");
+    crate::faults::leave(&why);
     point_to(dir, other)?;
     crate::btrfs::remove(&images.join(newest.to_string()))?;
     Ok(())
@@ -1062,11 +1062,13 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
                         .map_err(|why| format!("GPU state {why}")),
                 });
             if let Err(err) = room {
+                eprintln!("compute: skipping checkpoint: {err}");
+                // Whoever asked for a stop leaves another once it sees this.
+                crate::faults::leave(&err);
                 if stop {
                     refused = true;
                     mark(runtime, "stop-failed", &err.to_string());
                 }
-                eprintln!("compute: skipping checkpoint: {err}");
                 due = Instant::now() + interval;
                 continue;
             }
@@ -1085,6 +1087,7 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
                 }
                 Ok(Saved::No(err)) => {
                     eprintln!("compute: checkpoint failed: {err}");
+                    crate::faults::leave(&err);
                     if stop {
                         refused = true;
                         mark(runtime, "stop-failed", &err);

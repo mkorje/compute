@@ -330,6 +330,10 @@ pkgs.testers.runNixOSTest {
         )
         t.assertEqual(pair(), kept)
         worker.succeed(f"grep -q 'no confirmed filesystem snapshot' {job}/log")
+        # The drain keeps both for the scheduler as one run, dated by the first.
+        worker.succeed(f"grep -q \"could not copy the job's files\" {job}/fault")
+        since, _, last = map(int, worker.succeed(f"cat {job}/fault").split()[:3])
+        t.assertLess(since, last)
         count = lines()
 
     with subtest("power loss recovers from the last complete pair"):
@@ -577,6 +581,7 @@ pkgs.testers.runNixOSTest {
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{kept}/result", timeout=120)
         report = worker.succeed(f"cat {queue}/{kept}/log")
         t.assertIn("so the job resumes from the one before it", report)
+        t.assertIn("so the job resumes from the one before it", worker.succeed(f"cat {queue}/{kept}/fault"))
         worker.succeed(f"test -e {ktask}/interrupted/unsaved")
         t.assertIn(f"written under kernel 0.0.0, and this host has {worker.succeed('uname -r').strip()}", report)
         # The pair before rolls the job's files back with it.

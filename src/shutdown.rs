@@ -62,32 +62,36 @@ pub fn checkpoint() -> Result<(), Box<dyn Error>> {
     let runtime = runtime().ok_or("missing worker runtime directory")?;
     // The job can write to this directory, so never follow what it left.
     crate::queue::publish(&runtime, "stopping", b"")?;
-    request(&runtime)
+    let saved = request(&runtime);
+    if let Err(why) = &saved {
+        crate::faults::leave_at_stop(
+            &runtime,
+            &format!("the worker stopped without saving the job: {why}"),
+        );
+    }
+    saved
 }
 
 // Drive managed DMTCP intervals from the drain so a full disk can veto
 // the request. Don't wait here: the drain must still handle cancellation.
-pub fn periodic(runtime: &Path) -> Result<(), Box<dyn Error>> {
+// Returns false if DMTCP cannot take the request now, as while it writes a
+// checkpoint or while the job starts or ends.
+pub fn periodic(runtime: &Path) -> Result<bool, Box<dyn Error>> {
     let images = runtime.join("images");
     if !runtime.join("port").exists() || images.join(crate::snapshot::MULTIPROCESS).exists() {
-        return Ok(());
+        return Ok(true);
     }
     crate::storage::checkpoint(&images)?;
-    let port = crate::queue::read_job_text(&runtime.join("port"))?
-        .trim()
-        .parse::<u16>()?;
-    let mut cmd = Command::new("dmtcp_command");
-    if !cmd
+    let port = crate::queue::read_job_text(&runtime.join("port")).unwrap_or_default();
+    let Ok(port) = port.trim().parse::<u16>() else {
+        return Ok(false);
+    };
+    let asked = Command::new("dmtcp_command")
         .arg("--coord-port")
         .arg(port.to_string())
         .arg("--checkpoint")
-        .output()?
-        .status
-        .success()
-    {
-        return Err("DMTCP is busy".into());
-    }
-    Ok(())
+        .output()?;
+    Ok(asked.status.success())
 }
 
 /// Request a checkpoint from the job registered in RUNTIME and wait until it is published.
@@ -173,6 +177,24 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_that_starts_or_ends_is_not_a_failed_checkpoint() {
+        let job = env::temp_dir().join(format!("compute-periodic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&job);
+        let task = job.join("compute/jobs/task");
+        fs::create_dir_all(&task).unwrap();
+        let args = ["--", "true"].map(std::ffi::OsString::from);
+        let submission = crate::queue::submit(&args).unwrap().job;
+        fs::write(job.join("command"), submission.encode()).unwrap();
+        symlink(&task, job.join("images")).unwrap();
+        // Its coordinator has yet to write the port.
+        fs::write(job.join("port"), "").unwrap();
+        assert!(!periodic(&job).unwrap());
+        fs::remove_file(job.join("port")).unwrap();
+        assert!(periodic(&job).unwrap());
+        fs::remove_dir_all(&job).unwrap();
+    }
 
     #[test]
     fn a_multi_process_job_refuses_checkpoint_requests_at_once() {

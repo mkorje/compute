@@ -1442,6 +1442,7 @@ impl Preflight {
                 let why = format!("untested, since its checkpoint failed: {err}");
                 let _ = publish(dir, PREFLIGHT, why.as_bytes());
                 note(dir, &format!("cannot test a restore: {err}"));
+                crate::faults::record(dir, &err.to_string());
                 Ok(None)
             }
         }
@@ -1488,6 +1489,10 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     let outcome = watch(root, dir, &mut child, interval, criu, preflight, &mut usage);
     if outcome.is_err() {
         let _ = supervise::kill_all(&mut child);
+    }
+    // The supervisor may have left one just before it ended.
+    if interval != 0 {
+        crate::faults::collect(dir);
     }
     // A killed job cannot remove its coordinator port itself.
     crate::shutdown::unregister();
@@ -1713,6 +1718,9 @@ fn watch(
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
+        if checkpointed {
+            crate::faults::collect(dir);
+        }
         if criu {
             mirror_pause(root, &mut mirrored)?;
         }
@@ -1803,6 +1811,8 @@ fn watch(
                     if dir.join("cancel").exists() {
                         return cancel_running(dir, child);
                     }
+                    // A stop now cannot save the job.
+                    crate::faults::collect(dir);
                     std::thread::sleep(Duration::from_secs(1));
                 }
                 supervise::signal_all(supervise::SIGCONT)?;
@@ -1823,8 +1833,15 @@ fn watch(
             && let Some(runtime) = crate::shutdown::runtime()
         {
             due = Instant::now() + delay;
-            if let Err(e) = crate::shutdown::periodic(&runtime) {
-                note(dir, &format!("skipping periodic checkpoint: {e}"));
+            match crate::shutdown::periodic(&runtime) {
+                Ok(true) => {}
+                // It may still be writing the last one, or the job may be
+                // starting or ending.
+                Ok(false) => note(dir, "skipping periodic checkpoint: DMTCP is busy"),
+                Err(e) => {
+                    note(dir, &format!("skipping periodic checkpoint: {e}"));
+                    crate::faults::record(dir, &e.to_string());
+                }
             }
         }
         if checkpointed
@@ -1836,7 +1853,13 @@ fn watch(
             let _ = fs::remove_file(dir.join("checkpoint"));
             match crate::shutdown::request(&runtime) {
                 Ok(()) => note(dir, "manual checkpoint complete"),
-                Err(e) => note(dir, &format!("manual checkpoint failed: {e}")),
+                Err(e) => {
+                    note(dir, &format!("manual checkpoint failed: {e}"));
+                    // If the job ended meanwhile, that says enough.
+                    if child.try_wait()?.is_none() {
+                        crate::faults::record(dir, &e.to_string());
+                    }
+                }
             }
         }
         if dir.join("cancel").exists() {
@@ -1892,10 +1915,9 @@ fn failed_dump(dir: &Path, status: ExitStatus) -> Outcome {
             format!("{failures} {written}").as_bytes(),
         )?)
     });
-    note(
-        dir,
-        &format!("the job ended while writing a checkpoint ({status}), resuming from the last one"),
-    );
+    let why = format!("the job ended while writing a checkpoint ({status})");
+    note(dir, &format!("{why}, resuming from the last one"));
+    crate::faults::record(dir, &format!("{why} and resumes from the last one"));
     Outcome::Paused
 }
 
@@ -2031,6 +2053,7 @@ fn heed(dir: &Path, child: &mut Child, requests: &mut Requests) -> Result<Option
     *check = None;
     if !intact {
         refuse("did not pass its check");
+        crate::faults::record(dir, &format!("checkpoint {number} did not pass its check"));
         return Ok(None);
     }
     // The supervisor could otherwise replace it from now on.
@@ -2095,10 +2118,13 @@ fn pause_running(
             }
             // The watch loop handles a job that the attempt ended.
             Err(_) if child.try_wait()?.is_some() => return Ok(None),
-            Err(err) => note(
-                dir,
-                &format!("cannot checkpoint for pause ({err}), suspending in memory"),
-            ),
+            Err(err) => {
+                note(
+                    dir,
+                    &format!("cannot checkpoint for pause ({err}), suspending in memory"),
+                );
+                crate::faults::record(dir, &err.to_string());
+            }
         }
     }
     // Parking moves the job's VRAM into host memory. Without room for it,
