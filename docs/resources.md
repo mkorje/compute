@@ -291,11 +291,26 @@ alone, with no space kept for its images.
 
 `storage.reserveMiB` keeps space free on every filesystem compute writes,
 on workers and the scheduler alike. By default it keeps 5%, between
-64 MiB and 8 GiB. Input staging, collection, fetches and Nix copies check
-the destination first, and receiving rsync processes check during the
-transfer. Collection leaves out inputs that the job did not touch, since
-the scheduler links its own copy. Other estimates count the whole tree or
-closure, even store paths already present.
+64 MiB and 8 GiB. `storage.reserveMiBAt` sets another margin for what lies
+below a directory:
+
+```nix
+services.compute.storage.reserveMiBAt = {
+  "/nix" = 20480;
+  "/var/lib/compute-queue" = 1024;
+};
+```
+
+Null stands for the default 5%, and the innermost directory listed counts.
+Name the directory that compute uses. A volume that is bind-mounted there has
+no effect under its own path. A margin holds back only what compute writes
+below its directory, so give directories that share a filesystem the same one.
+
+Input staging, collection, fetches and Nix copies check the destination
+first, and receiving rsync processes check during the transfer. Collection
+leaves out inputs that the job did not touch, since the scheduler links its
+own copy. Other estimates count the whole tree or closure, even store paths
+already present.
 
 The worker checks free space about once a second. At the reserve it stops
 the job in RAM, without starting a dump, and resumes it when space

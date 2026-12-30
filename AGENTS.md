@@ -206,9 +206,11 @@ All client jobs go through one scheduler.
   wherever memory is compared with what the host has available. Automatic
   retries reuse the working tree. tests/control.rs covers local scheduling
   and controls.
-- src/storage.rs budgets disk for requests, images and transfers. Images
-  that only earlier runs suggest count against other jobs, but never keep a
-  job off an idle worker or stop a dump.
+- src/storage.rs budgets disk for requests, images and transfers. Margins go
+  by directory rather than by mount, since a worker's service sees the queue
+  through a bind mount in a root of its own. Images that only earlier runs
+  suggest count against other jobs, but never keep a job off an idle worker
+  or stop a dump.
   src/reclaim.rs removes abandoned uploads, kept inputs and unused offers,
   and under pressure the copies of jobs whose results are collected.
   src/btrfs.rs snapshots, copies and removes trees.

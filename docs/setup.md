@@ -199,6 +199,7 @@ described in [managing workers](workers.md#automatic-resource-management).
 | `worker.automatic.*` | | The [resource monitor](workers.md#automatic-resource-management) |
 | `memoryHigh`, `memoryMax` | 40%, 50% (80%, 90% with the monitor) | Limits shared by all jobs in compute.slice |
 | `storage.reserveMiB` | null (5%, 64 MiB to 8 GiB) | Free space to keep on each filesystem compute writes |
+| `storage.reserveMiBAt` | `{ }` | Other margins for what lies below given directories, such as `{ "/nix" = 20480; }` |
 | `scheduler.enable` | false | Run the scheduler |
 | `scheduler.authorizedKeys` | `[ ]` | Client keys allowed to log in |
 | `scheduler.eventKeys` | `[ ]` | Keys that can only read [events](jobs.md#events-and-notifications) and [counts](jobs.md#counts-for-a-status-bar) |

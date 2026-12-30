@@ -48,6 +48,7 @@ let
       IOSchedulingClass = "idle";
     };
   };
+  margin = mib: if mib == null then "auto" else toString mib;
   quota = cfg.worker.storage.quota;
   returning = hasQueue && cfg.worker.returnToSleep.enable;
   powerDir = "/var/lib/compute-power";
@@ -203,6 +204,14 @@ in
       default = null;
       description = "Free space to leave on each destination filesystem. Null reserves 5% (64 MiB to 8 GiB), zero disables the margin.";
     };
+    storage.reserveMiBAt = mkOption {
+      type = types.attrsOf (types.nullOr types.ints.unsigned);
+      default = { };
+      example = {
+        "/nix" = 20480;
+      };
+      description = "Margins for particular directories in place of storage.reserveMiB. Each covers everything below its directory, except what lies in a deeper one listed here. Name directories as compute uses them, such as /nix or /var/lib/compute-queue, not the volume that is bind-mounted there. A margin holds back only what compute writes below its directory, so directories on one filesystem should share it.";
+    };
     worker.retention = mkOption {
       type = types.nullOr (types.strMatching "[1-9][0-9]*[smhd]");
       default = null;
@@ -313,6 +322,12 @@ in
           );
         message = "Use an unprivileged, separate worker account.";
       }
+      {
+        assertion = lib.all (dir: builtins.match "/[^\n]*" dir != null) (
+          builtins.attrNames cfg.storage.reserveMiBAt
+        );
+        message = "storage.reserveMiBAt takes absolute paths.";
+      }
     ];
     environment.etc = {
       # systemd-sleep runs this as root around every sleep.
@@ -324,7 +339,10 @@ in
       "compute/capacity".text = ''
         qgroup=${if limited then quota.group else ""}
         diskBackend=${cfg.worker.storage.backend}
-        diskReserve=${if cfg.storage.reserveMiB == null then "auto" else toString cfg.storage.reserveMiB}
+        diskReserve=${margin cfg.storage.reserveMiB}
+        ${lib.concatStrings (
+          lib.mapAttrsToList (dir: mib: "diskReserveAt=${margin mib} ${dir}\n") cfg.storage.reserveMiBAt
+        )}
         vramReserve=${
           if policy.gpu.reserveMiB != null then
             toString policy.gpu.reserveMiB

@@ -1199,13 +1199,21 @@ fn a_job_between_retries_says_so() {
 fn disk_pressure_blocks_admission_and_suspends_without_dumping() {
     use std::os::unix::fs::PermissionsExt;
     let q = Queue::new("disk");
-    let result = q
-        .compute(&["submit", "--no-checkpoint", "--disk", "1G", "--", "true"])
-        .env("COMPUTE_CAPACITY", "diskReserve=999999999")
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("disk space"));
+    let submit = |capacity: &str| {
+        q.compute(&["submit", "--no-checkpoint", "--disk", "1", "--", "true"])
+            .env("COMPUTE_CAPACITY", capacity)
+            .output()
+            .unwrap()
+    };
+    let link = q.0.join("link");
+    std::os::unix::fs::symlink(&q.0, &link).unwrap();
+    let at =
+        |dir: &std::path::Path| format!("diskReserve=0\ndiskReserveAt=999999999 {}", dir.display());
+    for capacity in ["diskReserve=999999999".into(), at(&q.0), at(&link)] {
+        let result = submit(&capacity);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("disk space"));
+    }
     let (id, dir) = q.submit(&[
         "--no-checkpoint",
         "--",

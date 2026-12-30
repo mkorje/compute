@@ -52,12 +52,33 @@ pub fn available(path: &Path) -> io::Result<u64> {
             path.display()
         )));
     }
+    // Symlinks must not lead past a margin.
+    let actual = path.canonicalize()?;
     Ok(quota.min(headroom(
         &String::from_utf8_lossy(&result.stdout),
-        crate::resources::policy("diskReserve")
+        margin(&actual, &crate::resources::policies(MARGIN))
+            .or(crate::resources::policy("diskReserve"))
             .as_deref()
             .unwrap_or("0"),
     )?))
+}
+
+/// The setting for a directory with a margin of its own: that margin, then
+/// the directory. It can occur more than once.
+const MARGIN: &str = "diskReserveAt";
+
+/// The margin of the innermost directory in MARGINS that holds PATH, which
+/// has no symlinks, if any.
+fn margin(path: &Path, margins: &[String]) -> Option<String> {
+    margins
+        .iter()
+        .filter_map(|line| {
+            let (margin, dir) = line.split_once(' ')?;
+            Some((margin, Path::new(dir).canonicalize().unwrap_or(dir.into())))
+        })
+        .filter(|(_, dir)| path.starts_with(dir))
+        .max_by_key(|(_, dir)| dir.components().count())
+        .map(|(margin, _)| margin.to_owned())
 }
 
 /// The disk space a job needs, in bytes.
@@ -229,6 +250,17 @@ mod tests {
         assert_eq!(headroom("4096 1000 300", "1").unwrap(), 44 * 4096);
         assert!(headroom("0 x", "0").is_err());
         available(Path::new(".")).unwrap();
+    }
+
+    #[test]
+    fn the_innermost_directory_sets_the_margin() {
+        let margins = ["512 /srv", "auto /srv/media files/", "0 /nix"].map(String::from);
+        let at = |path: &str| margin(Path::new(path), &margins);
+        assert_eq!(at("/srv/queue").as_deref(), Some("512"));
+        assert_eq!(at("/srv/media files/out").as_deref(), Some("auto"));
+        assert_eq!(at("/nix/store").as_deref(), Some("0"));
+        assert_eq!(at("/nixos"), None);
+        assert_eq!(at("/var/lib/compute-queue"), None);
     }
 
     #[test]

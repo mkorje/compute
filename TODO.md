@@ -529,9 +529,11 @@ including when both roles share a filesystem.
 - [x] Verify an existing parent qgroup, apply an aggregate limit and include
   newly created work trees and snapshots. Test refusal at admission and a
   real kernel quota error in `nix/vm-test.nix`.
-- [ ] Track simultaneous transfers across roles on a shared filesystem and
-  support separate margins per mount. Current checks probe each destination
-  independently. Estimate only missing Nix paths instead of the full closure.
+- [x] Support separate margins per mount. `storage.reserveMiBAt` sets them by
+  directory, since a mount can appear elsewhere in a service's own root.
+- [ ] Track simultaneous transfers across roles on a shared filesystem.
+  Current checks probe each destination independently.
+- [ ] Estimate only missing Nix paths instead of the full closure.
 - [ ] Refine estimates for unspecified requests, changed reflink extents and
   actual checkpoint growth. Consider per-job quotas alongside the worker cap.
 - [x] Inject exhaustion mid-dump. DMTCP ended the job, which compute then

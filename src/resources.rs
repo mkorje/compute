@@ -489,14 +489,19 @@ pub const SLICE: &str = "/sys/fs/cgroup/compute.slice";
 /// A setting from the NixOS worker policy. Like COMPUTE_WORKERS, COMPUTE_CAPACITY
 /// replaces the file's contents, so tests on a deployed worker ignore its monitor.
 pub fn policy(key: &str) -> Option<String> {
+    policies(key).into_iter().next()
+}
+
+/// Every value of a setting that can occur more than once.
+pub fn policies(key: &str) -> Vec<String> {
     std::env::var("COMPUTE_CAPACITY")
         .or_else(|_| fs::read_to_string("/etc/compute/capacity"))
-        .ok()?
+        .unwrap_or_default()
         .lines()
-        .find_map(|line| {
-            let (k, v) = line.split_once('=')?;
-            (key == k).then(|| v.to_owned())
-        })
+        .filter_map(|line| line.split_once('='))
+        .filter(|(k, _)| key == *k)
+        .map(|(_, v)| v.to_owned())
+        .collect()
 }
 
 const MIB: u64 = 1 << 20;

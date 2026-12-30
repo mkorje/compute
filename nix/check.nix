@@ -22,6 +22,10 @@ let
             gpuProcesses = [ "example" ];
           };
           worker.snapshotWork = true;
+          storage.reserveMiBAt = {
+            "/nix" = 20480;
+            "/srv/with space" = null;
+          };
         };
       }
     ];
@@ -47,6 +51,11 @@ assert !(services.compute-pressure.environment ? COMPUTE_GPU_MONITOR);
 assert !(services ? compute-return) && !host.config.security.polkit.enable;
 assert
   builtins.match ".*ramReserve=auto.*" host.config.environment.etc."compute/capacity".text != null;
+assert nixpkgs.lib.hasInfix ''
+  diskReserve=auto
+  diskReserveAt=20480 /nix
+  diskReserveAt=auto /srv/with space
+'' host.config.environment.etc."compute/capacity".text;
 assert host.config.systemd.sockets.compute-offer.socketConfig.ListenStream == "/run/compute-offer";
 assert services."compute-offer@".serviceConfig.User == "tester";
 pkgs.runCommand "compute-module-check" { } ''
