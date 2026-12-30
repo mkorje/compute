@@ -421,6 +421,29 @@ pub fn snapshot(id: &str) -> Result<&'static str> {
     Ok("snapshot")
 }
 
+/// Ask HOST, if collected job ID ran there, to let a client on that host copy
+/// the result from the worker. Returns the grant to name.
+pub fn grant(id: &str, host: &str) -> Result<String> {
+    let dir = queue::root().join(id);
+    if !dir.join("result").exists() {
+        return Err("result not collected yet".into());
+    }
+    let assigned = read(&dir, "assigned");
+    let Some((_, key)) = assigned.split_once(' ').filter(|(h, _)| *h == host) else {
+        return Err(format!("the job did not run on {host}").into());
+    };
+    token(key)?;
+    let reply = ssh(host)
+        .args(["worker-control", id, key, "grant", id])
+        .output()?;
+    if !reply.status.success() {
+        return Err(format!("{host} no longer holds the result").into());
+    }
+    let grant = String::from_utf8(reply.stdout)?.trim().to_owned();
+    token(&grant)?;
+    Ok(grant)
+}
+
 /// Handbacks after failed starts before the scheduler gives up on a job.
 const START_HANDBACKS: usize = 3;
 
@@ -839,7 +862,7 @@ pub fn route(
     let id = name
         .filter(|s| queue::is_id(s))
         .ok_or("expected scheduler job ID")?;
-    if matches!(action, "retry" | "ready" | "snapshot") {
+    if matches!(action, "retry" | "ready" | "snapshot" | "grant") {
         return Ok(false);
     }
     let dir = queue::root().join(id);

@@ -374,7 +374,26 @@ pkgs.testers.runNixOSTest {
             f"grep -qx data {central}/{here}/submitted/input",
             f"grep -qx fake {central}/{here}/work/input",
         )
+        # A fetch on that host takes the files from its worker, but the
+        # scheduler's copy decides again.
+        copy = f"{queue}/{here}/work"
+        worker2.succeed(
+            f"touch -r {copy}/input /tmp/time",
+            f"echo evil > {copy}/input",
+            f"touch -r /tmp/time {copy}/input",
+        )
+        before = int(worker2.succeed(received))
         t.assertEqual(local(f"compute fetch {here} back && sha256sum back/sub/data").split()[0], digest)
+        t.assertLess(int(worker2.succeed(received)) - before, 4 << 20)
+        t.assertEqual(local("cat back/input back/link").split(), ["fake", "fake"])
+        t.assertEqual(local("stat -c '%U %a %h' back/run back/sub/data").splitlines()[0], "alice 750 1")
+        t.assertEqual(local("ls -A back").split(), ["input", "link", "run", "sub"])
+        worker2.succeed(f"test ! -e {queue}/{here}/grant")
+        # Files that the worker no longer has come from the scheduler, as
+        # does everything for a client elsewhere.
+        worker2.succeed(f"rm {copy}/sub/data")
+        t.assertEqual(local(f"compute fetch {here} again && sha256sum again/sub/data").split()[0], digest)
+        t.assertEqual(alice(f"compute fetch {here} far && sha256sum far/sub/data").split()[0], digest)
         t.assertEqual(alice(f"compute logs {here}").split(), ["data", "data", digest, "sub/data"])
         worker1.succeed(
             f"journalctl -u compute-dispatch.service -o cat | grep -F '{here} was submitted on worker2'"

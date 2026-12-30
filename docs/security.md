@@ -94,7 +94,7 @@ a hostile job, and a bug in the keeper all four capabilities. As with the
 rest of the queue, run only trusted code. The reasoning and experiments
 are in [experiments/cuda](../experiments/cuda/README.md).
 
-## Inputs from local users
+## Files shared with local users
 
 A worker takes copies of inputs from any user on its own host through the
 socket `/run/compute-offer`, so that a job submitted there need not receive
@@ -103,8 +103,15 @@ itself, and the worker's account gains no other access to the user's files.
 A copy waits under a random name that only its client and the scheduler
 know, and rsync compares its checksums with the scheduler's copy before a
 job uses it, so a user cannot change another's input. A user could fill up
-to a quarter of the queue's free space until the copies are dropped. Set
-`systemd.sockets.compute-offer.enable = false` to turn this off.
+to a quarter of the queue's free space until the copies are dropped.
+
+Through the same socket a worker hands a result to a client on its host
+that fetches it. The client must name a grant that works once, which the
+worker issues at the scheduler's request and only a client of the scheduler
+can ask for. It never appears in a command line, where other users could
+read it. The client compares the files with the scheduler's copy.
+
+Set `systemd.sockets.compute-offer.enable = false` to turn both off.
 
 ## Data on disk
 

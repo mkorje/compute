@@ -63,6 +63,11 @@ removes its partial copy, so the same command can run again.
 `compute fetch --clean` then removes the job, as `compute clean` does. The
 files are synced first, so a failed cleanup only warns.
 
+If the job ran on the host that fetches its result, the files come from
+the worker there, and only what differs from the scheduler's copy crosses
+the network. This needs a worker whose name on the scheduler is its host
+name, and a result of at least 4 MiB.
+
 `compute fetch --snapshot ID NEW_DIR` copies an unfinished job's tree as
 it is now. On a native Btrfs workspace this is an atomic snapshot. Other
 storage copies file by file while the job is frozen, so the job pauses

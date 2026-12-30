@@ -30,7 +30,7 @@ Checked items track implementation. Hardware validation is tracked separately.
 | 1 | Run CUDA jobs through the deployed keeper, then restore one after a real reboot | §8.6 |
 | 2 | Verify a real return to sleep after a wake | §6 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 4 | Fetch a result straight from the local worker | §5 |
+| 4 | Leave the inputs that the client already has out of a fetch | §5 |
 
 The first three need real hardware and someone beside it, so code work can
 continue between them. The scheduler withdraws unstarted jobs and the
@@ -302,8 +302,10 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [ ] Retry from a pristine snapshot on the worker, which could let the
   scheduler drop its copy of the inputs by default. Results would then
   need another way to leave out unchanged inputs.
-- [ ] Fetch a result straight from the local worker when the job ran on
-  the fetching host. It still returns through the scheduler.
+- [x] Fetch a result from the local worker when the job ran on the
+  fetching host. The worker passes the client its files, and the scheduler
+  sends only what differs from its own copy. The SSH VM counts the bytes the
+  client receives, and changes and removes files in the worker's copy.
 - [x] Test a lost withdrawal response and an interrupted delivery, as
   after a scheduler or worker restart mid-handoff. A worker now discards a
   delivery that never reached its queue when its staged input or a partial

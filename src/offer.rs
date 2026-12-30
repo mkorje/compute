@@ -1,4 +1,4 @@
-//! Inputs that a client hands to the worker on its own host.
+//! Files that a client and the worker on its own host hand each other.
 //!
 //! An input travels to the scheduler, which sends it on to the worker it
 //! chooses. If that worker is on the host that submitted the job, the second
@@ -12,13 +12,19 @@
 //! input: rsync compares checksums with it, links the files that match into
 //! the upload and sends the rest. An offer can therefore be incomplete,
 //! outdated or removed at any time, and nothing makes it durable before use.
+//!
+//! A fetch works the other way round. The scheduler holds the result, but if
+//! the job ran on the fetching host, its worker passes the client the files
+//! of its own copy. Again rsync checks them against the scheduler's copy and
+//! sends the rest. Anyone on the host can reach the socket, so the client
+//! must name a grant, which it receives through the scheduler.
 use std::error::Error;
 use std::ffi::OsStr;
-use std::fs::{self, File, FileTimes, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, FileTimes, OpenOptions, Permissions};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
@@ -31,6 +37,10 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Where the worker on this host takes offers.
 const SOCKET: &str = "/run/compute-offer";
+/// The file in a finished job's directory that holds its unused grant.
+const GRANT: &str = "grant";
+/// How long the local worker may leave a fetch waiting.
+const PATIENCE: Duration = Duration::from_secs(30);
 /// How much to copy between checks of the free space.
 const CHUNK: u64 = 1 << 30;
 
@@ -133,25 +143,30 @@ fn give_files(socket: &UnixStream, input: &Path, below: &Path) -> io::Result<()>
     Ok(())
 }
 
-/// Take the offer of the client connected to standard input.
+/// Serve the client connected to standard input.
 pub fn serve() -> Result<()> {
     let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    take(&queue::root(), &socket)
+    answer(&queue::root(), &socket)
 }
 
-fn take(root: &Path, socket: &UnixStream) -> Result<()> {
+fn answer(root: &Path, socket: &UnixStream) -> Result<()> {
     let Some((fields, _)) = receive(socket)? else {
         return Ok(());
     };
-    let [verb, key, size] = fields.as_slice() else {
-        return Err("invalid offer".into());
-    };
-    let (key, size) = (std::str::from_utf8(key)?, std::str::from_utf8(size)?);
-    crate::scheduler::token(key)?;
-    let size: u64 = size.parse()?;
-    if verb != b"offer" {
-        return Err("invalid offer".into());
+    let fields = fields
+        .iter()
+        .map(|field| std::str::from_utf8(field))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    match fields.as_slice() {
+        ["offer", key, size] => take(root, socket, key, size.parse()?),
+        ["fetch", id, grant] => hand_back(root, socket, id, grant),
+        _ => Err("invalid request".into()),
     }
+}
+
+// Take the offer KEY, of SIZE bytes.
+fn take(root: &Path, socket: &UnixStream, key: &str, size: u64) -> Result<()> {
+    crate::scheduler::token(key)?;
     // Reclaim removes offers only while holding this exclusively.
     let lock = crate::reclaim::upload_lock(root)?;
     lock.lock_shared()?;
@@ -307,6 +322,96 @@ pub fn discard(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// On the worker, let whoever names the returned grant read the result of
+/// job ID once. It must not appear in a command line, which every user of
+/// the host can see.
+pub fn grant(root: &Path, id: &str) -> Result<String> {
+    let dir = root.join(id);
+    let _lock = crate::jobs::finished(&dir)?;
+    let grant = transfer::upload_token()?;
+    queue::publish(&dir, GRANT, grant.as_bytes())?;
+    Ok(grant)
+}
+
+// Pass the files in the working tree of job ID to a client that names its
+// GRANT.
+fn hand_back(root: &Path, socket: &UnixStream, id: &str, grant: &str) -> Result<()> {
+    crate::scheduler::token(grant)?;
+    let dir = root.join(id);
+    let granted = || crate::jobs::read(&dir, GRANT) == grant;
+    if !queue::is_id(id) || !granted() {
+        send(socket, &[b"refused"], &[])?;
+        return Err("a client asked for a result without a grant".into());
+    }
+    // Nothing removes the tree while this is locked.
+    let lock = crate::jobs::finished(&dir)?;
+    // Another client may have used the grant meanwhile.
+    if !granted() {
+        send(socket, &[b"refused"], &[])?;
+        return Ok(());
+    }
+    fs::remove_file(dir.join(GRANT))?;
+    // The job may have replaced its tree with a symlink. It has ended, so
+    // nothing changes the tree any more.
+    let work = dir.join("work");
+    if !work.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        send(socket, &[b"refused"], &[])?;
+        return Ok(());
+    }
+    send(socket, &[b"ready"], &[])?;
+    give_files(socket, &work, Path::new(""))?;
+    // The client may clean the job as soon as it has everything.
+    drop(lock);
+    send(socket, &[b"done"], &[])?;
+    Ok(())
+}
+
+/// If job ID ran on this host, copy the files of its result from the local
+/// worker into a new directory in DEST, and return that. They amount to SIZE
+/// bytes on the scheduler SCHEDULER. The copy may differ from the result, so
+/// check it against the scheduler's.
+pub fn fetch(scheduler: &OsStr, id: &str, dest: &Path, size: u64) -> Option<PathBuf> {
+    if !Path::new(SOCKET).exists() {
+        return None;
+    }
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    // This fails if the job ran elsewhere, its worker has removed its copy
+    // or either host predates grants.
+    let reply = crate::client::on_scheduler(scheduler, "grant")
+        .args([id, host.trim()])
+        .output()
+        .ok()?;
+    let grant = std::str::from_utf8(&reply.stdout).ok()?.trim();
+    if !reply.status.success() || crate::scheduler::token(grant).is_err() {
+        return None;
+    }
+    let tree = dest.join(format!(".compute-{}", transfer::upload_token().ok()?));
+    let taken = UnixStream::connect(SOCKET)
+        .map_err(Into::into)
+        .and_then(|socket| take_back(&socket, id, grant, &tree, size));
+    match taken {
+        Ok(true) => return Some(tree),
+        Ok(false) => {}
+        Err(err) => eprintln!("compute: could not copy from the local worker: {err}"),
+    }
+    let _ = fs::remove_dir_all(&tree);
+    None
+}
+
+// Copy the files of the result of job ID into the new directory TREE, and
+// say whether the worker had them.
+fn take_back(socket: &UnixStream, id: &str, grant: &str, tree: &Path, size: u64) -> Result<bool> {
+    socket.set_read_timeout(Some(PATIENCE))?;
+    send(socket, &[b"fetch", id.as_bytes(), grant.as_bytes()], &[])?;
+    if !answered(socket, b"ready")? {
+        return Ok(false);
+    }
+    // Directories do not keep their permissions here, so let nobody else in.
+    DirBuilder::new().mode(0o700).create(tree)?;
+    take_files(tree, tree, socket, size)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,7 +432,7 @@ mod tests {
     fn offer(root: &Path, client: impl FnOnce(UnixStream) + Send + 'static) -> Result<()> {
         let (near, far) = UnixStream::pair().unwrap();
         let client = std::thread::spawn(move || client(near));
-        let taken = take(root, &far);
+        let taken = answer(root, &far);
         drop(far);
         client.join().unwrap();
         taken
@@ -398,6 +503,51 @@ mod tests {
                 .collect::<Vec<_>>(),
             [".uploads.lock"]
         );
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_grant_hands_back_one_result_once() {
+        const ID: &str = "q-01797914845536547937";
+        let (root, dest) = scratch("grant");
+        let dir = root.join(ID);
+        fs::create_dir_all(dir.join("work/nested")).unwrap();
+        fs::write(dir.join("work/nested/output"), "output").unwrap();
+        fs::write(dir.join("work/run"), "run").unwrap();
+        symlink("/etc/passwd", dir.join("work/link")).unwrap();
+        fs::write(dir.join("command"), "").unwrap();
+        assert!(grant(&root, ID).is_err(), "the job has not finished");
+        fs::write(dir.join("result"), "completed").unwrap();
+        let fetch = |key: &str, name: &str, size| {
+            let (tree, key) = (dest.join(name), key.to_owned());
+            let (sender, taken) = mpsc::channel();
+            let answered = offer(&root, move |socket| {
+                let taken = take_back(&socket, ID, &key, &tree, size);
+                sender.send(taken.map_err(|err| err.to_string())).unwrap();
+            });
+            (answered.is_ok(), taken.recv().unwrap())
+        };
+        assert_eq!(fetch(KEY, "none", 9), (false, Ok(false)));
+        let key = grant(&root, ID).unwrap();
+        // A wrong guess does not use the grant up.
+        assert_eq!(fetch(KEY, "guess", 9), (false, Ok(false)));
+        assert_eq!(fetch(&key, "tree", 9), (true, Ok(true)));
+        assert_eq!(fetch(&key, "again", 9), (false, Ok(false)));
+        let tree = dest.join("tree");
+        assert_eq!(fs::read(tree.join("nested/output")).unwrap(), b"output");
+        assert_eq!(fs::read(tree.join("run")).unwrap(), b"run");
+        assert!(tree.join("link").symlink_metadata().is_err());
+        // Other users cannot read a private directory's files meanwhile.
+        let mode = tree.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // The worker's copy cannot take more space than the result needs.
+        let key = grant(&root, ID).unwrap();
+        assert!(fetch(&key, "large", 8).1.is_err());
+        // A job can leave a symlink in place of its tree.
+        fs::remove_dir_all(dir.join("work")).unwrap();
+        symlink("/etc", dir.join("work")).unwrap();
+        let key = grant(&root, ID).unwrap();
+        assert_eq!(fetch(&key, "followed", 9), (true, Ok(false)));
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 

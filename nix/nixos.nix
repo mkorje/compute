@@ -417,10 +417,11 @@ in
     );
     # Clients on this host hand the worker a copy of what they submit. Any
     # local user may, since an offer reaches only the job whose client named
-    # it, and rsync checks it against the scheduler's copy.
+    # it, and rsync checks it against the scheduler's copy. The worker hands a
+    # result back only to a client that names its grant.
     systemd.sockets = lib.mkIf hasQueue {
       compute-offer = {
-        description = "Take inputs submitted on this host";
+        description = "Exchange inputs and results with clients on this host";
         wantedBy = [ "sockets.target" ];
         socketConfig = {
           ListenStream = "/run/compute-offer";
@@ -536,7 +537,7 @@ in
       }
       // lib.optionalAttrs hasQueue {
         "compute-offer@" = {
-          description = "Take an input submitted on this host";
+          description = "Exchange an input or result with a client on this host";
           unitConfig.CollectMode = "inactive-or-failed";
           serviceConfig = {
             User = queueUser;

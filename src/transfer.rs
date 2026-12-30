@@ -57,10 +57,6 @@ fn rsync(source: &OsStr, destination: &OsStr, basis: Option<&OsStr>) -> Command 
     cmd
 }
 
-fn copy(source: &OsStr, destination: &OsStr, local: Option<&Path>) -> Result<()> {
-    run(&mut rsync(source, destination, None), local)
-}
-
 fn run(cmd: &mut Command, local: Option<&Path>) -> Result<()> {
     if let Some(dir) = local {
         return receive(cmd, dir);
@@ -357,6 +353,10 @@ pub fn fetch(host: Option<&OsStr>, id: &str, destination: &Path, snapshot: bool)
     copied
 }
 
+/// The smallest result worth asking the local worker for, since that takes
+/// another two connections.
+const WORTHWHILE: u64 = 4 << 20;
+
 fn copy_out(host: Option<&OsStr>, id: &str, relative: &str, destination: &Path) -> Result<()> {
     let source = location(queue::SCHEDULER_ROOT, host, relative)?;
     fs::create_dir(destination)?;
@@ -375,7 +375,19 @@ fn copy_out(host: Option<&OsStr>, id: &str, relative: &str, destination: &Path) 
             None => crate::jobs::size(Path::new(&source)),
         };
         crate::storage::check(&dest, bytes)?;
-        copy(&source, dest.as_os_str(), Some(&dest))
+        // If the job ran on this host, only what differs from its worker's
+        // copy has to cross the network.
+        let near = host
+            .filter(|_| bytes >= WORTHWHILE)
+            .and_then(|alias| crate::offer::fetch(alias, id, &dest, bytes));
+        let basis = near.as_deref().map(Path::as_os_str);
+        receive(&mut rsync(&source, dest.as_os_str(), basis), &dest)?;
+        if let Some(near) = near {
+            fs::remove_dir_all(near)?;
+            // rsync syncs only the files it receives, not the links.
+            sync(&dest)?;
+        }
+        Ok(())
     })();
     // Leave no partial tree behind, so the same command can run again.
     if copied.is_err() {

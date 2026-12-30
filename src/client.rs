@@ -26,7 +26,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     let mut action = action.as_str();
     // Other compute processes also send these internal verbs.
     if crate::help::find(action).is_none()
-        && !matches!(action, "follow" | "ready" | "load" | "snapshot")
+        && !matches!(action, "follow" | "ready" | "load" | "snapshot" | "grant")
     {
         return Err(crate::help::unknown(action).into());
     }
@@ -97,6 +97,8 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         ("inspect", _, None | Some("--json")) => queued,
         ("ready" | "follow" | "checkpoint" | "retry" | "logs" | "cancel", _, None) => queued,
         ("snapshot", _, None | Some("--remove")) => queued,
+        // A client names its own host, and the scheduler asks that worker.
+        ("grant", _, host) => queued && host.is_none_or(|h| validate_name(h).is_ok()),
         (
             "mode",
             None

@@ -866,6 +866,15 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
         "snapshot" if !queue::scheduling() => {
             return crate::transfer::freeze(id, extra == Some("--remove"));
         }
+        "grant" => {
+            let grant = match extra {
+                Some(host) if queue::scheduling() => crate::scheduler::grant(id, host)?,
+                None if !queue::scheduling() => crate::offer::grant(&queue::root(), id)?,
+                _ => return Err("expected the worker that ran the job".into()),
+            };
+            println!("{grant}");
+            return Ok(());
+        }
         "follow" => {
             let mut file = None;
             loop {

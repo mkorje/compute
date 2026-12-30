@@ -158,7 +158,8 @@ next run starts with that event again.",
         usage: "compute fetch [--clean|--snapshot] ID NEW_DIR",
         details: "\
 Copy the collected working tree of a finished job, inputs included, into
-NEW_DIR, which must not exist yet. A failed fetch removes NEW_DIR.
+NEW_DIR, which must not exist yet. A failed fetch removes NEW_DIR. If the
+job ran on this host, only what the worker here lacks crosses the network.
 
   --clean     Then remove the job, as compute clean does
   --snapshot  Copy an unfinished job's tree as it is now",

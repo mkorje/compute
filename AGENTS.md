@@ -82,6 +82,13 @@ All client jobs go through one scheduler.
   saves a transfer, and the scheduler's copy stays the job's input: the
   worker renames the offer to the upload's key, so that no other upload
   can link its files, and rsync links those whose checksums match.
+- A fetch reverses this when the job ran on the client's host: the worker
+  passes the open files of its result, and the client copies them for rsync
+  to check against the scheduler's. The worker's copy may be partial, since
+  reclaim can be interrupted, so never use it unchecked. Any local user can
+  reach the socket, so the client names a one-time grant that comes from the
+  worker through the scheduler. Pass it on standard output and the socket
+  only. The delivery receipt cannot serve, since `ps` shows it.
 - Collected trees share unchanged files with the scheduler's copy of the
   inputs through hard links, so never change either in place. rsync
   compares checksums, since a job can keep a file's size and time. It does
