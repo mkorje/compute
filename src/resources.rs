@@ -427,11 +427,11 @@ impl Request {
             }
         }
         if self.gpu {
-            let (free, id) = gpu().ok_or("GPU unavailable")?;
-            if free < self.vram {
+            let gpu = gpu().ok_or("GPU unavailable")?;
+            if gpu.free.is_none_or(|free| free < self.vram) {
                 return Err("insufficient free VRAM at launch".into());
             }
-            cmd.env("CUDA_VISIBLE_DEVICES", id);
+            cmd.env("CUDA_VISIBLE_DEVICES", gpu.id);
         }
         if self.cpus > 0 {
             let mut mask = [0usize; 128];
@@ -700,7 +700,15 @@ pub fn parking_room(bytes: u64) -> std::result::Result<(), String> {
     ))
 }
 
-pub fn gpu() -> Option<(u64, String)> {
+/// What the device tells about itself, unless it has none for compute or does
+/// not answer.
+pub struct Gpu {
+    pub id: String,
+    /// The VRAM free beyond the reserve, unless there is less than that.
+    pub free: Option<u64>,
+}
+
+pub fn gpu() -> Option<Gpu> {
     if policy("gpu").as_deref() != Some("1") {
         return None;
     }
@@ -717,7 +725,8 @@ pub fn gpu() -> Option<(u64, String)> {
         return None;
     }
     let (free, id, total) = best_gpu(std::str::from_utf8(&output.stdout).ok()?)?;
-    Some((free.checked_sub(vram_reserve(total))?, id))
+    let free = free.checked_sub(vram_reserve(total));
+    Some(Gpu { id, free })
 }
 
 fn best_gpu(csv: &str) -> Option<(u64, String, Option<u64>)> {

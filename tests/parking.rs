@@ -190,7 +190,7 @@ impl Job {
         command
             .env("PATH", format!("{}:{path}", root.join("bin").display()))
             .env("XDG_STATE_HOME", &dir)
-            .env("COMPUTE_CAPACITY", "gpu=1\nvramReserve=0\nramReserve=0")
+            .env("COMPUTE_CAPACITY", "gpu=1\nvramReserve=10\nramReserve=0")
             .env("COMPUTE_RUNTIME", &runtime)
             .env("COMPUTE_SLOT", "gpu")
             .env(keeper::SOCKET, fd.to_string())
@@ -367,6 +367,24 @@ fn a_job_waits_for_a_pause_to_end_without_writing_all_the_time() {
         "written {} times in a second",
         times.len()
     );
+}
+
+#[test]
+fn parked_state_leaves_the_reserve_to_other_programs() {
+    let job = Job::start("parking-reserve");
+    job.park();
+    // The job's state would fit if nobody counted the reserve.
+    job.free_vram(105);
+    job.pause(None);
+    let reason = || fs::read_to_string(job.dir.join("gpu_wait")).unwrap_or_default();
+    job.wait("the reason to wait", || reason().contains("free"));
+    // Others now use some of the reserve too.
+    job.free_vram(5);
+    job.wait("the new reason", || reason().contains("the reserve"));
+    sleep(Duration::from_secs(1));
+    assert!(job.is_parked() && job.host().stopped);
+    job.free_vram(8192);
+    job.wait_until_back();
 }
 
 #[test]

@@ -562,9 +562,8 @@ including when both roles share a filesystem.
 - [ ] Report a process that `compute-cuda` leaves parked. If it cannot
   suspend one of a job's processes, it resumes the others, and says nothing
   of one that fails to resume, such as when its VRAM was taken meanwhile.
-- [ ] Tell a device with less free VRAM than the reserve from one that says
-  nothing. `resources::gpu` answers neither, so parked state then does not
-  wait for room, and only the driver can refuse it.
+- [x] Tell a device with less free VRAM than the reserve from one that says
+  nothing. Parked state waits for room on the first.
 - [ ] Count what a job still holds on the device when its state waits to
   return. If the driver restores a part and parking that again fails, the
   worker still waits for room for all of it. On a small device, the job then

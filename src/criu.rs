@@ -477,11 +477,13 @@ pub fn release_gpu(helper: Helper, log: impl Fn(&str)) -> Vec<u32> {
 /// can tell. The VRAM reserve stays free, so the monitor does not park the
 /// job again at once.
 fn vram_short(footprint: u64) -> Option<String> {
-    let (free, _) = crate::resources::gpu()?;
-    (free < footprint).then(|| {
-        use crate::resources::gib;
-        format!("needs {} of VRAM, {} free", gib(footprint), gib(free))
-    })
+    use crate::resources::gib;
+    let needs = format!("needs {} of VRAM", gib(footprint));
+    match crate::resources::gpu()?.free {
+        None => Some(format!("{needs}, less free than the reserve")),
+        Some(free) if free < footprint => Some(format!("{needs}, {} free", gib(free))),
+        Some(_) => None,
+    }
 }
 
 /// Try to restore the parked GPU state of PIDS. Returns why it stays in host
