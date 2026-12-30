@@ -1,7 +1,21 @@
 # Development
 
-Use `nix develop`, or review `.envrc` and run `direnv allow`. Before
-committing, run:
+Use `nix develop`, or review `.envrc` and run `direnv allow`.
+
+## Pull requests
+
+Open a new pull request for each change, from a branch off the current
+main. Pull requests are rebased onto main, not squashed, so every commit
+lands in its history. Keep that history clean: make each commit one focused
+step with a message that explains it, and fold later fixes into the commit
+they correct before the merge.
+
+There is no need to run the tests yourself. GitHub Actions runs them on the
+pull request and shows the result there.
+
+## Checks
+
+To run the checks locally:
 
 ```sh
 cargo fmt --check

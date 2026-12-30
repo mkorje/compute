@@ -8,7 +8,9 @@ They hold what applies to one person's machines and habits, such as host
 names, how to deploy and what has run on real hardware. Keep such notes
 there and out of the repository, which should suit any fleet.
 
-- Keep commits small and focused, and test each before it lands. When
+- Open a new pull request for each change, with a clean history of small,
+  focused commits, as
+  [docs/development.md](docs/development.md#pull-requests) describes. When
   behaviour changes, update docs/, src/help.rs, TODO.md and this file in
   the same commit.
 - Keep README.md a short introduction and put details in docs/. Keep
@@ -339,7 +341,8 @@ All client jobs go through one scheduler.
 ## Development and verification
 
 Use `nix develop` or the existing direnv setup. Keep nixos-unstable locked.
-Run the relevant checks before committing.
+There is no need to run the checks yourself. GitHub Actions runs them on
+each pull request, so read the result there. To run them locally:
 
 ```sh
 cargo fmt --check
