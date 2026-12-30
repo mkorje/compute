@@ -207,12 +207,17 @@ compute and sum their compute and video engine use. Device-wide
 utilization alone never parks a job, since a busy compute job contributes
 to it.
 
-Other processes' use is averaged over five samples, so a brief spike
-from the desktop does not park a job, while a game does within seconds.
-The sum never counts for more than the device's own utilization. Free
-VRAM below `gpu.reserveMiB` parks GPU work, and `gpu.maxWatts` does too,
-while `gpu.maxTempC` checkpoints and pauses everything. These and the VRAM
-reserve stay active in unlimited mode. If `pmon` fails, an enabled
+Other processes' use is averaged over five samples and has to reach the
+threshold in at least two of them, so a brief spike does not park a job
+whatever else the desktop does, while a game does within seconds. The sum
+never counts for more than the device's own utilization. `external_demand`
+in `compute mode` calls the current use `baseline`, a `spike` or
+`sustained`, of which only the last parks a job, or `unknown` if `pmon`
+fails.
+
+Free VRAM below `gpu.reserveMiB` parks GPU work, and `gpu.maxWatts` does
+too, while `gpu.maxTempC` checkpoints and pauses everything. These and the
+VRAM reserve stay active in unlimited mode. If `pmon` fails, an enabled
 external threshold parks GPU work. A CPU job can keep running while the
 GPU job is parked.
 

@@ -153,8 +153,8 @@ in
           defaultText = lib.literalExpression "worker.automatic.enable && worker.gpu.enable";
           description = "NVIDIA device zero telemetry and foreground GPU detection.";
         };
-        externalPercent = gpuLimit 30 "Park queued GPU work when other processes use this SM percentage, averaged over five seconds.";
-        videoPercent = gpuLimit 30 "Park queued GPU work when other processes use this encoder and decoder percentage, averaged over five seconds.";
+        externalPercent = gpuLimit 30 "Park queued GPU work when other processes use this SM percentage, averaged over five samples and reached in at least two of them.";
+        videoPercent = gpuLimit 30 "Park queued GPU work when other processes use this encoder and decoder percentage, averaged over five samples and reached in at least two of them.";
         reserveMiB = gpuLimit null "Leave this much free VRAM for other applications. Null uses a tenth of VRAM, at least 512 MiB and at most 2 GiB.";
         maxWatts = gpuLimit null "Park the GPU workload at this measured device power draw.";
         maxTempC = gpuLimit null "Checkpoint and pause the queue at this measured GPU temperature.";
