@@ -180,8 +180,9 @@ fn destroy(parent: &File, name: &CStr, subvolume_dir: File) -> io::Result<()> {
     delete()
 }
 
-// Check the exact mount before creating anything we may be unable to remove.
-fn deletable(root: &Path) -> io::Result<bool> {
+/// Whether an ordinary user may remove subvolumes at ROOT. Check the exact mount
+/// before creating anything we may be unable to remove.
+pub fn deletable(root: &Path) -> io::Result<bool> {
     Ok(crate::storage::mount(root)?
         .split_once(" - btrfs ")
         .and_then(|(_, tail)| tail.split_whitespace().nth(1))
@@ -270,6 +271,15 @@ fn copy_tree_in(
     };
     check(target.parent().unwrap(), size)?;
     copy("--reflink=never")
+}
+
+/// Copy the tree SOURCE to a plain directory TARGET that shares its data.
+pub fn reflink(source: &Path, target: &Path) -> io::Result<()> {
+    let mut cp = Command::new("cp");
+    run(cp
+        .args(["-a", "--reflink=always", "--"])
+        .arg(source)
+        .arg(target))
 }
 
 /// Whether the open directory SOURCE is a Btrfs subvolume, which freeze

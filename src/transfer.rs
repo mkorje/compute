@@ -336,7 +336,8 @@ pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path, claim: Option<&Clai
         receive(&mut cmd, dir, claim)
     };
     if let Some(inputs) = crate::scheduler::inputs(dir) {
-        match copy(Some(Basis::Link(inputs.canonicalize()?.as_os_str()))) {
+        let inputs = Linkable::new(&inputs, dir)?;
+        match copy(Some(Basis::Link(inputs.0.canonicalize()?.as_os_str()))) {
             // rsync syncs only the files it receives, not the links.
             Ok(()) => return Ok(sync(dest)?),
             // A worker from before this refuses to compare checksums.
@@ -344,6 +345,45 @@ pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path, claim: Option<&Clai
         }
     }
     copy(None)
+}
+
+/// A tree whose files can be linked into a job's directory, and whether it was
+/// made for that and goes afterwards.
+struct Linkable(PathBuf, bool);
+
+impl Linkable {
+    /// TREE itself, or if it is a Btrfs subvolume, which links cannot leave, a
+    /// copy of it in DIR that shares the data of its files.
+    fn new(tree: &Path, dir: &Path) -> io::Result<Self> {
+        let itself = Self(tree.to_owned(), false);
+        if !crate::btrfs::native(tree)? {
+            return Ok(itself);
+        }
+        let copy = dir.join("linkable");
+        if copy.symlink_metadata().is_ok() {
+            crate::btrfs::remove(&copy)?;
+        }
+        Ok(match crate::btrfs::reflink(tree, &copy) {
+            Ok(()) => Self(copy, true),
+            // rsync copies what it cannot link.
+            Err(_) => {
+                if copy.symlink_metadata().is_ok() {
+                    crate::btrfs::remove(&copy)?;
+                }
+                itself
+            }
+        })
+    }
+}
+
+impl Drop for Linkable {
+    fn drop(&mut self) {
+        if self.1
+            && let Err(err) = crate::btrfs::remove(&self.0)
+        {
+            eprintln!("compute: cannot remove {}: {err}", self.0.display());
+        }
+    }
 }
 
 /// Copy a job's collected working tree to DESTINATION. With SNAPSHOT, an
@@ -530,6 +570,31 @@ pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_of_a_subvolume_can_be_linked_through_a_copy() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("compute-linkable-{}", std::process::id()));
+        let _ = crate::btrfs::remove(&dir);
+        let inputs = dir.join("inputs");
+        fs::create_dir_all(&dir).unwrap();
+        // Only Btrfs has subvolumes, and users cannot always remove them.
+        let native = crate::btrfs::deletable(&dir).is_ok_and(|yes| yes)
+            && crate::btrfs::create(&inputs, None).is_ok();
+        fs::create_dir_all(&inputs).unwrap();
+        fs::write(inputs.join("file"), "data").unwrap();
+        let linkable = Linkable::new(&inputs, &dir).unwrap();
+        let made = linkable.0.clone();
+        fs::hard_link(made.join("file"), dir.join("result")).unwrap();
+        drop(linkable);
+        assert_eq!(made != inputs, native);
+        assert_eq!(made.exists(), !native);
+        assert!(inputs.join("file").exists());
+        assert_eq!(fs::read_to_string(dir.join("result")).unwrap(), "data");
+        let links = dir.join("result").metadata().unwrap().nlink();
+        assert_eq!(links, if native { 1 } else { 2 });
+        crate::btrfs::remove(&dir).unwrap();
+    }
 
     #[test]
     fn only_files_that_match_the_basis_are_linked() {

@@ -109,7 +109,8 @@ All client jobs go through one scheduler.
 - `fetch --input` copies matching files from the user's directory rather
   than linking them, since the user may edit either copy in place.
 - Collected trees share unchanged files with the scheduler's copy of the
-  inputs through hard links, so never change either in place. rsync
+  inputs through hard links, or on native Btrfs with a reflinked copy of it
+  that is made for the transfer, so never change either in place. rsync
   compares checksums, since a job can keep a file's size and time. It does
   not sync links, so transfer::pull syncs the filesystem before the result
   is published. A worker whose gate predates this refuses checksums, and

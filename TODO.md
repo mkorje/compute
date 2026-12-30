@@ -313,7 +313,9 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   checksums match its own copy of the inputs, also for a running job's
   snapshot. The SSH VM counts the bytes the scheduler receives, and
   changes an input without changing its size or time. A job submitted with
-  `--release-input` still returns everything.
+  `--release-input` still returns everything. On native Btrfs the inputs are a
+  subvolume, which links cannot leave, so the scheduler links from a reflinked
+  copy instead.
 - [x] Budget only what collection will receive. The worker leaves out files
   whose change time is before the job arrived. It still counts an input
   that the job only renamed or linked, and those that restoring the tree
