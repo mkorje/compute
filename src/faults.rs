@@ -23,10 +23,10 @@ use crate::{jobs, queue, rollback, shutdown};
 /// directory, only that.
 const FAULT: &str = "fault";
 /// A fault begins a new run if checkpoints have worked for this long.
-const CALM: Duration = Duration::from_secs(6 * 3600);
+pub const CALM: Duration = Duration::from_secs(6 * 3600);
 /// So do checkpoints that worked once more and have then failed for this
 /// long. A run must not hide that they no longer work at all.
-const LASTING: Duration = Duration::from_secs(3 * 3600);
+pub const LASTING: Duration = Duration::from_secs(3 * 3600);
 /// The most characters of a fault to pass on. The job's log has the rest.
 const LONGEST: usize = 240;
 /// Asks a worker to add a job's fault to its answer about the job. A worker

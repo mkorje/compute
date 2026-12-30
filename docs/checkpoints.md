@@ -87,6 +87,18 @@ failed for three hours in a row after one that worked. A job that ends, for
 example since none of its checkpoints can be restored, has the event of a
 finished job instead.
 
+What fails a checkpoint of one element of an array, such as a full disk,
+often fails those of the others. Each element has an event of its own, but
+one notification covers all that begin to fail within three hours, and those
+that then fail one after another. Another notification follows
+
+- for the first error after the whole array has gone six hours without one,
+- or once checkpoints have failed for three hours in at least twice as many
+  elements as before. If all had worked again, one element is enough.
+
+It says how many elements fail. If fewer join in, their errors show only in
+`compute events`.
+
 The scheduler asks about this whenever it polls a job. A worker from before
 these events ignores that and reports nothing more, so upgrade workers to
 hear of their jobs' errors.

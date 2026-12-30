@@ -324,7 +324,9 @@ fn collect(
     verb: &str,
     contact: &mut Contact,
 ) -> Result<()> {
-    let response = ssh(host).args([verb, id, key, faults::ASK]).output()?;
+    let response = ssh(host)
+        .args([verb, id, key, faults::ASK, faults::ASK_FAILING])
+        .output()?;
     // SSH's own failures.
     contact.answered(host, response.status.code() != Some(255));
     if !response.status.success() {

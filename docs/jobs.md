@@ -212,7 +212,8 @@ of a checkpoint.
 `--notify` marks the events of a job that someone wants to hear about, so
 that a queue of small jobs stays quiet. An array is marked once, when its
 last element finishes, and a job that was cancelled is not marked. Of the
-checkpoint errors of an array's elements, only the first is marked. Events
+[checkpoint errors](checkpoints.md#when-a-checkpoint-fails) of an array's
+elements, those are marked that say something new about the array. Events
 of a worker are marked while it holds such a job. The Home Manager module
 can show marked events as [desktop
 notifications](setup.md#desktop-notifications).

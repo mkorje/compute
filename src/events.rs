@@ -7,7 +7,7 @@
 //! `compute events --exec` runs a command for each, on the client. What
 //! that does, such as showing a desktop notification, is not compute's
 //! concern.
-use crate::faults::Fault;
+use crate::faults::{CALM, Fault, LASTING};
 use crate::jobs::{self, quote, read};
 use crate::queue::{self, Submission, publish};
 use std::collections::BTreeMap;
@@ -27,6 +27,12 @@ const ANNOUNCED: &str = "announced";
 /// Names the last run of an unfinished job's checkpoint errors that has an
 /// event.
 const FAULTED: &str = "announced_fault";
+/// Marks an element whose checkpoints fail, if its array asks for
+/// notifications, and says for how long they had when the last one did. It
+/// stays if the element ends like that.
+const FAILING: &str = "checkpoints_failing";
+/// Holds a file for each such array with what `Told` says of it.
+const FAULTED_ARRAYS: &str = "faulted_arrays";
 /// Holds a file for each worker that did not answer when last asked about a
 /// job it holds. The file says so once an event has.
 const UNREACHABLE: &str = "unreachable";
@@ -223,43 +229,185 @@ pub fn finished(root: &Path, id: &str) -> Result<()> {
     Ok(publish(&dir, ANNOUNCED, b"")?)
 }
 
+/// What the notifications of an array have told about its checkpoint errors.
+/// The times are in milliseconds since the epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Told {
+    /// When the last notification was, or 0 once most of the elements that
+    /// it told of save checkpoints again.
+    at: u64,
+    /// How many elements' checkpoints failed then or soon after.
+    known: usize,
+    /// Since when at least twice as many have failed, or 0.
+    more: u64,
+    /// When a checkpoint last failed.
+    last: u64,
+}
+
+impl Told {
+    fn read(text: &str) -> Option<Self> {
+        let mut parts = text.split(' ');
+        Some(Self {
+            at: parts.next()?.parse().ok()?,
+            known: parts.next()?.parse().ok()?,
+            more: parts.next()?.parse().ok()?,
+            last: parts.next()?.parse().ok()?,
+        })
+    }
+
+    /// What follows an error at NOW, when the checkpoints of FAILING elements
+    /// fail after those of BEFORE. If `at` is new, it asks for a notification.
+    ///
+    /// One notification covers the elements that begin to fail within three
+    /// hours. Later ones are news once at least twice as many fail. That has
+    /// to last, unless there were no errors for a while, since errors can
+    /// come and go for days. The number that is known falls with those that
+    /// fail, or a second full disk would go unnoticed.
+    fn next(self, now: u64, before: usize, failing: usize) -> Self {
+        let passed =
+            |since: u64, time: Duration| u128::from(now.saturating_sub(since)) >= time.as_millis();
+        let mut told = Self { last: now, ..self };
+        if before * 2 <= told.known {
+            told.known = before;
+            told.at = 0;
+        }
+        if !passed(told.at, LASTING) {
+            told.known = told.known.max(failing);
+            return told;
+        }
+        if failing < told.known * 2 {
+            told.more = 0;
+            return told;
+        }
+        if told.more == 0 || before < (told.known * 2).max(1) {
+            told.more = now;
+        }
+        if passed(told.more, LASTING) || (before == 0 && passed(self.last, CALM)) {
+            (told.at, told.known, told.more) = (now, failing, 0);
+        }
+        told
+    }
+}
+
+impl std::fmt::Display for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} {} {}", self.at, self.known, self.more, self.last)
+    }
+}
+
 /// Record that a checkpoint of unfinished job ID under ROOT failed, once for
-/// each run of faults. What fails a checkpoint of one element of an array
-/// often fails those of the others, so only the first asks for a
+/// each run of faults.
+///
+/// What fails a checkpoint of one element of an array often fails those of
+/// the others, so the array as a whole decides which errors ask for a
 /// notification.
 pub fn checkpoint_error(root: &Path, id: &str, fault: &Fault) -> Result<()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    checkpoint_error_at(root, id, fault, now.as_millis() as u64)
+}
+
+fn checkpoint_error_at(root: &Path, id: &str, fault: &Fault, now: u64) -> Result<()> {
     let dir = root.join(id);
     let run = fault.since.to_string();
-    if read(&dir, FAULTED) == run {
+    let new = read(&dir, FAULTED) != run;
+    let marker = dir.join(FAILING);
+    if fault.failing.is_none() && marker.exists() {
+        fs::remove_file(&marker)?;
+    }
+    let lasted = fault.failing.map(|lasted| lasted.to_string());
+    // Polls repeat the last error until there is another.
+    if !new && lasted.as_ref().is_none_or(|l| *l == read(&dir, FAILING)) {
         return Ok(());
     }
     let job = submission(&dir)?;
-    let told = !job.meta.group.is_empty()
-        && elements(&job)?.any(|id| root.join(id).join(FAULTED).exists());
-    let host = jobs::host(&dir);
-    let mut text = vec![fault.why.clone()];
-    if !host.is_empty() {
-        text.push(format!("on {host}"));
+    let mut notify = job.meta.notify;
+    let mut others = 0;
+    // Only an array that wants a notification needs to know more.
+    let array = if notify && !job.meta.group.is_empty() {
+        let (running, ended) = others_fail(root, id, &job, now)?;
+        let before = running + ended + usize::from(marker.exists());
+        let arrays = root.join(FAULTED_ARRAYS);
+        let last = Told::read(&read(&arrays, &job.meta.group)).unwrap_or_default();
+        let told = last.next(now, before, running + 1);
+        notify = told.at != 0 && told.at != last.at;
+        others = running;
+        Some((arrays, told))
+    } else {
+        None
+    };
+    if new || (array.is_some() && notify) {
+        let what = if new {
+            "had a checkpoint error"
+        } else {
+            "still saves no checkpoints"
+        };
+        let host = jobs::host(&dir);
+        let mut text = vec![fault.why.clone()];
+        if !host.is_empty() {
+            text.push(format!("on {host}"));
+        }
+        if notify && others > 0 {
+            text.push(match others {
+                1 => "1 other element fails too".to_owned(),
+                _ => format!("{others} other elements fail too"),
+            });
+        }
+        text.push(id.to_owned());
+        Event {
+            kind: "checkpoint-error",
+            notify,
+            title: format!("{} {what}", title(&job)),
+            text: text.join(", "),
+            fields: vec![
+                ("job", id.to_owned()),
+                ("name", job.meta.name.clone()),
+                ("host", host),
+                ("error", fault.why.clone()),
+            ],
+            details: vec![
+                ("error", quote(&fault.why)),
+                ("job", jobs::record(&dir, id)?),
+            ],
+        }
+        .record(root)?;
     }
-    text.push(id.to_owned());
-    Event {
-        kind: "checkpoint-error",
-        notify: job.meta.notify && !told,
-        title: format!("{} had a checkpoint error", title(&job)),
-        text: text.join(", "),
-        fields: vec![
-            ("job", id.to_owned()),
-            ("name", job.meta.name.clone()),
-            ("host", host),
-            ("error", fault.why.clone()),
-        ],
-        details: vec![
-            ("error", quote(&fault.why)),
-            ("job", jobs::record(&dir, id)?),
-        ],
+    if let Some((arrays, told)) = array {
+        if !arrays.is_dir() {
+            fs::create_dir(&arrays)?;
+        }
+        publish(&arrays, &job.meta.group, told.to_string().as_bytes())?;
+        if let Some(lasted) = lasted {
+            publish(&dir, FAILING, lasted.as_bytes())?;
+        }
     }
-    .record(root)?;
-    Ok(publish(&dir, FAULTED, run.as_bytes())?)
+    if new {
+        publish(&dir, FAULTED, run.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// How many elements of JOB's array other than ID have checkpoints that fail
+/// at NOW, and how many ended a while ago after theirs had long failed. The
+/// next elements often fail like those, but have yet to take their first
+/// checkpoint. An element that ends soon after an error says nothing of the
+/// others.
+fn others_fail(root: &Path, id: &str, job: &Submission, now: u64) -> Result<(usize, usize)> {
+    let (mut running, mut ended) = (0, 0);
+    for other in elements(job)?.filter(|other| other != id) {
+        let dir = root.join(other);
+        let Ok(lasted) = read(&dir, FAILING).parse() else {
+            continue;
+        };
+        let end = dir.join("result").metadata().and_then(|m| m.modified());
+        match end.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
+            None => running += 1,
+            Some(end) => {
+                let since = Duration::from_millis(now).saturating_sub(end);
+                ended += usize::from(Duration::from_millis(lasted) >= LASTING && since < CALM);
+            }
+        }
+    }
+    Ok((running, ended))
 }
 
 /// Record that the array of JOB has finished, unless an element other than
@@ -433,6 +581,18 @@ pub fn expire(root: &Path) -> io::Result<()> {
     for name in after(&dir, "")? {
         if name < limit {
             fs::remove_file(dir.join(name))?;
+        }
+    }
+    // An array has no directory of its own that goes with it.
+    let arrays = match fs::read_dir(root.join(FAULTED_ARRAYS)) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        arrays => arrays?,
+    };
+    for array in arrays {
+        let array = array?;
+        let age = array.metadata()?.modified()?.elapsed();
+        if age.is_ok_and(|age| age > RETENTION) {
+            fs::remove_file(array.path())?;
         }
     }
     Ok(())
@@ -819,14 +979,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn fault(since: u64, why: &str) -> Fault {
-        Fault {
-            since,
-            why: why.to_owned(),
-            failing: None,
-        }
-    }
-
     #[test]
     fn a_run_of_checkpoint_errors_is_announced_once() {
         let root = scratch("faulted");
@@ -863,22 +1015,217 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn fault(since: u64, why: &str) -> Fault {
+        Fault {
+            since,
+            why: why.to_owned(),
+            failing: None,
+        }
+    }
+
+    /// An array of 9 whose elements' checkpoints fail or work at given hours.
+    struct Array(PathBuf);
+
+    impl Array {
+        fn new(name: &str) -> Self {
+            let root = scratch(name);
+            for n in 1..=9 {
+                job(&root, n, "", &["--notify", "--name", "sweep"], 9);
+                fs::remove_file(root.join(id(n)).join("result")).unwrap();
+            }
+            Self(root)
+        }
+
+        /// Milliseconds since the epoch, some months after it.
+        fn time(hour: f64) -> u64 {
+            ((1000. + hour) * 3.6e6) as u64
+        }
+
+        /// How many notifications there are once the scheduler has polled
+        /// element N at HOUR. Its checkpoints fail since the hour SINCE, and
+        /// one did for LASTED hours after that, unless they work again.
+        fn poll(&self, hour: f64, n: u32, since: f64, lasted: Option<f64>) -> usize {
+            let mut fault = fault(Self::time(since), "no space");
+            fault.failing = lasted.map(|lasted| (lasted * 3.6e6) as u64);
+            checkpoint_error_at(&self.0, &id(n), &fault, Self::time(hour)).unwrap();
+            let asks = titles(&self.0).into_iter().filter(|(_, notify)| *notify);
+            asks.count()
+        }
+
+        /// The same after another checkpoint has just failed.
+        fn fails(&self, hour: f64, n: u32, since: f64) -> usize {
+            self.poll(hour, n, since, Some(hour - since))
+        }
+
+        /// The same after one has worked.
+        fn works(&self, hour: f64, n: u32, since: f64) -> usize {
+            self.poll(hour, n, since, None)
+        }
+
+        /// Checkpoints of elements ELEMENTS fail every hour from FIRST to
+        /// LAST. Returns how many notifications there were at each.
+        fn all_fail(
+            &self,
+            elements: std::ops::RangeInclusive<u32>,
+            first: u32,
+            last: u32,
+        ) -> Vec<usize> {
+            let hour = |hour: u32| {
+                let count = |n| self.fails(hour.into(), n, first.into());
+                elements.clone().map(count).max().unwrap()
+            };
+            (first..=last).map(hour).collect()
+        }
+
+        fn ends(&self, hour: f64, n: u32) {
+            let result = File::create(self.0.join(id(n)).join("result")).unwrap();
+            let at = UNIX_EPOCH + Duration::from_millis(Self::time(hour));
+            result.set_modified(at).unwrap();
+        }
+
+        fn last(&self) -> String {
+            events(&self.0).pop().unwrap()
+        }
+    }
+
+    impl Drop for Array {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
-    fn an_array_asks_for_one_notification_of_checkpoint_errors() {
-        let root = scratch("faulted-array");
-        for n in 1..=3 {
-            job(&root, n, "", &["--notify", "--name", "sweep"], 3);
+    fn an_array_that_fails_together_asks_for_one_notification() {
+        let array = Array::new("faulted-array");
+        // The elements take their checkpoints at different times.
+        for n in 1..=9 {
+            let since = 1. + f64::from(n) / 4.;
+            assert_eq!(array.fails(since, n, since), 1);
         }
-        let fault = fault(5, "no space");
-        for n in [2, 1, 3] {
-            checkpoint_error(&root, &id(n), &fault).unwrap();
+        // Each has an event of its own.
+        assert_eq!(titles(&array.0).len(), 9);
+        // It goes on for days, also while one of them gets through.
+        for hour in 4..60 {
+            for n in 2..=9 {
+                let since = 1. + f64::from(n) / 4.;
+                assert_eq!(array.fails(hour.into(), n, since), 1);
+            }
+            assert_eq!(array.works(f64::from(hour) + 0.5, 1, 1.25), 1);
         }
-        let told = |n, notify| (format!("sweep[{n}] had a checkpoint error"), notify);
+        assert_eq!(titles(&array.0).len(), 9);
+    }
+
+    #[test]
+    fn elements_that_fail_one_after_another_ask_for_one_notification() {
+        let array = Array::new("faulted-sweep");
+        // Each runs for eight hours and never saves a checkpoint.
+        for n in 1..=9 {
+            let start = f64::from(n) * 8.;
+            for hour in 1..8 {
+                let hour = start + f64::from(hour);
+                assert_eq!(array.fails(hour, n, start + 1.), 1);
+            }
+            array.ends(start + 8., n);
+        }
+        assert_eq!(titles(&array.0).len(), 9);
+    }
+
+    #[test]
+    fn a_passing_error_does_not_hide_later_ones_of_an_array() {
+        let array = Array::new("faulted-later");
+        assert_eq!(array.fails(1., 1, 1.), 1);
+        assert_eq!(array.works(2., 1, 1.), 1);
+        // Soon after, the others fail for good, and that proves to last.
+        assert_eq!(array.all_fail(2..=4, 3, 30)[..5], [1, 1, 1, 2, 2]);
+        let event = array.last();
         assert_eq!(
-            titles(&root),
-            [told(2, true), told(1, false), told(3, false)]
+            field(&event, "title"),
+            "sweep[2] still saves no checkpoints"
         );
-        fs::remove_dir_all(root).unwrap();
+        let text = format!("no space, 2 other elements fail too, {}", id(2));
+        assert_eq!(field(&event, "text"), text);
+        for n in 2..=4 {
+            assert_eq!(array.works(31., n, 3.), 2);
+        }
+        // Days later it is news at once.
+        assert_eq!(array.all_fail(5..=9, 90, 160), [3; 71]);
+    }
+
+    #[test]
+    fn an_element_that_always_fails_does_not_hide_the_others() {
+        let array = Array::new("faulted-stuck");
+        assert_eq!(array.all_fail(1..=1, 1, 47), [1; 47]);
+        for (first, before) in [(48, 1), (200, 2)] {
+            // The disk fills for the others too.
+            let counts = array.all_fail(2..=9, first, first + 72);
+            assert_eq!(counts[..3], [before; 3]);
+            assert_eq!(counts[3..], [before + 1; 70]);
+            let text = format!("no space, 8 other elements fail too, {}", id(2));
+            assert_eq!(field(&array.last(), "text"), text);
+            // They recover, but the first does not. It may be on a worker
+            // that is out of reach.
+            for n in 2..=9 {
+                array.works(f64::from(first) + 73., n, first.into());
+            }
+        }
+    }
+
+    #[test]
+    fn an_element_that_ends_after_an_error_does_not_hide_the_others() {
+        for elements in [2..=9, 2..=2] {
+            let array = Array::new("faulted-ended");
+            assert_eq!(array.fails(10., 1, 10.), 1);
+            array.ends(10.3, 1);
+            let counts = array.all_fail(elements, 14, 86);
+            assert_eq!(counts[..3], [1; 3]);
+            assert_eq!(counts[3..], [2; 70]);
+        }
+    }
+
+    #[test]
+    fn only_another_error_shows_that_an_array_still_fails() {
+        let array = Array::new("faulted-slow");
+        assert_eq!(array.fails(1., 1, 1.), 1);
+        assert_eq!(array.works(2., 1, 1.), 1);
+        // The next attempt is five hours later.
+        for hour in 3..8 {
+            assert_eq!(array.poll(hour.into(), 2, 3., Some(0.)), 1);
+        }
+        assert_eq!(array.poll(8., 2, 3., Some(5.)), 2);
+    }
+
+    #[test]
+    fn errors_that_come_and_go_in_an_array_ask_for_one_notification() {
+        let array = Array::new("faulted-flapping");
+        for hour in 1..60 {
+            let n = hour % 9 + 1;
+            let hour = f64::from(hour);
+            assert_eq!(array.fails(hour, n, hour), 1);
+            assert_eq!(array.works(hour + 0.5, n, hour), 1);
+        }
+    }
+
+    #[test]
+    fn a_worker_that_does_not_say_whether_checkpoints_fail_still_counts() {
+        let array = Array::new("faulted-older");
+        for n in 1..=5 {
+            assert_eq!(array.works(1. + f64::from(n) / 10., n, 1.), 1);
+        }
+        assert_eq!(array.works(50., 6, 50.), 2);
+    }
+
+    #[test]
+    fn what_an_array_was_told_expires() {
+        let array = Array::new("faulted-expired");
+        array.fails(1., 1, 1.);
+        let told = array.0.join(FAULTED_ARRAYS).join(id(1));
+        expire(&array.0).unwrap();
+        assert!(told.exists());
+        let old = SystemTime::now() - RETENTION - Duration::from_secs(60);
+        let file = File::options().write(true).open(&told).unwrap();
+        file.set_modified(old).unwrap();
+        expire(&array.0).unwrap();
+        assert!(!told.exists());
     }
 
     #[test]

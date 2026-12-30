@@ -1071,7 +1071,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("failed checkpoints are announced once while their job runs on"):
         troubled = alice(
-            "compute submit --host worker2 --notify --name troubled --interval 3"
+            "compute submit --host worker2 --notify --name troubled --array 7-7 --interval 3"
             " -- ${python} ${beats}"
         ).strip()
         worker2.wait_until_succeeds(f"test -s {queue}/{troubled}/work/beats", timeout=60)
@@ -1083,21 +1083,25 @@ pkgs.testers.runNixOSTest {
         failures = f"grep -c 'could not save snapshot' {queue}/{troubled}/log"
         failed = int(worker2.succeed(failures))
         worker2.wait_until_succeeds(f"test $({failures}) -ge {failed + 2}", timeout=60)
-        # An older scheduler asks for no errors, and takes the answer for the
+        # The oldest schedulers ask for no errors, and take the answer for the
         # job's state.
         key = worker1.succeed(f"cut -d ' ' -f 2 {central}/{troubled}/assigned").strip()
         poll = f"runuser -u compute-worker -- compute queue-poll {troubled} {key}"
         t.assertEqual("pending running / recovering\n", worker2.succeed(poll))
         t.assertIn("\nfault ", worker2.succeed(f"{poll} faults"))
-        worker1.succeed(tick)
+        t.assertIn("\nfailing ", worker2.succeed(f"{poll} faults failing"))
+        worker1.succeed(tick, f"test -e {central}/{troubled}/checkpoints_failing")
         t.assertEqual("running / recovering", worker1.succeed(f"cat {central}/{troubled}/progress"))
         events = [json.loads(line) for line in alice("compute events --json").splitlines()]
         errors = [e for e in events if e["event"] == "checkpoint-error" and e["job"]["id"] == troubled]
         t.assertEqual(len(errors), 1, errors)
-        t.assertEqual((errors[0]["title"], errors[0]["notify"]), ("troubled had a checkpoint error", True))
+        t.assertEqual((errors[0]["title"], errors[0]["notify"]), ("troubled[7] had a checkpoint error", True))
         t.assertIn("could not copy the job's files", errors[0]["error"])
         t.assertIn("Permission denied", errors[0]["error"])
-        worker2.succeed(f"rm {blocker}", f"touch {queue}/{troubled}/work/finish")
+        # The next checkpoint works, and the scheduler hears of that too.
+        worker2.succeed(f"rm {blocker}")
+        worker1.wait_until_succeeds(f"{tick} && test ! -e {central}/{troubled}/checkpoints_failing", timeout=60)
+        worker2.succeed(f"touch {queue}/{troubled}/work/finish")
         alice(f"compute wait {troubled}")
 
     with subtest("collection that runs out of space resumes without rerunning the job"):

@@ -634,8 +634,9 @@ to one bar or notification daemon.
 - [x] Record checkpoint errors as events: checkpoints that could not be
   saved, and restores that fell back to an older one. The worker adds the
   last error to its answer to a poll. Errors that follow each other make one
-  event, and an array asks for one notification. The SSH VM makes a job's
-  checkpoints fail repeatedly, and the CRIU VM fails one at a planned stop.
+  event, and an array asks for another notification once many more of its
+  elements fail. The SSH VM makes a job's checkpoints fail repeatedly, and
+  the CRIU VM fails one at a planned stop.
 - [ ] Add runtime and power statistics.
 - [x] Print counts such as “3 running · 2 queued” in a form that any status
   bar or widget can read. `compute counts` prints them as text or JSON, once
