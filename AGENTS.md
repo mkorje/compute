@@ -338,6 +338,13 @@ All client jobs go through one scheduler.
   Wait for as long as the image grows, except in a planned stop. The drain's
   watch loop stands still meanwhile, so queue::save keeps up what cannot wait
   that long: cancellation, the time limit, the disk reserve and memory.
+- src/pace.rs spaces the periodic checkpoints of both engines. Each
+  checkpoint records how long the job stood still for it, which its next
+  interval follows unless the user set one. A plus sign before the interval
+  marks a chosen 3600, since older versions of compute write that for every
+  job that chose none, and parse the sign without a complaint. An older
+  scheduler drops it. DMTCP only says that it begins a checkpoint, so one that
+  leaves no image by the time the next is due has failed.
 - Preflight stops each checkpointed job once, early, to test a restore
   through the pause path, and blames a failure soon after that restore on
   the checkpoint. Its submission field is sent only when set, since older

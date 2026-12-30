@@ -435,7 +435,12 @@ pkgs.testers.runNixOSTest {
             f"grep -q 'survived a restore from its checkpoint' {queue}/{tested}/log", timeout=90
         )
         t.assertIn("stopped after a checkpoint to test a restore", worker.succeed(f"cat {queue}/{tested}/log"))
-        t.assertIn('"preflight":"passed"', as_tester(f"compute worker inspect {tested} --json"))
+        record = json.loads(as_tester(f"compute worker inspect {tested} --json"))
+        t.assertEqual(record["preflight"], "passed")
+        # The next checkpoint follows by what this one cost.
+        froze = int(worker.succeed(f"cat {queue}/{tested}/compute/jobs/task/current/froze"))
+        t.assertIn(froze, range(1, 30_000))
+        t.assertIn(record["checkpoint_interval_s"], range(900, 3 * 3600))
         worker.succeed(f"touch {queue}/{tested}/work/stop")
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{tested}/result", timeout=60)
         counted = [int(n) for n in worker.succeed(f"cat {queue}/{tested}/work/numbers").split()]

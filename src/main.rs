@@ -19,6 +19,7 @@ mod keeper;
 mod landlock;
 mod nix;
 mod offer;
+mod pace;
 mod params;
 mod power;
 mod pressure;
@@ -345,7 +346,7 @@ fn queue_task(
     match action.as_str() {
         "run" => {
             let mut separator = args.next().ok_or(INVALID)?;
-            let mut interval = NonZeroU32::new(3600).unwrap();
+            let mut interval = NonZeroU32::new(pace::DEFAULT).unwrap();
             if separator == "--interval" {
                 interval = word(&mut args)?.parse()?;
                 separator = args.next().ok_or(INVALID)?;

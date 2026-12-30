@@ -827,6 +827,16 @@ fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
         ),
         ("checkpoint_bytes", bytes.to_string()),
         (
+            "checkpoint_interval_s",
+            if job.interval == 0 {
+                "null".into()
+            } else {
+                let task = d.join("compute/jobs/task");
+                let interval = crate::pace::interval(&task, job.interval, job.fixed);
+                interval.as_secs().to_string()
+            },
+        ),
+        (
             "checkpoints",
             format!(
                 "[{}]",

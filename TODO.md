@@ -427,7 +427,12 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   driver, CPU features and compute build, whose store path also names its
   DMTCP and CRIU. A restore notes what changed in the job log. The VM tests
   check a changed kernel.
-- [ ] Adapt intervals to cost and potential lost work.
+- [x] Adapt intervals to cost and potential lost work. Each checkpoint
+  records how long the job stood still for it. Without `--interval`, the next
+  one follows after the interval that loses the least time overall, if a
+  worker loses unsaved work once in two weeks, within 15 minutes and four
+  hours. Unit tests cover the choice, and `tests/recovery.py` and the CRIU VM
+  test the record. The two weeks are a guess.
 - [ ] Explore incremental images and CRIU compression (§8.1 phase 6).
 - [x] Pair DMTCP images with optional working-tree reflinks.
 - [x] Continue a restored DMTCP job's monotonic and boot clocks from its

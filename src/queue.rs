@@ -204,6 +204,9 @@ pub struct Submission {
     pub request: crate::resources::Request,
     // Seconds between checkpoints, or zero for none.
     pub interval: u32,
+    /// Whether the user chose that. Otherwise it depends on what a checkpoint
+    /// of the job costs.
+    pub fixed: bool,
     pub meta: crate::jobs::Metadata,
     pub criu: bool,
     pub args: Vec<OsString>,
@@ -215,7 +218,11 @@ pub fn decode(data: &[u8]) -> Result<Submission> {
     let mut fields = data.split(|b| *b == 0);
     let header = std::str::from_utf8(fields.next().unwrap())?;
     let mut parts = header.split(' ');
-    let interval = parts.next().unwrap().parse()?;
+    let first = parts.next().unwrap();
+    let interval = first.parse()?;
+    // A sign tells an interval that the user chose from the same default. To
+    // older versions of compute it says nothing, and they keep to either.
+    let fixed = first.starts_with('+') || interval != crate::pace::DEFAULT;
     let mut environment = None;
     let mut meta = crate::jobs::Metadata::default();
     let mut criu = false;
@@ -269,6 +276,7 @@ pub fn decode(data: &[u8]) -> Result<Submission> {
         meta,
         environment,
         interval,
+        fixed,
         request,
         criu,
         args,
@@ -293,7 +301,8 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
     let sweep = verb == "sweep";
     let mut args = args.iter();
     let mut job = Submission {
-        interval: 3600,
+        interval: crate::pace::DEFAULT,
+        fixed: false,
         meta: Default::default(),
         environment: None,
         criu: false,
@@ -349,7 +358,8 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
                     .to_str()
                     .ok_or_else(usage)?
                     .parse::<std::num::NonZeroU32>()?
-                    .get()
+                    .get();
+                job.fixed = true;
             }
             "--disk" | "--cpus" | "--memory" | "--threads" | "--vram" => job
                 .request
@@ -409,7 +419,12 @@ impl Submission {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut data = format!(
-            "{}{}{}{}{}\0",
+            "{}{}{}{}{}{}\0",
+            if self.fixed && self.interval == crate::pace::DEFAULT {
+                "+"
+            } else {
+                ""
+            },
             self.interval,
             if self.criu { " criu" } else { "" },
             self.request.header(),
@@ -1482,6 +1497,7 @@ struct Launch {
     budget: Option<crate::resources::Budget>,
     log: File,
     interval: u32,
+    fixed: bool,
     criu: bool,
     gpu: bool,
     /// Whether to keep the job from outgrowing its expected size.
@@ -1649,6 +1665,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         budget,
         log,
         interval,
+        fixed,
         criu,
         gpu,
         contained,
@@ -1681,7 +1698,16 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         since: Instant::now(),
         tries: needs_checkpoint.then_some(PREFLIGHT_TRIES),
     };
-    let outcome = watch(root, dir, &mut child, interval, criu, preflight, &mut usage);
+    let pace = (interval != 0).then(|| {
+        let mut pace = crate::pace::Pace::new(&dir.join("compute/jobs/task"), interval, fixed);
+        // What failed the dump that ended the job's last run may still be so.
+        let image = crate::jobs::checkpoint(dir).1;
+        if image.is_some_and(|written| failed_dumps(dir, written) > 0) {
+            pace.done(false);
+        }
+        pace
+    });
+    let outcome = watch(root, dir, &mut child, pace, criu, preflight, &mut usage);
     if outcome.is_err() {
         let _ = supervise::kill_all(&mut child);
     }
@@ -1733,6 +1759,7 @@ fn prepare(
     }
     let Submission {
         interval,
+        fixed,
         request,
         criu,
         environment,
@@ -1864,6 +1891,7 @@ fn prepare(
         budget,
         log,
         interval,
+        fixed,
         criu,
         gpu: request.gpu,
         contained: request.may_outgrow(),
@@ -1997,15 +2025,13 @@ fn watch(
     root: &Path,
     dir: &Path,
     child: &mut Child,
-    interval: u32,
+    mut pace: Option<crate::pace::Pace>,
     criu: bool,
     mut preflight: Preflight,
     usage: &mut crate::jobs::Usage<'_>,
 ) -> Result<Outcome> {
-    let checkpointed = interval != 0;
+    let checkpointed = pace.is_some();
     let mut probe = Instant::now();
-    let delay = Duration::from_secs(interval as u64);
-    let mut due = Instant::now() + delay;
     let mut mirrored = None;
     let mut requests = Requests::default();
     // Left behind if an earlier drain stopped while choosing or copying.
@@ -2138,13 +2164,14 @@ fn watch(
             return Ok(outcome);
         }
         // A checkpoint taken now could replace the one to go back to.
-        if checkpointed
-            && !criu
+        if !criu
             && requests.check.is_none()
-            && Instant::now() >= due
+            && let Some(pace) = &mut pace
+            && pace.due()
             && let Some(runtime) = crate::shutdown::runtime()
         {
-            due = Instant::now() + delay;
+            // DMTCP only says whether it begins one.
+            pace.done(false);
             match crate::shutdown::periodic(&runtime) {
                 Ok(true) => {}
                 // It may still be writing the last one, or the job may be
@@ -3937,6 +3964,11 @@ mod tests {
         for flag in ["--no-checkpoint", "--no-preflight"] {
             assert!(submission(&["--require-checkpoint", flag, "--", "true"]).is_err());
         }
+        // Older versions ignore the sign of an interval that the user chose.
+        let chosen = submission(&["--interval", "3600", "--", "true"]).unwrap();
+        assert!(chosen.encode().starts_with(b"+3600\0"));
+        assert!(decode(&chosen.encode()).unwrap().fixed && criu.fixed && !plain.fixed);
+        assert!(plain.encode().starts_with(b"3600\0"));
         // Older workers wrote the interval alone.
         assert!(decode(b"3600\0true\0").is_ok_and(|s| !s.criu));
     }

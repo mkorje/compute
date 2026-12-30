@@ -966,6 +966,7 @@ fn discard(partial: &Path) {
 /// that the job cannot continue.
 fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<Saved> {
     let images = dir.join("images");
+    let began = Instant::now();
     // The job runs on if there is no room even for this.
     let (number, partial) = match next_generation(&images) {
         Ok(next) => next,
@@ -1022,6 +1023,7 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<S
             Some(why) => eprintln!("compute: GPU state stays in host memory for now: {why}"),
         }
     }
+    let froze = began.elapsed();
     if let Err(err) = dumped {
         // Keep the log of the last failed dump for diagnosis.
         let _ = fs::rename(partial.join("dump.log"), dir.join("criu-dump.log"));
@@ -1036,6 +1038,7 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<S
     if let Err(err) = crate::compat::record(&partial) {
         eprintln!("compute: cannot record where the checkpoint was written: {err}");
     }
+    crate::pace::record(&partial, froze);
     // Without checksums the generation is still usable, but unverified.
     if let Err(err) = record_checksums(&partial) {
         eprintln!("compute: cannot record the checkpoint's checksums: {err}");
@@ -1065,11 +1068,6 @@ fn mark(runtime: Option<&Path>, name: &str, text: &str) {
 // Checkpoint on schedule and on request until the job exits. RESTORED
 // lists the processes whose GPU state a restore left in host memory.
 fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
-    let interval = Duration::from_secs(
-        queue::read_job_text(&dir.join("interval"))?
-            .trim()
-            .parse()?,
-    );
     let runtime = shutdown::runtime();
     let runtime = runtime.as_deref();
     if let Some(runtime) = runtime {
@@ -1078,7 +1076,6 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
         }
     }
     mark(runtime, "criu", &std::process::id().to_string());
-    let mut due = Instant::now() + interval;
     let mut refused = false;
     // The drain mirrors the queue-wide pause, since the queue is out of reach.
     let mirror = || {
@@ -1094,10 +1091,15 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
     // The drain records the job's VRAM in its directory. Parking or dumping
     // moves that much into host memory, so wait until the host has room.
     let job = dir.ancestors().nth(3).map(Path::to_owned);
-    let request = match &job {
-        Some(job) => queue::decode(&queue::read_job_file(&job.join("command"))?)?.request,
+    let (request, fixed) = match &job {
+        Some(job) => {
+            let job = queue::decode(&queue::read_job_file(&job.join("command"))?)?;
+            (job.request, job.fixed)
+        }
         None => Default::default(),
     };
+    let interval = queue::read_job_text(&dir.join("interval"))?;
+    let mut pace = crate::pace::Pace::new(dir, interval.trim().parse()?, fixed);
     let footprint = || {
         job.as_deref()
             .map_or(0, |job| queue::parking(job, &request))
@@ -1206,7 +1208,7 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
                     }
                 }
             }
-            due += started.elapsed();
+            pace.waited(started.elapsed());
             if parked.is_empty() {
                 signal_job("continue");
                 if restoring {
@@ -1227,7 +1229,7 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
             && job
                 .as_ref()
                 .is_some_and(|job| fs::remove_file(job.join("checkpoint")).is_ok());
-        if stop || manual || (running && Instant::now() >= due) {
+        if stop || manual || (running && pace.due()) {
             // This answers everyone who asked for a stop until now, also while
             // the dump ran. They stop waiting, so none of their requests may
             // stop the job later. One that comes after this is a new one.
@@ -1255,14 +1257,16 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
             if let Err(err) = room {
                 eprintln!("compute: skipping checkpoint: {err}");
                 refuse(&mut refused, &err);
-                due = Instant::now() + interval;
+                pace.done(false);
                 continue;
             }
             // CRIU saves stopped processes as stopped.
             if !running {
                 signal_job("continue");
             }
-            match checkpoint(dir, !stop, &mut parked) {
+            let saved = checkpoint(dir, !stop, &mut parked);
+            pace.done(matches!(saved, Ok(Saved::Yes)));
+            match saved {
                 Ok(Saved::Yes) if stop => {
                     mark(runtime, "stopped", "");
                     // CRIU killed the job. Whoever asked now stops this process.
@@ -1285,7 +1289,6 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
                     return Err(err);
                 }
             }
-            due = Instant::now() + interval;
             continue;
         }
         std::thread::sleep(Duration::from_millis(200));

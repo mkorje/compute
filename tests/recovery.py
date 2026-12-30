@@ -226,6 +226,19 @@ HOLDING = WORKLOAD.replace(
 ).replace("STEPS", "50")
 
 
+def check_pace(executable, job):
+    """The JOB's last checkpoint took little time, so the next follows soon."""
+    # The supervisor records the time once it notices the checkpoint.
+    newest = lambda: max((job / "compute/jobs/task").glob("*/froze"), default=None,
+                         key=lambda path: path.stat().st_mtime)
+    wait("the time that a checkpoint took", newest)
+    assert 0 < int(newest().read_text()) < 30_000, newest().read_text()
+    record = json.loads(
+        subprocess.check_output([executable, "worker", "inspect", job.name, "--json"])
+    )
+    assert 900 <= record["checkpoint_interval_s"] < 3600 * 3, record
+
+
 def checkpoint_twice(executable, root):
     """Interrupt a job without paired files after two checkpoints, the second
     of which holds a file open that is gone since. Return its directory."""
@@ -254,6 +267,7 @@ def checkpoint_twice(executable, root):
                 (job / "work/new").write_text(str(held))
                 (job / "work/new").rename(job / "work/hold")
                 wait("the open file", lambda: not (job / "work/hold").exists())
+        check_pace(executable, job)
     finally:
         os.killpg(drain.pid, signal.SIGKILL)
         drain.wait()
@@ -591,6 +605,7 @@ def test_lost_child_image(executable, root):
         checkpoint = [executable, "worker", "checkpoint", job_id]
         subprocess.run(checkpoint, check=True)
         wait("the first pair", lambda: "manual checkpoint complete" in log())
+        check_pace(executable, job)
         # Only the child's next image fails, and the shell's completes.
         (pid,) = [
             int(proc.name)

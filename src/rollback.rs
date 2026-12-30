@@ -75,6 +75,11 @@ impl Checkpoint {
         })
     }
 
+    /// Where it is.
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
     fn request(&self) -> Request {
         let taken = self
             .taken

@@ -30,13 +30,13 @@ files, a [Nix environment](nix.md) for its programs, and
 `worker.readablePaths` for data that lives on the worker. The
 [security model](security.md#the-job-sandbox) describes the sandbox.
 
-Checkpoints are on by default, once an hour. `--interval SECONDS` changes
-that, and `--no-checkpoint` turns them off. Some programs, such as static
-ones, [need CRIU](checkpoints.md#programs-that-dmtcp-cannot-save), which not
-every worker offers, and `--require-checkpoint` keeps a job from running
-unsaved. A job without checkpoints that is interrupted is marked
-`interrupted` rather than run again. See [checkpoints and
-recovery](checkpoints.md).
+Checkpoints are on by default, more often for a job that is quick to save.
+`--interval SECONDS` sets a fixed interval, and `--no-checkpoint` turns them
+off. Some programs, such as static ones, [need
+CRIU](checkpoints.md#programs-that-dmtcp-cannot-save), which not every
+worker offers, and `--require-checkpoint` keeps a job from running unsaved.
+A job without checkpoints that is interrupted is marked `interrupted` rather
+than run again. See [checkpoints and recovery](checkpoints.md).
 
 Resource requests such as `--cpus`, `--memory` and `--gpu` decide where
 and beside what a job runs. See [resources and placement](resources.md).

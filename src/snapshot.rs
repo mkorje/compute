@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 // Persist file data and directory entries before publishing the slot.
 fn sync_tree(path: &Path) -> io::Result<()> {
@@ -686,6 +686,28 @@ pub fn begin_attempt(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// When the last of IMAGES got its final name. DMTCP lets the job go on then.
+fn last_change(images: &[PathBuf]) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let changed = |image: &PathBuf| {
+        let metadata = image.symlink_metadata().ok()?;
+        let seconds = u64::try_from(metadata.ctime()).ok()?;
+        let time = Duration::new(seconds, metadata.ctime_nsec() as u32);
+        Some(SystemTime::UNIX_EPOCH + time)
+    };
+    images.iter().filter_map(changed).max()
+}
+
+/// Record in the directory CHECKPOINT that the job stood still for it from
+/// when DMTCP made the directory GENERATION until ENDED.
+fn record_time(checkpoint: &Path, generation: &Path, ended: SystemTime) {
+    // Not every filesystem knows when that was.
+    let began = generation.symlink_metadata().and_then(|m| m.created());
+    if let Some(froze) = began.ok().and_then(|t| ended.duration_since(t).ok()) {
+        crate::pace::record(checkpoint, froze);
+    }
+}
+
 /// Record the host, clocks and number of the newest complete generation in
 /// DIR, unless it was RECORDED already.
 fn record_host(dir: &Path, recorded: &mut Option<u32>) -> io::Result<()> {
@@ -703,6 +725,11 @@ fn record_host(dir: &Path, recorded: &mut Option<u32>) -> io::Result<()> {
             }
             if !generation.join(NUMBER).exists() {
                 rollback::record(dir, &generation, number.into())?;
+            }
+            if !generation.join(crate::pace::RECORD).exists()
+                && let Some(ended) = last_change(&images(&generation)?)
+            {
+                record_time(&generation, &generation, ended);
             }
             *recorded = Some(number);
             return Ok(());
@@ -931,6 +958,10 @@ impl Snapshots {
         {
             let _ = crate::btrfs::remove(&slot);
             return Err(err);
+        }
+        // An older hook writes the image into the job's directory.
+        if let Some(generation) = images[0].parent().filter(|parent| *parent != dir) {
+            record_time(&slot, generation, SystemTime::now());
         }
         crate::queue::repoint(dir, "current", Path::new(next))?;
         // Keep the pair before as the one to fall back on, once the pointer

@@ -8,13 +8,21 @@ state.
 
 ## When checkpoints happen
 
-A job is checkpointed once an hour by default. `--interval SECONDS`
-changes that, `compute checkpoint ID` asks for one now, and
-`--no-checkpoint` turns them off. A planned stop or reboot first takes a
-fresh checkpoint, while power loss recovers the last saved one. An
-interruption before the first checkpoint can leave the job failed. A job
-without checkpoints is marked `interrupted` rather than run again, so
-nothing replays without your say.
+By default, how often a job is checkpointed depends on what that costs. The
+job stands still while it is saved, and its image wears the disk, but a
+crash or power cut loses all work since. So a small job is saved every 15
+minutes, one that takes 5 seconds to save about once an hour, and a large
+one every few hours, but at least every four. Until its first checkpoint,
+which [tests a restore](#testing-a-restore-early) after ten minutes, compute
+assumes an hour. Inspect reports the current choice as
+`checkpoint_interval_s`.
+
+`--interval SECONDS` sets a fixed interval instead, `compute checkpoint ID`
+asks for a checkpoint now, and `--no-checkpoint` turns them off. A planned
+stop or reboot first takes a fresh checkpoint, while power loss recovers the
+last saved one. An interruption before the first checkpoint can leave the
+job failed. A job without checkpoints is marked `interrupted` rather than
+run again, so nothing replays without your say.
 
 ## What a checkpoint holds
 
@@ -126,9 +134,9 @@ up half of the [disk reserve](resources.md#disk-space). A planned stop or
 shutdown does not wait like that: it gives a DMTCP job a minute in all.
 
 A job runs on if a checkpoint cannot be saved, for example because the disk
-is too full, but a crash would then cost it more. The worker tries again at
-the next interval. The job's log says each time what went wrong, and the
-scheduler records a `checkpoint-error`
+is too full, but a crash would then cost it more. The worker tries again
+after an hour, or after the interval that you set. The job's log says each
+time what went wrong, and the scheduler records a `checkpoint-error`
 [event](jobs.md#events-and-notifications), which shows a notification for a
 job submitted with `--notify`. It also does so when a restore has to fall
 back to an older checkpoint, or when a planned stop could not save the job.

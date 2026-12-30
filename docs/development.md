@@ -64,6 +64,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/resources.rs`, `src/storage.rs`, `src/reclaim.rs`, `src/btrfs.rs` | Admission, disk budgets, cleanup and job trees |
 | `src/snapshot.rs`, `src/hook.c`, `src/shutdown.rs` | DMTCP checkpoints, their paired files and planned stops |
 | `src/rollback.rs` | Going back to a checkpoint that the user chose |
+| `src/pace.rs` | When a job is saved next |
 | `src/program.rs` | Whether DMTCP can save a job's program |
 | `src/criu.rs`, `src/cuda.c` | CRIU checkpoints and CUDA state |
 | `src/clock.rs`, `src/compat.rs`, `src/stall.rs` | A restored job's clocks, what changed on its host, and restores that hang |

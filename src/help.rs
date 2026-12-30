@@ -54,7 +54,7 @@ Environment (at most one):
   --devshell FLAKE       Run COMMAND inside the flake's development shell
 
 Checkpoints:
-  --interval SECONDS     Checkpoint this often (default 3600)
+  --interval SECONDS     Checkpoint this often (default: as suits the job)
   --no-checkpoint        Run without checkpoints
   --require-checkpoint   Fail rather than run on if nothing can save the job
   --criu                 Checkpoint with CRIU, which also saves CUDA state
