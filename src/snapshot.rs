@@ -247,6 +247,46 @@ pub fn restore_point(dir: &Path, rejected: Option<&str>) -> io::Result<Vec<PathB
     }))
 }
 
+/// Remove the checkpoint in PATH within the job's directory DIR. A partly
+/// removed one could look complete with fewer processes, so rename it first.
+fn discard(dir: &Path, path: &Path) -> io::Result<()> {
+    let retired = dir.join(RETIRED);
+    if retired.try_exists()? {
+        crate::btrfs::remove(&retired)?;
+    }
+    fs::rename(path, &retired)?;
+    crate::btrfs::remove(&retired)
+}
+
+/// The free slot of a paired job, beside the one that `current` names.
+fn free_slot(current: &Path) -> &'static str {
+    if current == Path::new("a") { "b" } else { "a" }
+}
+
+/// A stop ends the supervisor as soon as its new pair is current, perhaps
+/// before the pair before it became the previous one. Finish that.
+fn adopt(dir: &Path) -> io::Result<()> {
+    let free = dir.join(free_slot(&dir.join("current").read_link()?));
+    if free.join(WHOLE).is_file() {
+        Snapshots::keep_previous(dir, &free)?;
+    }
+    Ok(())
+}
+
+/// Make the pair in PATH the current one of the job in DIR. Returns the slot
+/// of the one that was, for the caller to keep or remove.
+fn point_to(dir: &Path, path: &Path) -> io::Result<PathBuf> {
+    let slot = dir.join("current").read_link()?;
+    let free = free_slot(&slot);
+    let target = dir.join(free);
+    if target.try_exists()? {
+        crate::btrfs::remove(&target)?;
+    }
+    fs::rename(path, &target)?;
+    crate::queue::repoint(dir, "current", Path::new(free))?;
+    Ok(dir.join(slot))
+}
+
 /// Prepare to count the processes that a restore of the job in DIR brings
 /// back, if its hook reports them.
 pub fn await_reports(dir: &Path) -> io::Result<()> {
@@ -474,14 +514,8 @@ fn retire(dir: &Path) -> io::Result<()> {
         return Ok(());
     }
     sync_images(dir, &images(&generations[newest].1)?)?;
-    // A partly removed generation could look complete with fewer processes.
-    let retired = dir.join(RETIRED);
     for old in stale {
-        if retired.try_exists()? {
-            crate::btrfs::remove(&retired)?;
-        }
-        fs::rename(old, &retired)?;
-        crate::btrfs::remove(&retired)?;
+        discard(dir, old)?;
     }
     Ok(())
 }
@@ -636,12 +670,7 @@ impl Snapshots {
     }
 
     fn save(dir: &Path, work: &Path, images: &[PathBuf]) -> io::Result<()> {
-        let current = dir.join("current");
-        let next = if current.read_link().ok().as_deref() == Some(Path::new("a")) {
-            "b"
-        } else {
-            "a"
-        };
+        let next = free_slot(&dir.join("current").read_link().unwrap_or_default());
         let slot = dir.join(next);
         if slot.try_exists()? {
             crate::btrfs::remove(&slot)?;
@@ -701,13 +730,7 @@ impl Snapshots {
             return Err(io::Error::other("no checkpoint image"));
         }
         let slot = current.read_link()?;
-        let free = if slot == Path::new("a") { "b" } else { "a" };
-        let target = self.dir.join(free);
-        // A stop ends the supervisor as soon as its new pair is current,
-        // perhaps before the pair before it became the previous one.
-        if target.join(WHOLE).is_file() {
-            Self::keep_previous(&self.dir, &target)?;
-        }
+        adopt(&self.dir)?;
         if let Err(why) = usable(&slot.to_string_lossy(), &newest, rejected) {
             let older = previous_pair(&self.dir)?;
             if older.is_empty() || intact(&older).is_err() {
@@ -719,13 +742,7 @@ impl Snapshots {
                 "compute: the newest checkpoint {why}, \
                  so the job resumes from the one before it"
             );
-            // Name the previous pair as the free slot and point to it.
-            if target.try_exists()? {
-                crate::btrfs::remove(&target)?;
-            }
-            fs::rename(self.dir.join(PREVIOUS), &target)?;
-            crate::queue::repoint(&self.dir, "current", Path::new(free))?;
-            crate::btrfs::remove(&self.dir.join(slot))?;
+            crate::btrfs::remove(&point_to(&self.dir, &self.dir.join(PREVIOUS))?)?;
         }
         restore_work(&self.dir, &self.work)?;
         images(&current)

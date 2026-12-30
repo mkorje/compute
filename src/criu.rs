@@ -719,13 +719,15 @@ pub fn choose(dir: &Path, rejected: Option<&str>) -> Result<()> {
         "compute: checkpoint generation {newest} {why}, \
          so the job resumes from generation {previous}"
     );
-    queue::repoint(
-        dir,
-        "current",
-        &Path::new("images").join(previous.to_string()),
-    )?;
+    point_to(dir, previous)?;
     crate::btrfs::remove(&images.join(newest.to_string()))?;
     Ok(())
+}
+
+/// Point the CRIU job in DIR at generation NUMBER.
+fn point_to(dir: &Path, number: u64) -> io::Result<()> {
+    let target = Path::new("images").join(number.to_string());
+    queue::repoint(dir, "current", &target)
 }
 
 // The running job can plant links and FIFOs in a new generation, so sync
@@ -815,11 +817,7 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
     let complete = images.join(number.to_string());
     fs::rename(&partial, &complete)?;
     File::open(&images)?.sync_all()?;
-    queue::repoint(
-        dir,
-        "current",
-        &Path::new("images").join(number.to_string()),
-    )?;
+    point_to(dir, number)?;
     if let Err(err) = retire(dir) {
         eprintln!("compute: could not retire old CRIU checkpoint: {err}");
     }
