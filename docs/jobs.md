@@ -106,7 +106,7 @@ input still in the working tree.
 ## Following a job
 
 ```sh
-compute status            # every job
+compute status            # every job, with its description
 compute status "$id"      # one job, and why it waits
 compute logs -f "$id"
 compute inspect "$id" --json

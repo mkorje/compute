@@ -3063,7 +3063,11 @@ pub fn status(name: Option<&str>) -> Result<()> {
             .meta
             .index
             .map_or_else(String::new, |i| format!("[{i}]"));
-        println!("{id}  {result}  {label}{suffix}");
+        let description = match &command.meta.description {
+            text if text.is_empty() => String::new(),
+            text => format!("  {text:?}"),
+        };
+        println!("{id}  {result}  {label}{suffix}{description}");
     }
     Ok(())
 }

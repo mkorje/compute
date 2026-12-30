@@ -94,9 +94,9 @@ Examples:
         summary: "List jobs, or explain one job's state",
         usage: "compute status [ID]",
         details: "\
-Without an ID, list every job the scheduler knows with its state. With an
-ID, show that job's state, its last progress line and, for a waiting job,
-what each eligible worker still lacks.",
+Without an ID, list every job the scheduler knows with its state, name and
+description. With an ID, show that job's state, its last progress line and,
+for a waiting job, what each eligible worker still lacks.",
     },
     Page {
         name: "counts",
