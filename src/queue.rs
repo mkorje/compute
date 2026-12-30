@@ -1516,7 +1516,11 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         return outcome;
     };
     note(dir, &format!("killed: {cause}"));
-    publish(dir, "oom", cause.record().as_bytes())?;
+    // One that was killed while it wrote a checkpoint goes on from the last.
+    // Its record says only how it ended for good.
+    if !matches!(outcome, Ok(Outcome::Paused)) {
+        publish(dir, "oom", cause.record().as_bytes())?;
+    }
     match outcome? {
         Outcome::Finished(result) if result.starts_with("failed") => {
             Ok(Outcome::Finished(format!("failed ({cause})")))

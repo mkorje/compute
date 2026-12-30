@@ -173,6 +173,8 @@ pkgs.testers.runNixOSTest {
         autoFormat = true;
       };
     };
+    # Test VMs panic even on an out-of-memory kill inside a job's cgroup.
+    boot.kernel.sysctl."vm.panic_on_oom" = 1;
     # Give up soon on a restore that hangs, but after a test of one passes.
     systemd.services.compute-queue.environment.COMPUTE_RESTORE_PATIENCE = "15";
     # Only the disposable guest provisions filesystem-wide accounting.
@@ -379,6 +381,20 @@ pkgs.testers.runNixOSTest {
             print(worker.execute(f"tail -n 20 {job}/log; ls -la {task}/generation-*")[1])
             raise
         count = wait_for_lines(count + 20)
+
+    with subtest("a job killed for memory during a dump goes on from the last complete pair"):
+        # Nothing asks for this dump, so the drain is free to notice the kill.
+        worker.succeed(f"systemd-run --unit=freeze-on-dump --collect ${python} ${freezeOnDump} {task} {freeze}")
+        worker.wait_until_succeeds(f"grep -qx 'frozen 1' {freeze.removesuffix('freeze')}events", timeout=60)
+        count = lines()
+        worker.succeed(f"echo 0 > /sys/fs/cgroup{group}/workload/memory.max")
+        worker.wait_until_succeeds(
+            f"test $(grep -c 'ended while writing a checkpoint' {job}/log) = 2", timeout=60
+        )
+        count = wait_for_lines(count + 20)
+        worker.succeed(f"grep -q 'killed: out of memory' {job}/log")
+        # It has not ended, so its record names no reason for that.
+        t.assertIn('"oom":null', as_tester(f"compute worker inspect {job_id} --json"))
 
     with subtest("a planned shutdown checkpoints the running job"):
         worker.shutdown()

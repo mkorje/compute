@@ -153,7 +153,7 @@ JSON also has:
 |---|---|
 | `state` | `waiting` or `assigned` on the scheduler, then `queued`, `running`, `retrying` between automatic retries, `paused`, `waiting_for_disk` or `cancelling`. Finally `completed`, `failed`, `failed_to_start`, `timed_out`, `interrupted`, `cancelled` or `dependency_failed` |
 | `exit_code`, `signal` | The command's exit status and any signal that ended it, or null |
-| `oom` | `{"scope":"limit","limit_bytes":N}` or `{"scope":"host"}` after an out-of-memory kill, or null |
+| `oom` | `{"scope":"limit","limit_bytes":N}` or `{"scope":"host"}` after an out-of-memory kill in the job's last attempt, or null. A job that was killed during a checkpoint and went on from the one before has null, and its log names the kill |
 | `memory_bytes`, `peak_bytes` | The job's memory now and at its peak, including the page cache of its files, which can fill its limit |
 | `held_bytes`, `peak_held_bytes` | The same without page cache, for [choosing `--memory`](resources.md#requests), or null if not measured. The peak leaves out [GPU state in host memory](resources.md#gpus) |
 | `peak_vram_bytes` | The most VRAM that a GPU job occupied, for [choosing `--vram`](resources.md#requests), or null if not measured |
