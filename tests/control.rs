@@ -1546,6 +1546,20 @@ fn arrays_expand_once_and_deliver_independent_indices() {
 }
 
 #[test]
+fn a_retry_for_a_worker_that_is_gone_copies_nothing() {
+    let hub = Queue::new("gone");
+    let id = hub.hub(&["submit", "--no-checkpoint", "--", "true"]);
+    hub.hub(&["cancel", &id]);
+    // The worker that it names has the inputs, which the scheduler dropped.
+    fs::write(hub.0.join(&id).join("target"), "gone 0").unwrap();
+    fs::write(hub.0.join(&id).join("input_released"), "").unwrap();
+    let output = hub.central(&["retry", &id]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("target not configured"), "{error}");
+}
+
+#[test]
 fn a_sweep_becomes_an_array_of_ordinary_commands() {
     let hub = Queue::new("sweep");
     let refused = |args: &[&str], why: &str| {

@@ -1116,7 +1116,12 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             // Collection may still hold the lock briefly after publishing the result.
             let lock = File::open(&d)?;
             lock.lock()?;
+            let target = read(&d, "target");
             let token = if queue::scheduling() {
+                // The inputs may cross the network, so find a target that is
+                // gone first.
+                let (host, _) = target.split_once(' ').ok_or("missing original target")?;
+                crate::scheduler::eligible(host)?;
                 crate::scheduler::clone_input(&d)?
             } else {
                 crate::transfer::stage(queue::DEFAULT_ROOT, None, &d.join("work"))?
@@ -1126,7 +1131,6 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             original.meta.dependencies.clear();
             let command = original.encode();
             let id = if queue::scheduling() {
-                let target = read(&d, "target");
                 let (host, wake) = target.split_once(' ').ok_or("missing original target")?;
                 let release = d.join(crate::scheduler::RELEASE).exists();
                 let origin = crate::scheduler::origin(&d);

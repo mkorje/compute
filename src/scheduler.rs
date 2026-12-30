@@ -38,7 +38,8 @@ pub fn workers() -> Result<Vec<String>> {
     Ok(hosts)
 }
 
-fn eligible(target: &str) -> Result<Vec<String>> {
+/// The configured workers that TARGET allows, or an error if there are none.
+pub fn eligible(target: &str) -> Result<Vec<String>> {
     let mut list = workers()?;
     list.retain(|h| target == "auto" || h == target);
     if list.is_empty() {
