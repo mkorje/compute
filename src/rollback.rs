@@ -209,7 +209,9 @@ fn number(dir: &Path, name: &str) -> Option<u64> {
 /// The number that the checkpoint in PATH records, or else the one that it
 /// will get, given that the engine calls it NATURAL.
 pub fn number_of(task: &Path, path: &Path, natural: u64) -> u64 {
-    number(path, NUMBER).unwrap_or_else(|| next(task, natural))
+    // `record` may be at work, and changes what comes next last.
+    let next = next(task, natural);
+    number(path, NUMBER).unwrap_or(next)
 }
 
 /// The number for the next checkpoint in TASK, which the engine calls
@@ -223,6 +225,15 @@ pub fn assign(task: &Path, natural: u64) -> io::Result<u64> {
     let number = next(task, natural);
     queue::publish(task, HIGHEST, number.to_string().as_bytes())?;
     Ok(number)
+}
+
+/// Give the checkpoint in PATH, which is already complete, its number. Until
+/// it has one it counts as the next, so the highest number must not change
+/// first: the checkpoint would pass for the one after itself.
+pub fn record(task: &Path, path: &Path, natural: u64) -> io::Result<()> {
+    let number = next(task, natural).to_string();
+    queue::publish(path, NUMBER, number.as_bytes())?;
+    queue::publish(task, HIGHEST, number.as_bytes())
 }
 
 /// Before a restore, complete the records of the checkpoints in TASK, which
@@ -555,6 +566,40 @@ mod tests {
         settle(&task).unwrap();
         assert_eq!(assign(&task, 6).unwrap(), 7);
         assert_eq!(assign(&task, 9).unwrap(), 9);
+        fs::remove_dir_all(task).unwrap();
+    }
+
+    #[test]
+    fn a_new_checkpoint_has_one_number_from_the_start() {
+        let task = std::env::temp_dir().join(format!("compute-record-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&task);
+        fs::create_dir(&task).unwrap();
+        // The job went back, so its engine's numbers are two behind.
+        assign(&task, 2).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let seen = scope.spawn(|| {
+                let mut seen = std::collections::BTreeSet::new();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    for natural in 1..=50 {
+                        let path = task.join(format!("generation-{natural}"));
+                        if path.exists() {
+                            seen.insert((natural, number_of(&task, &path, natural)));
+                        }
+                    }
+                }
+                seen
+            });
+            for natural in 1..=50 {
+                let path = task.join(format!("generation-{natural}"));
+                fs::create_dir(&path).unwrap();
+                record(&task, &path, natural).unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            for (natural, number) in seen.join().unwrap() {
+                assert_eq!(number, natural + 2);
+            }
+        });
         fs::remove_dir_all(task).unwrap();
     }
 

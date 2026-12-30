@@ -696,8 +696,7 @@ fn record_host(dir: &Path, recorded: &mut Option<u32>) -> io::Result<()> {
                 keep_clocks(dir, &generation)?;
             }
             if !generation.join(NUMBER).exists() {
-                let number = rollback::assign(dir, number.into())?;
-                crate::queue::publish(&generation, NUMBER, number.to_string().as_bytes())?;
+                rollback::record(dir, &generation, number.into())?;
             }
             *recorded = Some(number);
             return Ok(());
