@@ -375,6 +375,9 @@ All client jobs go through one scheduler.
   nothing would ever return their state. Whoever asked for the stop may want
   the GPU, and others may use it, so the state returns only once no pause
   holds the job and the device has room.
+- The supervisor takes a `stop` file away just before it answers that the
+  stop failed. The answer goes to everyone who had asked by then, and a file
+  that comes later is a new request, which it must not ignore.
 - `compute pause --gpu` parks CUDA state for CRIU and plain jobs. The CRIU
   supervisor serializes this with periodic and shutdown dumps. Keep the
   pause marker independent of the monitor in src/pressure.rs.

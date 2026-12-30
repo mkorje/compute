@@ -277,7 +277,20 @@ pub fn resume(dir: &Path) -> Result<ExitStatus> {
 /// Ask the job's supervisor to save the job and stop it. Used by ExecStop
 /// and by pausing. Returns once the image is durable or the job has ended.
 pub fn request(runtime: &Path) -> Result<()> {
-    queue::publish(runtime, "stop", b"")?;
+    // A request that gave up left its answer behind.
+    let failed = runtime.join("stop-failed");
+    let _ = fs::remove_file(&failed);
+    let stop = runtime.join("stop");
+    let own = std::process::id().to_string();
+    queue::publish(runtime, "stop", own.as_bytes())?;
+    // The supervisor takes "stop" away as it answers. One that still names
+    // this process must not stop the job later. Leave that of someone else,
+    // such as ExecStop's after one for a pause.
+    let withdraw = || {
+        if queue::read_job_text(&stop).is_ok_and(|asker| asker == own) {
+            let _ = fs::remove_file(&stop);
+        }
+    };
     let seconds = env::var("COMPUTE_STOP_TIMEOUT")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -287,12 +300,13 @@ pub fn request(runtime: &Path) -> Result<()> {
         if runtime.join("stopped").exists() {
             return Ok(());
         }
-        if let Ok(err) = queue::read_job_text(&runtime.join("stop-failed")) {
-            let _ = fs::remove_file(runtime.join("stop-failed"));
-            let _ = fs::remove_file(runtime.join("stop"));
+        // Leave the answer for anyone else who asked at the same time.
+        if let Ok(err) = queue::read_job_text(&failed) {
+            withdraw();
             return Err(err.into());
         }
         if Instant::now() >= deadline {
+            withdraw();
             return Err("timed out waiting for a CRIU checkpoint".into());
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1023,7 +1037,6 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
         // ExecStop marks the unit as stopping. Pausing asks with "stop". A job
         // with parked state is then saved as it is.
         if !stop_requested() && (!parked.is_empty() || gpu_pause()) {
-            refused = false;
             let started = Instant::now();
             let mut short = false;
             if parked.is_empty() {
@@ -1084,19 +1097,26 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
                 }
             }
         }
-        let requested = stop_requested();
-        refused &= requested;
-        let stop = requested && !refused;
+        // Each "stop" is a request of its own. The unit's own stop outlasts
+        // one that was refused, and must not ask again.
+        let asked = runtime.is_some_and(|runtime| runtime.join("stop").exists());
+        refused &= !asked && stop_requested();
+        let stop = stop_requested() && !refused;
         let running = parked.is_empty();
         let manual = running
             && job
                 .as_ref()
                 .is_some_and(|job| fs::remove_file(job.join("checkpoint")).is_ok());
         if stop || manual || (running && Instant::now() >= due) {
-            // Whoever asked for a stop reports it once they see this.
+            // This answers everyone who asked for a stop until now, also while
+            // the dump ran. They stop waiting, so none of their requests may
+            // stop the job later. One that comes after this is a new one.
             let refuse = |refused: &mut bool, err: &str| {
                 crate::faults::leave(err);
                 if stop {
+                    if let Some(runtime) = runtime {
+                        let _ = fs::remove_file(runtime.join("stop"));
+                    }
                     *refused = true;
                     mark(runtime, "stop-failed", err);
                 }
@@ -1154,6 +1174,41 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_request_to_stop_waits_for_its_own_answer() {
+        let runtime = env::temp_dir().join(format!("compute-criu-stop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&runtime);
+        fs::create_dir_all(&runtime).unwrap();
+        let (stop, failed) = (runtime.join("stop"), runtime.join("stop-failed"));
+        fs::write(runtime.join("criu"), "").unwrap();
+        // The supervisor gave this answer after whoever asked had given up.
+        fs::write(&failed, "too late").unwrap();
+        // It then either takes the next request or answers without having
+        // seen it, and someone else may ask before the answer is read.
+        for (taken, other) in [(true, false), (false, false), (true, true)] {
+            let why = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !stop.exists() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(!failed.exists());
+                    if taken {
+                        fs::remove_file(&stop).unwrap();
+                    }
+                    if other {
+                        queue::publish(&runtime, "stop", b"other").unwrap();
+                    }
+                    queue::publish(&runtime, "stop-failed", b"no room").unwrap();
+                });
+                request(&runtime).unwrap_err().to_string()
+            });
+            assert_eq!(why, "no room");
+            assert_eq!(stop.exists(), other);
+            assert!(failed.exists());
+        }
+        fs::remove_dir_all(runtime).unwrap();
+    }
 
     #[test]
     fn a_planted_fifo_or_link_in_a_generation_is_never_opened() {

@@ -34,6 +34,10 @@ struct Host {
     killed: bool,
     /// CRIU fails to dump.
     dumps_fail: bool,
+    /// Dumps do not end before this does.
+    dumps_hang: bool,
+    /// How many dumps began.
+    begun: usize,
     /// Another program takes the job's VRAM as soon as the job leaves it.
     taken: bool,
     /// How often the job's GPU state was asked to leave the device.
@@ -140,6 +144,12 @@ impl Job {
         let answers = host.clone();
         std::thread::spawn(move || {
             while let Ok(Some((fields, _))) = keeper::receive(&ours) {
+                if fields[0] == b"dump" {
+                    answers.lock().unwrap().begun += 1;
+                    while answers.lock().unwrap().dumps_hang {
+                        sleep(Duration::from_millis(5));
+                    }
+                }
                 let reply = answers.lock().unwrap().answer(&fields);
                 let reply: Vec<&[u8]> = reply.iter().map(Vec::as_slice).collect();
                 if keeper::send(&ours, &reply, &[]).is_err() {
@@ -279,6 +289,27 @@ impl Job {
         assert!(!self.host().killed);
         assert!(!self.dir.join("gpu_wait").exists());
     }
+
+    /// Ask for a stop as systemd does when it stops the worker, and give up
+    /// after half a minute.
+    fn stop_worker(&self) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_compute"))
+            .arg("checkpoint-active")
+            .env("COMPUTE_RUNTIME", &self.runtime)
+            .env("COMPUTE_STOP_TIMEOUT", "30")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Freeze the supervisor or let it go on, as the drain does.
+    fn signal(&self, signal: &str) {
+        let status = Command::new("sh")
+            .args(["-c", &format!("kill -{signal} {}", self.supervisor.id())])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 impl Drop for Job {
@@ -372,6 +403,86 @@ fn a_refused_stop_leaves_parked_state_alone_while_the_job_is_paused() {
     job.pause(None);
     job.wait_until_back();
     assert_eq!(job.host().suspended, 1);
+}
+
+#[test]
+fn a_later_stop_saves_state_that_stayed_parked() {
+    let job = Job::start("parking-later");
+    job.park();
+    job.disk_has_room(false);
+    job.pause(Some(""));
+    job.ask_to_stop();
+    let failed = job.runtime.join("stop-failed");
+    job.wait("the stop to fail", || failed.exists());
+    // The drain freezes the supervisor at once, which only sees the next
+    // request once it goes on.
+    job.signal("STOP");
+    fs::remove_file(failed).unwrap();
+    let _ = fs::remove_file(job.runtime.join("stop"));
+    job.disk_has_room(true);
+    fs::write(job.runtime.join("stopping"), "").unwrap();
+    job.ask_to_stop();
+    job.signal("CONT");
+    job.wait("the job's image", || job.runtime.join("stopped").exists());
+    let host = job.host();
+    assert_eq!((host.dumps.as_slice(), host.suspended), (&[false][..], 1));
+}
+
+#[test]
+fn a_shutdown_does_not_take_an_older_answer_for_its_own() {
+    let job = Job::start("parking-late");
+    job.host().dumps_fail = true;
+    job.ask_to_stop();
+    // Whoever asked had given up by the time that the dump failed.
+    let failed = job.runtime.join("stop-failed");
+    job.wait("the stop to fail", || failed.exists());
+    job.host().dumps_fail = false;
+    let asked = job.stop_worker().wait_with_output().unwrap();
+    assert!(asked.status.success(), "{asked:?}");
+    assert!(job.runtime.join("stopped").exists());
+}
+
+#[test]
+fn a_failed_dump_answers_those_who_asked_while_it_ran() {
+    let job = Job::start("parking-overlap");
+    {
+        let mut host = job.host();
+        (host.dumps_fail, host.dumps_hang) = (true, true);
+    }
+    job.ask_to_stop();
+    job.wait("the dump", || job.host().begun == 1);
+    // Whoever asked gives up, and the next asks while that dump still runs.
+    job.ask_to_stop();
+    job.host().dumps_hang = false;
+    job.wait("the stop to fail", || {
+        job.runtime.join("stop-failed").exists()
+    });
+    // The answer is for both, so nobody waits for another dump.
+    sleep(Duration::from_secs(1));
+    assert_eq!(job.host().begun, 1);
+    assert!(!job.runtime.join("stop").exists());
+}
+
+#[test]
+fn everyone_who_asked_for_a_stop_learns_that_it_failed() {
+    let job = Job::start("parking-both");
+    job.disk_has_room(false);
+    // The supervisor is busy while a pause and a shutdown both ask.
+    job.signal("STOP");
+    let asked = [(); 2].map(|()| {
+        let asked = job.stop_worker();
+        job.wait("the request", || {
+            fs::read_to_string(job.runtime.join("stop"))
+                .is_ok_and(|asker| asker == asked.id().to_string())
+        });
+        asked
+    });
+    job.signal("CONT");
+    for asked in asked {
+        let answer = asked.wait_with_output().unwrap();
+        let why = String::from_utf8_lossy(&answer.stderr);
+        assert!(why.contains("insufficient disk space"), "{why}");
+    }
 }
 
 #[test]

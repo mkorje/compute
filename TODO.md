@@ -562,6 +562,10 @@ including when both roles share a filesystem.
 - [ ] Tell a device with less free VRAM than the reserve from one that says
   nothing. `resources::gpu` answers neither, so parked state then does not
   wait for room, and only the driver can refuse it.
+- [ ] Count what a job still holds on the device when its state waits to
+  return. If the driver restores a part and parking that again fails, the
+  worker still waits for room for all of it. On a small device, the job then
+  waits until the next stop.
 - [ ] Withdraw a stop that took too long. A CRIU job's supervisor completes
   the dump even after whoever asked gave up, and so ends a job that its
   drain believes to run. The job goes on only after the next pause or stop.
