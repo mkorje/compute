@@ -134,8 +134,16 @@ pkgs.testers.runNixOSTest {
         # The service may have stopped for want of work.
         held = worker.execute("pgrep -u tester -f 'compute-keeper(-wrapped)? --(serve|warden)'")[1].split()
         for other in worker.execute("pgrep -u tester")[1].split():
-            if other not in held:
-                t.assertEqual(caps(other), none, worker.succeed(f"ps -o args= -p {other} || true"))
+            if other in held:
+                continue
+            # A process can exit between pgrep and reading its status.
+            status, found = worker.execute(
+                f"grep -E '^Cap(Inh|Prm|Eff|Amb)' /proc/{other}/status | cut -f2"
+            )
+            if status != 0:
+                worker.fail(f"test -e /proc/{other}")
+                continue
+            t.assertEqual(sorted(set(found.split())), none, worker.succeed(f"ps -o args= -p {other} || true"))
 
 
     def numbers():
