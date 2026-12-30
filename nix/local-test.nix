@@ -17,7 +17,8 @@ pkgs.testers.runNixOSTest {
     virtualisation = {
       memorySize = 3072;
       cores = 4;
-      emptyDiskImages = [ 1024 ];
+      # The worker keeps room for three images of 400 MiB beside another job.
+      emptyDiskImages = [ 2048 ];
       # Without user_subvol_rm_allowed, the queue takes the reflink backend
       # that most hosts use, rather than native snapshots.
       fileSystems."/scratch" = {

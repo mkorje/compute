@@ -588,9 +588,16 @@ exchanged 114 KB in 1.2 seconds.
   command. What a run took includes the extents that its last checkpoints
   keep of files it has rewritten. See `src/footprint.rs`. The Btrfs VM
   rewrites a file after a checkpoint.
-- [ ] Refine the estimate of checkpoint growth, which goes by the memory of a
-  job rather than by the images that its command has written. Consider
-  per-job quotas alongside the worker cap.
+- [x] Count a job's checkpoints as they are saved. The first left space for
+  only one of the two still to come. Images still count as large as the
+  memory that a job requests or its command has used. That is too much for
+  one that compresses well, but a guess from earlier images that proves too
+  small would cost a checkpoint.
+- [x] Consider per-job quotas alongside the worker cap. Only root can create
+  or limit a Btrfs quota group, so each job would need a privileged helper to
+  group its working tree and snapshots. A job at its limit would also fail
+  where it now finds space that others leave. `--disk` stays a request, and
+  the worker cap keeps jobs from filling the disk for other programs.
 - [x] Inject exhaustion mid-dump. DMTCP ended the job, which compute then
   recorded as failed, and the drain exited on the quota error. The job now
   resumes from the surviving pair once there is room, as `nix/vm-test.nix`

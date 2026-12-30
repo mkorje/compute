@@ -2938,22 +2938,36 @@ pub fn rank(dir: &Path) -> u8 {
 // The disk budget of the job in DIR, whose images can hold all that the
 // worker keeps for it in memory.
 fn disk_needed(dir: &Path, job: &Submission) -> Space {
+    // Those that it went back past stay on disk too, until its next one.
+    let saved = crate::rollback::kept(&dir.join("compute/jobs/task")).len();
+    disk_beside(dir, job, saved)
+}
+
+// The same if it has SAVED so many checkpoints.
+fn disk_beside(dir: &Path, job: &Submission, saved: usize) -> Space {
     let previous = if begun(dir) {
         crate::jobs::checkpoint(dir).0
     } else {
         0
     };
-    crate::storage::space(job, &expected(dir, &job.request), previous)
+    crate::storage::space(job, &expected(dir, &job.request), previous, saved)
 }
 
-// The disk space that must be free for the stopped job in DIR to start, out of
-// the NEEDED that it then counts with. One with a good image comes back with
-// room for another as large, or later jobs could keep taking the place of a
-// guess. A dump that has failed since shows that this is too little.
-fn disk_to_start(dir: &Path, needed: Space) -> Space {
+// The disk space that must be free for the stopped job in DIR to start. One
+// with a good image comes back with room for another as large, or later jobs
+// could keep taking the place of a guess. A dump that has failed since shows
+// that this is too little, but one image of the expected size will do.
+fn disk_to_start(dir: &Path, job: &Submission) -> Space {
     match crate::jobs::checkpoint(dir).1 {
-        Some(written) if begun(dir) && failed_dumps(dir, written) == 0 => needed.firm.into(),
-        _ => needed,
+        Some(written) if begun(dir) => {
+            let needed = disk_beside(dir, job, 2);
+            if failed_dumps(dir, written) == 0 {
+                needed.firm.into()
+            } else {
+                needed
+            }
+        }
+        _ => disk_needed(dir, job),
     }
 }
 
@@ -3056,6 +3070,7 @@ fn survey(root: &Path) -> Result<Survey> {
     for Queued { id, mut job, lock } in queued(root)? {
         let dir = root.join(&id);
         let needed = disk_needed(&dir, &job);
+        let starts = lock.as_ref().map(|_| disk_to_start(&dir, &job));
         job.request = expected(&dir, &job.request);
         let suspended = lock.is_none() && outgrown(&dir);
         waiting |= suspended;
@@ -3066,7 +3081,7 @@ fn survey(root: &Path) -> Result<Survey> {
         }
         match lock {
             Some(lock) => idle.push(Idle {
-                starts: disk_to_start(&dir, needed),
+                starts: starts.unwrap_or(needed),
                 id,
                 lock,
                 job,
@@ -3695,18 +3710,38 @@ mod tests {
         assert_eq!(disk_needed(&dir, &job), space(0, 750));
         // The last image already takes up space.
         publish(&dir, "started", b"").unwrap();
-        fs::write(task.join("pages-1.img"), [0; 30]).unwrap();
+        let save = |n: u8| {
+            let generation = task.join(format!("generation-{n}"));
+            fs::create_dir(&generation).unwrap();
+            fs::write(generation.join("ckpt_x.dmtcp"), [0; 30]).unwrap();
+        };
+        save(1);
         let image = crate::jobs::checkpoint(&dir).0;
-        assert!((30..250).contains(&image));
-        assert_eq!(disk_needed(&dir, &job), space(image, 250));
-        // Once stopped, it returns with room to replace that one, unless a
-        // dump has failed since for lack of more.
-        let needed = disk_needed(&dir, &job);
-        assert_eq!(disk_to_start(&dir, needed), space(image, image));
+        assert_eq!(image, 30);
+        // The second is still to come, and a third before the first goes.
+        assert_eq!(disk_needed(&dir, &job), space(image, 500));
+        // Once stopped, it returns with room for one more, unless a dump has
+        // failed since for lack of more.
+        assert_eq!(disk_to_start(&dir, &job), space(image, image));
         publish(&dir, DUMP_FAILURES, b"2 1").unwrap();
-        assert_eq!(disk_to_start(&dir, needed), space(image, image));
+        assert_eq!(disk_to_start(&dir, &job), space(image, image));
         failed_dump(&dir, ExitStatus::default());
-        assert_eq!(disk_to_start(&dir, needed), space(image, 250));
+        assert_eq!(disk_to_start(&dir, &job), space(image, 250));
+        save(2);
+        assert_eq!(disk_needed(&dir, &job), space(image, 250));
+        // Going back frees nothing before the next one.
+        assert!(crate::snapshot::go_back(&task, 1).unwrap());
+        assert_eq!(disk_needed(&dir, &job), space(image, 250));
+        // Paired with the working tree, they lie in slots.
+        fs::remove_dir_all(&task).unwrap();
+        fs::create_dir_all(task.join("a")).unwrap();
+        publish(&task, "paired", b"").unwrap();
+        fs::write(task.join("a/ckpt_x.dmtcp"), [0; 30]).unwrap();
+        std::os::unix::fs::symlink("a", task.join("current")).unwrap();
+        assert_eq!(disk_needed(&dir, &job), space(image, 500));
+        fs::create_dir(task.join("previous")).unwrap();
+        fs::write(task.join("previous/ckpt_x.dmtcp"), [0; 30]).unwrap();
+        assert_eq!(disk_needed(&dir, &job), space(image, 250));
         fs::remove_dir_all(&dir).unwrap();
     }
 

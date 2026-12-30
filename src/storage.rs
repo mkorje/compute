@@ -163,25 +163,27 @@ fn image(job: &Submission, request: &Request) -> u64 {
 /// The space a job may need: its request, the image it is writing and the
 /// two complete ones kept to restore from.
 pub fn budget(job: &Submission) -> Space {
-    space(job, &job.request, 0)
+    space(job, &job.request, 0, 0)
 }
 
-/// The same for a job for which its worker keeps what KEPT says. If its last
-/// good image takes PREVIOUS bytes, that already occupies blocks, so only its
-/// replacement counts.
-pub fn space(job: &Submission, kept: &Request, previous: u64) -> Space {
-    let needed = |request: &Request| {
+/// The same for a job for which its worker keeps what KEPT says. If its
+/// last good image takes PREVIOUS bytes, then that and any other of the SAVED
+/// ones already occupy blocks, so only later ones count. The job can go on
+/// with room for one more. Older hooks save only one, in place, which keeps
+/// too much for their jobs.
+pub fn space(job: &Submission, kept: &Request, previous: u64, saved: usize) -> Space {
+    let needed = |request: &Request, more: u64| {
         let image = image(job, request);
         let images = if previous > 0 && job.interval != 0 {
-            previous.max(image)
+            previous.max(image).saturating_mul(more)
         } else {
             image.saturating_mul(3)
         };
         request.scratch().saturating_add(images)
     };
     Space {
-        firm: needed(&job.request.requested()),
-        likely: needed(kept),
+        firm: needed(&job.request.requested(), 1),
+        likely: needed(kept, if saved < 2 { 2 } else { 1 }),
     }
 }
 
