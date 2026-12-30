@@ -138,6 +138,9 @@ pkgs.testers.runNixOSTest {
         # Wait until the service has handled every event of these jobs.
         if jobs:
             alice(f"compute wait {' '.join(jobs)} || true")
+        # The scheduler records the event shortly after the result.
+        for job in jobs:
+            machine.wait_until_succeeds(f"test -e /var/lib/compute-scheduler/{job}/announced", timeout=60)
         last = machine.succeed("ls /var/lib/compute-scheduler/events | tail -1").strip()
         machine.wait_until_succeeds(f"grep -qx {last} {position}", timeout=60)
 
@@ -204,7 +207,7 @@ pkgs.testers.runNixOSTest {
         back = ("compute", "normal", "dialog-information", "machine is back", "it holds 1 unfinished job")
         t.assertEqual([back, lost], shown())
         machine.succeed(f"touch /var/lib/compute-queue/{held}/work/finish")
-        alice(f"compute wait {held}")
+        settle([held])
 
     with subtest("text from an event is never taken for markup"):
         user("makoctl dismiss --all")
