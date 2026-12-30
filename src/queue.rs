@@ -3255,9 +3255,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("compute-stopped-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("pending")).unwrap();
-        let free = capacity(&root).unwrap().disk;
         let mut job = submission(&["--", "true"]).unwrap();
-        (job.request.expected_cpus, job.request.expected_memory) = (1, 4 << 30);
+        // Larger than any disk, whose free space can change meanwhile.
+        (job.request.expected_cpus, job.request.expected_memory) = (1, 1 << 60);
         let id = format!("q-{:020}", 1);
         let dir = root.join(&id);
         let task = dir.join("compute/jobs/task");
@@ -3271,7 +3271,7 @@ mod tests {
         let idle = survey(&root).unwrap().idle;
         assert!(idle[0].starts.likely < 1 << 20);
         drop(idle);
-        assert!(capacity(&root).unwrap().disk <= free.saturating_sub(4 << 30));
+        assert_eq!(capacity(&root).unwrap().disk, 0);
         fs::remove_dir_all(&root).unwrap();
     }
 
