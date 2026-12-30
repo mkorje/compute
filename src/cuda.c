@@ -4,9 +4,11 @@
 //
 // Usage: compute-cuda suspend|resume PID...
 //
-// suspend skips processes that do not use CUDA and prints each PID it
-// suspended. If one fails, it resumes the others. Exit status 3 means
-// there is no usable driver, so no process can be using CUDA.
+// suspend skips processes that do not use CUDA and prints each PID whose
+// state is in host memory at the end. If one fails, it resumes the others
+// that it suspended, and the exit status is 1. Those it still prints could
+// not go back, or were suspended before. Exit status 3 means there is no
+// usable driver, so no process can be using CUDA.
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,28 +96,38 @@ int main(int argc, char **argv) {
         return ok ? 0 : 1;
     }
 
-    int done = 0;
+    int done = 0, failed = 0;
+    char *moved = calloc(count + 1, 1);
     for (int i = 0; i < count; i++) {
         int state;
         if (get_state(pids[i], &state) != 0) {
             continue; // Not a CUDA process.
         }
-        // Wait at most a minute for running kernels before giving up.
-        int ok = (state != RUNNING || call("cuCheckpointProcessLock", pids[i], 60000)) &&
-                 (state == CHECKPOINTED || call("cuCheckpointProcessCheckpoint", pids[i], 0));
-        if (!ok) {
-            if (state != CHECKPOINTED && get_state(pids[i], &state) == 0 && state == LOCKED) {
-                call("cuCheckpointProcessUnlock", pids[i], 0);
-            }
-            for (int j = 0; j < done; j++) {
-                resume(pids[j]);
-            }
-            return 1;
+        if (state == CHECKPOINTED) {
+            pids[done++] = pids[i];
+            continue;
         }
-        pids[done++] = pids[i];
+        if (failed) {
+            continue;
+        }
+        // Wait at most a minute for running kernels before giving up.
+        if ((state != RUNNING || call("cuCheckpointProcessLock", pids[i], 60000)) &&
+            call("cuCheckpointProcessCheckpoint", pids[i], 0)) {
+            moved[done] = 1;
+            pids[done++] = pids[i];
+            continue;
+        }
+        failed = 1;
+        if (get_state(pids[i], &state) == 0 && state == LOCKED) {
+            call("cuCheckpointProcessUnlock", pids[i], 0);
+        }
     }
     for (int i = 0; i < done; i++) {
+        int state;
+        if (failed && moved[i] && (resume(pids[i]) || get_state(pids[i], &state) != 0)) {
+            continue; // Back on the device, or gone.
+        }
         printf("%d\n", pids[i]);
     }
-    return 0;
+    return failed;
 }

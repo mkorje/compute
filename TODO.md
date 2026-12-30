@@ -559,9 +559,10 @@ including when both roles share a filesystem.
 - [x] Keep a job's state on the device when parking cannot fit, stop its
   CPU threads and report that it still holds VRAM. Retry while paused.
   The GPU VM test covers CRIU and plain jobs with a simulated footprint.
-- [ ] Report a process that `compute-cuda` leaves parked. If it cannot
-  suspend one of a job's processes, it resumes the others, and says nothing
-  of one that fails to resume, such as when its VRAM was taken meanwhile.
+- [x] Report a process that `compute-cuda` leaves parked. If it cannot
+  suspend one of a job's processes, it resumes the others, and names those
+  that fail to resume, such as when their VRAM was taken meanwhile. They
+  return like any other parked state.
 - [x] Tell a device with less free VRAM than the reserve from one that says
   nothing. Parked state waits for room on the first.
 - [x] Count what a job still holds on the device when its state waits to

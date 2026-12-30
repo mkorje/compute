@@ -397,6 +397,9 @@ All client jobs go through one scheduler.
   holds the job and the device has room. A dump that moved the state tries
   at once, and leaves it on the list if its VRAM was taken. If the driver
   runs out of VRAM halfway, park all of the job's processes again.
+- If the driver refuses one of a job's processes, some of the others can
+  stay parked. Keep them in the list of what returns later, and park the
+  rest before a dump, since CRIU cannot save state on the device.
 - The supervisor takes a `stop` file away just before it answers that the
   stop failed. The answer goes to everyone who had asked by then, and a file
   that comes later is a new request, which it must not ignore.

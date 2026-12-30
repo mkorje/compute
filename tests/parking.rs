@@ -45,7 +45,7 @@ struct Host {
     /// The driver cannot suspend the last process that is on the device, nor
     /// return any other.
     stuck: bool,
-    /// How often the job's GPU state was asked to leave the device.
+    /// How often GPU state of the job left the device.
     suspended: usize,
     /// For each dump that worked, whether the job ran on.
     dumps: Vec<bool>,
@@ -77,18 +77,18 @@ impl Host {
                 vec!["signalled"]
             }
             // The driver needs the job's threads to answer.
-            ["cuda", action, _, PID, CHILD] => {
+            ["cuda", action, _, PID, ..] => {
                 assert!(!self.stopped);
                 match (*action, self.taken) {
                     ("suspend", _) if self.stuck => {
                         if self.parked.is_empty() {
                             self.parked = vec![PID];
                         }
-                        vec!["ran", failed, self.parked[0], "cannot suspend"]
+                        vec!["ran", failed, self.parked[0], "cannot suspend 4243"]
                     }
                     ("suspend", _) => {
+                        self.suspended += usize::from(self.parked.len() < 2);
                         self.parked = vec![PID, CHILD];
-                        self.suspended += 1;
                         vec!["ran", "0", "4242\n4243", ""]
                     }
                     (_, true) => {
@@ -579,6 +579,55 @@ fn a_job_does_not_wait_for_vram_that_it_holds_itself() {
     assert_eq!(job.host().parked, [CHILD]);
     job.free_vram(50);
     job.wait_until_back();
+}
+
+#[test]
+fn a_process_that_a_failed_pause_leaves_parked_returns() {
+    let job = Job::start("parking-stuck");
+    job.host().stuck = true;
+    job.pause(Some("--gpu"));
+    job.wait("the driver to fail", || {
+        job.log().contains("left in host memory: [4242]")
+    });
+    job.wait("the job to stop", || job.host().stopped);
+    assert!(job.marked());
+    // The child keeps its part, so there is room if only the rest counts.
+    job.hold_vram(CHILD, 60);
+    job.free_vram(50);
+    job.host().stuck = false;
+    job.pause(None);
+    job.wait_until_back();
+}
+
+#[test]
+fn a_dump_after_a_failed_pause_parks_the_other_processes_first() {
+    let job = Job::start("parking-partly");
+    job.host().stuck = true;
+    job.pause(Some("--gpu"));
+    job.wait("the driver to fail", || job.log().contains("left in host"));
+    job.pause(Some(""));
+    let why = job.fail_to_stop();
+    assert!(why.contains("cannot suspend 4243"), "{why}");
+    assert_eq!(job.host().parked, [PID]);
+    job.host().stuck = false;
+    job.ask_to_stop();
+    job.wait("the job's image", || job.runtime.join("stopped").exists());
+    assert_eq!(job.host().dumps, [false]);
+    let images = job.dir.join("compute/jobs/task/current/cuda");
+    assert_eq!(fs::read_to_string(images).unwrap(), "4242\n4243");
+}
+
+#[test]
+fn a_dump_that_cannot_begin_returns_what_it_parked() {
+    let job = Job::start("parking-begin");
+    job.host().stuck = true;
+    fs::write(job.dir.join("checkpoint"), "").unwrap();
+    job.wait("the driver to fail", || {
+        job.log().contains("cannot suspend GPU state")
+    });
+    job.host().stuck = false;
+    job.wait_until_back();
+    assert!(job.host().dumps.is_empty());
 }
 
 #[test]

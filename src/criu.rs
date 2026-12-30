@@ -19,7 +19,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -406,14 +406,15 @@ fn run_or_stop(run: bool) {
     signal_job(if run { "continue" } else { "stop" });
 }
 
-fn cuda(action: &str, pids: &[u32], helper: Helper) -> Result<Vec<u32>> {
+/// Run compute-cuda with ACTION for PIDS, unless there is nothing to do.
+fn cuda(action: &str, pids: &[u32], helper: Helper) -> Result<Option<Output>> {
     if pids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let (status, stdout, stderr) = match helper {
+    match helper {
         Helper::Drain { state, .. } => {
             let Some(program) = env::var_os("COMPUTE_CUDA_HELPER") else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             let output = Command::new(program)
                 .arg(action)
@@ -421,7 +422,7 @@ fn cuda(action: &str, pids: &[u32], helper: Helper) -> Result<Vec<u32>> {
                 .env("XDG_STATE_HOME", state)
                 .stdin(Stdio::null())
                 .output()?;
-            (output.status, output.stdout, output.stderr)
+            Ok(Some(output))
         }
         Helper::Warden => {
             let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
@@ -430,24 +431,65 @@ fn cuda(action: &str, pids: &[u32], helper: Helper) -> Result<Vec<u32>> {
             let mut fields: Vec<&[u8]> = vec![b"cuda", action.as_bytes(), state.as_bytes()];
             fields.extend(pids.iter().map(String::as_bytes));
             match ask(&fields, &[])?.as_slice() {
-                [kind] if kind == b"none" => return Ok(Vec::new()),
-                [kind, status, stdout, stderr] if kind == b"ran" => (
-                    ExitStatus::from_raw(std::str::from_utf8(status)?.parse()?),
-                    stdout.clone(),
-                    stderr.clone(),
-                ),
-                _ => return Err("unexpected reply from compute-keeper".into()),
+                [kind] if kind == b"none" => Ok(None),
+                [kind, status, stdout, stderr] if kind == b"ran" => Ok(Some(Output {
+                    status: ExitStatus::from_raw(std::str::from_utf8(status)?.parse()?),
+                    stdout: stdout.clone(),
+                    stderr: stderr.clone(),
+                })),
+                _ => Err("unexpected reply from compute-keeper".into()),
             }
         }
+    }
+}
+
+/// Why GPU state could not leave the device.
+struct Unsuspended {
+    why: String,
+    /// The processes whose state is in host memory all the same.
+    parked: Vec<u32>,
+}
+
+/// Move the GPU state of PIDS into host memory. Returns the processes that
+/// have some there now.
+fn suspend(pids: &[u32], helper: Helper) -> std::result::Result<Vec<u32>, Unsuspended> {
+    let failed = |why: String| Unsuspended {
+        why,
+        parked: Vec::new(),
     };
-    match status.code() {
-        Some(0) => Ok(String::from_utf8(stdout)?
-            .split_whitespace()
-            .map(str::parse)
-            .collect::<std::result::Result<_, _>>()?),
-        // Without a driver, no process can be using CUDA.
-        Some(3) if action == "suspend" => Ok(Vec::new()),
-        _ => Err(String::from_utf8_lossy(&stderr).trim().to_owned().into()),
+    let ran = cuda("suspend", pids, helper).map_err(|err| failed(err.to_string()))?;
+    let Some(Output {
+        status,
+        stdout,
+        stderr,
+    }) = ran
+    else {
+        return Ok(Vec::new());
+    };
+    // Without a driver, no process can be using CUDA.
+    if status.code() == Some(3) {
+        return Ok(Vec::new());
+    }
+    let parked = String::from_utf8_lossy(&stdout)
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<u32>, _>>()
+        .map_err(|err| failed(err.to_string()))?;
+    if status.success() {
+        return Ok(parked);
+    }
+    let why = String::from_utf8_lossy(&stderr).trim().to_owned();
+    Err(Unsuspended { why, parked })
+}
+
+/// Return the GPU state of PIDS to the device.
+fn unsuspend(pids: &[u32], helper: Helper) -> Result<()> {
+    match cuda("resume", pids, helper)? {
+        Some(output) if !output.status.success() => Err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_owned()
+            .into()),
+        _ => Ok(()),
     }
 }
 
@@ -467,8 +509,16 @@ fn on_device(helper: Helper) -> u64 {
 }
 
 /// Park CUDA contexts while their CPU threads can still respond to the driver.
+/// Returns the processes that have to return to the device later.
 pub fn release_gpu(helper: Helper, log: impl Fn(&str)) -> Vec<u32> {
-    match members(helper).and_then(|pids| cuda("suspend", &pids, helper)) {
+    let tree = match members(helper) {
+        Ok(tree) => tree,
+        Err(err) => {
+            log(&format!("GPU release failed: {err}"));
+            return Vec::new();
+        }
+    };
+    match suspend(&tree, helper) {
         Ok(pids) => {
             if pids.is_empty() {
                 log("no CUDA contexts released");
@@ -477,9 +527,14 @@ pub fn release_gpu(helper: Helper, log: impl Fn(&str)) -> Vec<u32> {
             }
             pids
         }
-        Err(err) => {
-            log(&format!("GPU release failed: {err}"));
-            Vec::new()
+        Err(Unsuspended { why, parked }) => {
+            log(&format!("GPU release failed: {why}"));
+            if !parked.is_empty() {
+                log(&format!(
+                    "processes with GPU state left in host memory: {parked:?}"
+                ));
+            }
+            parked
         }
     }
 }
@@ -501,7 +556,7 @@ fn vram_short(footprint: u64) -> Option<String> {
 /// memory for now if the driver has no room for all of it on the device, and
 /// an error if it can never return. The job's threads must run meanwhile.
 fn unpark(pids: &[u32], helper: Helper) -> Result<Option<String>> {
-    let Err(err) = cuda("resume", pids, helper) else {
+    let Err(err) = unsuspend(pids, helper) else {
         return Ok(None);
     };
     if !err.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY") {
@@ -509,8 +564,8 @@ fn unpark(pids: &[u32], helper: Helper) -> Result<Option<String>> {
     }
     // Some processes can have their state back. Park all of them again, or
     // they would hold VRAM through a pause, and CRIU could not dump the job.
-    if let Err(err) = cuda("suspend", pids, helper) {
-        eprintln!("compute: cannot park all GPU state again: {err}");
+    if let Err(Unsuspended { why, .. }) = suspend(pids, helper) {
+        eprintln!("compute: cannot park all GPU state again: {why}");
     }
     Ok(Some(err.to_string()))
 }
@@ -905,10 +960,10 @@ fn discard(partial: &Path) {
 
 /// Write a new image generation and point `current` at it. PARKED lists the
 /// processes whose GPU state is in host memory. If it names any, a foreground
-/// app may still own the GPU, so dump them as they are, and leave them parked
-/// if that fails. State that only this dump moved returns at once, unless
-/// someone else has taken its VRAM, and then stays in PARKED too. An error
-/// means that the job cannot continue.
+/// app may still own the GPU, so leave them parked if the dump fails. State
+/// that only this dump moved returns at once, unless someone else has taken
+/// its VRAM or the driver fails, and then stays in PARKED too. An error means
+/// that the job cannot continue.
 fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<Saved> {
     let images = dir.join("images");
     // The job runs on if there is no room even for this.
@@ -919,13 +974,27 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<S
     let borrowed = parked.is_empty();
     if borrowed {
         mark_parked(dir, true);
-        match job_tree().and_then(|pids| cuda("suspend", &pids, Helper::Warden)) {
-            Ok(suspended) => *parked = suspended,
-            Err(err) => {
-                mark_parked(dir, false);
-                discard(&partial);
-                return Ok(Saved::No(format!("cannot suspend GPU state: {err}")));
+    }
+    // A pause that failed can have parked only some of the processes.
+    let moved = match job_tree() {
+        Ok(tree) => suspend(&tree, Helper::Warden),
+        Err(err) => Err(Unsuspended {
+            why: err.to_string(),
+            parked: parked.clone(),
+        }),
+    };
+    match moved {
+        Ok(all) if borrowed || !all.is_empty() => *parked = all,
+        Ok(_) => {}
+        Err(Unsuspended { why, parked: left }) => {
+            if borrowed || !left.is_empty() {
+                *parked = left;
             }
+            if parked.is_empty() {
+                mark_parked(dir, false);
+            }
+            discard(&partial);
+            return Ok(Saved::No(format!("cannot suspend GPU state: {why}")));
         }
     }
     let suspended = parked.clone();
@@ -1086,7 +1155,7 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
             return Ok(status);
         }
         // ExecStop marks the unit as stopping. Pausing asks with "stop". A job
-        // with parked state is then saved as it is.
+        // with parked state is then saved without returning it.
         if !stop_requested() && (!parked.is_empty() || gpu_pause()) {
             let started = Instant::now();
             let mut short = false;
@@ -1175,11 +1244,13 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
             let room = crate::storage::checkpoint(dir)
                 .map_err(|err| err.to_string())
                 .and_then(|()| {
-                    if !running {
-                        return Ok(());
-                    }
-                    crate::resources::parking_room(footprint())
-                        .map_err(|why| format!("GPU state {why}"))
+                    // A pause can have parked only a part.
+                    let moves = if running {
+                        footprint()
+                    } else {
+                        on_device(Helper::Warden)
+                    };
+                    crate::resources::parking_room(moves).map_err(|why| format!("GPU state {why}"))
                 });
             if let Err(err) = room {
                 eprintln!("compute: skipping checkpoint: {err}");
