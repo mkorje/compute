@@ -24,7 +24,8 @@ every other job did, so it is the one check for main to require.
 
 Every Monday `update.yaml` opens a pull request that updates flake.lock and
 starts CI on it. Where main requires a status check, it also turns on
-auto-merge, so the update lands once CI passes.
+auto-merge, so the update lands once CI passes. Dependabot opens pull
+requests for the GitHub Actions and Cargo dependencies.
 
 ## Layout
 
