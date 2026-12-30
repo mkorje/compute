@@ -141,7 +141,10 @@ pub fn kept(task: &Path) -> Vec<Checkpoint> {
         .into_iter()
         .filter_map(|(number, dir)| Checkpoint::read(number, &dir, false).ok())
         .collect();
-    for (number, dir) in aside(task).unwrap_or_default() {
+    // One that was superseded can go at any moment.
+    let newest = kept.iter().map(|c| c.number).max();
+    let aside = aside(task).unwrap_or_default();
+    for (number, dir) in aside.into_iter().filter(|(n, _)| newest <= Some(*n)) {
         if kept.iter().all(|c| c.number != number) {
             kept.extend(Checkpoint::read(number, &dir, true));
         }
@@ -538,8 +541,11 @@ mod tests {
         assert!(snapshot::go_back(&task, 4).unwrap());
         // DMTCP counts on from generation 4.
         write(5);
+        // The one that it went back past is as good as gone.
+        assert_eq!(numbers(), [4, 6]);
+        // Both came from generation 5, and each is kept if it goes back now.
+        assert!(snapshot::go_back(&task, 4).unwrap());
         assert_eq!(numbers(), [4, 5, 6]);
-        // Both came from generation 5, and each can still be chosen.
         assert!(snapshot::go_back(&task, 5).unwrap());
         assert_eq!(numbers(), [4, 5, 6]);
         let live: Vec<_> = live(&task).unwrap().into_iter().map(|(n, _)| n).collect();
