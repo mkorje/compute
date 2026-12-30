@@ -66,6 +66,10 @@
           inherit pkgs;
           module = self.nixosModules.default;
         };
+        pressure = import ./nix/pressure-test.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+        };
         ssh = import ./nix/ssh-test.nix {
           inherit pkgs;
           module = self.nixosModules.default;

@@ -594,8 +594,9 @@ including when both roles share a filesystem.
 - [ ] Compare the fixed background quotas (100%, 50%, 25% while parking)
   and pause behaviour with gradual adjustments. Yield quickly under load,
   recover slowly and avoid repeated checkpoints for brief spikes.
-- [ ] Test competing desktop and system service loads, new cgroups appearing
-  at runtime and simultaneous CPU, I/O and memory pressure.
+- [x] Test competing desktop and system service loads, new cgroups appearing
+  at runtime and simultaneous CPU, I/O and memory pressure. The pressure VM
+  test runs a job with checkpoints and one without beside them.
 
 ### 8.5. GPU coexistence
 
