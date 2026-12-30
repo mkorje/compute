@@ -68,7 +68,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/wake.rs`, `src/power.rs` | Waking workers and returning them to sleep |
 | `nix/nixos.nix`, `nix/scheduler.nix`, `nix/home-manager.nix` | Modules |
 | `nix/*-test.nix`, `nix/check.nix` | NixOS virtual machine tests and the module check |
-| `tests/control.rs`, `tests/queue.rs`, `tests/keeper.rs`, `tests/events.rs`, `tests/counts.rs` | Local scheduling, queue, keeper, event and count tests |
+| `tests/control.rs`, `tests/queue.rs`, `tests/keeper.rs`, `tests/parking.rs`, `tests/events.rs`, `tests/counts.rs` | Local scheduling, queue, keeper, GPU parking, event and count tests |
 
 [AGENTS.md](../AGENTS.md) records design decisions and invariants in more
 detail.

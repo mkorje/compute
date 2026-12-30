@@ -1,0 +1,296 @@
+//! A CRIU job's supervisor while the job's GPU state is in host memory. The
+//! test plays compute-keeper, the job and the CUDA driver, and asks the
+//! supervisor for stops as the drain does.
+use std::fs;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+#[allow(dead_code)]
+#[path = "../src/keeper.rs"]
+mod keeper;
+
+unsafe extern "C" {
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
+}
+
+/// The job's only process.
+const PID: &str = "4242";
+
+/// What the keeper, the driver and the job know.
+#[derive(Default)]
+struct Host {
+    /// The job's GPU state is in host memory.
+    parked: bool,
+    /// The job's threads are stopped.
+    stopped: bool,
+    killed: bool,
+    /// CRIU fails to dump.
+    dumps_fail: bool,
+    /// Another program takes the job's VRAM as soon as the job leaves it.
+    taken: bool,
+    /// How often the job's GPU state was asked to leave the device.
+    suspended: usize,
+    /// For each dump that worked, whether the job ran on.
+    dumps: Vec<bool>,
+}
+
+impl Host {
+    fn answer(&mut self, fields: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let fields: Vec<&str> = fields
+            .iter()
+            .map(|field| std::str::from_utf8(field).unwrap())
+            .collect();
+        let failed = "256";
+        let reply = match fields.as_slice() {
+            ["launch", ..] => vec!["pid", PID],
+            ["restore", ..] => {
+                self.parked = true;
+                vec!["done", "0", ""]
+            }
+            // SIGKILL, as a raw status.
+            ["wait"] if self.killed => vec!["exited", "9"],
+            ["wait"] => vec!["running"],
+            ["tree"] => vec!["pids", PID],
+            ["signal", signal] => {
+                match *signal {
+                    "stop" => self.stopped = true,
+                    "continue" => self.stopped = false,
+                    _ => self.killed = true,
+                }
+                vec!["signalled"]
+            }
+            ["cuda", "suspend", ..] => {
+                self.parked = true;
+                self.suspended += 1;
+                vec!["ran", "0", PID, ""]
+            }
+            ["cuda", "resume", _, PID] if self.taken => {
+                vec!["ran", failed, "", "CUDA_ERROR_OUT_OF_MEMORY"]
+            }
+            ["cuda", "resume", _, PID] => {
+                self.parked = false;
+                vec!["ran", "0", "", ""]
+            }
+            ["dump", ..] if self.dumps_fail => vec!["done", failed, "no room"],
+            ["dump", images, keep_running, _] => {
+                assert!(self.parked && !self.stopped);
+                fs::write(format!("{images}/pages-1.img"), "pages").unwrap();
+                self.dumps.push(*keep_running == "1");
+                vec!["done", "0", ""]
+            }
+            other => panic!("unexpected request {other:?}"),
+        };
+        reply.into_iter().map(|s| s.as_bytes().to_vec()).collect()
+    }
+}
+
+struct Job {
+    root: PathBuf,
+    dir: PathBuf,
+    runtime: PathBuf,
+    host: Arc<Mutex<Host>>,
+    supervisor: Child,
+}
+
+impl Job {
+    /// Start a job that uses 100 MiB of VRAM.
+    fn start(name: &str) -> Self {
+        Self::supervise(name, false, 8192)
+    }
+
+    fn supervise(name: &str, restore: bool, free: u64) -> Self {
+        let root = std::env::temp_dir().join(format!("compute-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("q-00000000000000000001");
+        let runtime = root.join("runtime");
+        for path in [dir.join("work"), dir.join("home"), runtime.clone()] {
+            fs::create_dir_all(path).unwrap();
+        }
+        fs::write(dir.join("log"), "").unwrap();
+        fs::write(dir.join("report"), "").unwrap();
+        fs::write(dir.join("vram_bytes"), (100u64 << 20).to_string()).unwrap();
+        let smi = root.join("bin/nvidia-smi");
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::write(
+            &smi,
+            format!(
+                "#!/bin/sh\nread -r free < {}/free\necho \"GPU-test, $free, 8192\"\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&smi, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let fd = theirs.as_raw_fd();
+        let host = Arc::new(Mutex::new(Host::default()));
+        let answers = host.clone();
+        std::thread::spawn(move || {
+            while let Ok(Some((fields, _))) = keeper::receive(&ours) {
+                let reply = answers.lock().unwrap().answer(&fields);
+                let reply: Vec<&[u8]> = reply.iter().map(Vec::as_slice).collect();
+                if keeper::send(&ours, &reply, &[]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_compute"));
+        command.arg("queue-task");
+        if restore {
+            let task = dir.join("compute/jobs/task");
+            fs::create_dir_all(task.join("images/1")).unwrap();
+            for (name, text) in [
+                ("criu", ""),
+                ("interval", "3600"),
+                ("pid", PID),
+                ("images/1/cuda", PID),
+            ] {
+                fs::write(task.join(name), text).unwrap();
+            }
+            symlink("images/1", task.join("current")).unwrap();
+            fs::write(dir.join("gpu_parked"), "").unwrap();
+            command.args(["resume", "task"]);
+        } else {
+            command.args(["run", "task", "--interval", "3600", "--criu", "--", "train"]);
+        }
+        let path = std::env::var("PATH").unwrap();
+        command
+            .env("PATH", format!("{}:{path}", root.join("bin").display()))
+            .env("XDG_STATE_HOME", &dir)
+            .env("COMPUTE_CAPACITY", "gpu=1\nvramReserve=0\nramReserve=0")
+            .env("COMPUTE_RUNTIME", &runtime)
+            .env("COMPUTE_SLOT", "gpu")
+            .env(keeper::SOCKET, fd.to_string())
+            .env_remove("COMPUTE_DELEGATED")
+            .env_remove("COMPUTE_SNAPSHOT_WORK")
+            .current_dir(dir.join("work"))
+            .stdin(Stdio::null())
+            .stderr(fs::File::create(dir.join("log")).unwrap());
+        // SAFETY: F_SETFD takes one integer argument.
+        unsafe {
+            command.pre_exec(move || match fcntl(fd, 2, 0) {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            })
+        };
+        write_free(&root, free);
+        write_command(&dir, true);
+        let supervisor = command.spawn().unwrap();
+        let job = Self {
+            root,
+            dir,
+            runtime,
+            host,
+            supervisor,
+        };
+        job.wait("the supervisor", || job.runtime.join("criu").exists());
+        job
+    }
+
+    fn host(&self) -> MutexGuard<'_, Host> {
+        self.host.lock().unwrap()
+    }
+
+    /// The VRAM that the device has free, in MiB.
+    fn free_vram(&self, mib: u64) {
+        write_free(&self.root, mib);
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.dir.join("log")).unwrap()
+    }
+
+    fn wait(&self, what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}:\n{}",
+                self.log()
+            );
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Set the queue-wide pause as the drain mirrors it.
+    fn pause(&self, mode: Option<&str>) {
+        let path = self.runtime.join("paused");
+        match mode {
+            Some(mode) => fs::write(path, mode).unwrap(),
+            None => fs::remove_file(path).unwrap(),
+        }
+    }
+
+    /// Park the job's GPU state through a pause of the GPU.
+    fn park(&self) {
+        self.pause(Some("--gpu"));
+        self.wait("the GPU state to park", || self.is_parked());
+        self.wait("the job to stop", || self.host().stopped);
+    }
+
+    /// The state is in host memory, and compute says so.
+    fn is_parked(&self) -> bool {
+        self.host().parked && self.marked()
+    }
+
+    fn marked(&self) -> bool {
+        self.dir.join("gpu_parked").exists()
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = self.supervisor.kill();
+        let _ = self.supervisor.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn write_command(dir: &std::path::Path, room: bool) {
+    let memory = if room { "1M" } else { "8191T" };
+    // Replace it whole, since the supervisor may be reading it.
+    let new = dir.join("command.new");
+    fs::write(&new, format!("3600 criu gpu memory={memory}\0train\0")).unwrap();
+    fs::rename(new, dir.join("command")).unwrap();
+}
+
+fn write_free(root: &std::path::Path, mib: u64) {
+    fs::write(root.join("free.new"), format!("{mib}\n")).unwrap();
+    fs::rename(root.join("free.new"), root.join("free")).unwrap();
+}
+
+#[test]
+fn a_job_waits_for_a_pause_to_end_without_writing_all_the_time() {
+    let job = Job::start("parking-quiet");
+    job.park();
+    job.free_vram(50);
+    job.pause(None);
+    let reason = || fs::read_to_string(job.dir.join("gpu_wait")).unwrap_or_default();
+    job.wait("the reason to wait", || reason().contains("VRAM"));
+    job.pause(Some("--gpu"));
+    job.wait("the new reason", || reason() == "GPU paused");
+    let written = || {
+        let file = fs::metadata(job.dir.join("gpu_wait")).unwrap();
+        file.modified().unwrap()
+    };
+    let mut times = vec![written()];
+    for _ in 0..50 {
+        sleep(Duration::from_millis(20));
+        times.push(written());
+    }
+    times.dedup();
+    assert!(
+        times.len() <= 2,
+        "written {} times in a second",
+        times.len()
+    );
+}

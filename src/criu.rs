@@ -486,14 +486,21 @@ pub fn return_gpu(
     interrupted: impl Fn() -> bool,
     report: impl Fn(Option<&str>),
 ) -> Result<bool> {
-    let mut delay = Duration::from_secs(2);
+    const FIRST: Duration = Duration::from_secs(2);
+    let mut delay = FIRST;
+    let mut held = None;
     loop {
         if interrupted() {
             report(None);
             return Ok(false);
         }
+        let hold_now = hold();
+        if hold_now != held {
+            delay = FIRST;
+            held = hold_now;
+        }
         let short = || (!pids.is_empty()).then(|| vram_short(footprint)).flatten();
-        let why = match hold().or_else(short) {
+        let why = match held.clone().or_else(short) {
             Some(why) => why,
             None if pids.is_empty() => {
                 run(true);
@@ -520,7 +527,7 @@ pub fn return_gpu(
         };
         report(Some(&why));
         let until = Instant::now() + delay;
-        while Instant::now() < until && !interrupted() && hold().is_none() {
+        while Instant::now() < until && !interrupted() && hold() == held {
             std::thread::sleep(Duration::from_millis(200));
         }
         delay = (delay * 2).min(Duration::from_secs(30));
