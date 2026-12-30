@@ -121,6 +121,7 @@
               --set COMPUTE_CUDA_HELPER ${cudaHelper} \
               --prefix PATH : ${criu}/bin
           '';
+          meta.license = pkgs.lib.licenses.mit;
         };
         gpu-vm = import ./nix/gpu-vm.nix {
           inherit system nixpkgs binaries;
