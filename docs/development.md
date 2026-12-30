@@ -14,6 +14,14 @@ nix flake check
 The flake check covers every test. Tests on a live host or real GPU are
 optional extras.
 
+GitHub Actions runs all of these on pull requests and pushes to main, as
+`.github/workflows/ci.yaml` describes. One job runs the formatters and
+clippy in `nix develop`. The others build each package, whose build runs
+the cargo tests, and each flake check, with KVM, in jobs of their own.
+They read the lists from the flake, so a new check or package joins CI
+without a change to the workflow. A last job, All checks, passes only when
+every other job did, so it is the one check for main to require.
+
 ## Layout
 
 | Path | Contents |

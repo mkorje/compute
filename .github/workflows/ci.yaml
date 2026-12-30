@@ -1,0 +1,97 @@
+name: Continuous integration
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SYSTEM: x86_64-linux
+jobs:
+  lint:
+    name: Format and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
+      # The development shell pins the toolchain to flake.lock. The flake
+      # checks below cover the cargo tests, but not these.
+      - run: nix develop --command cargo fmt --check
+      - run: nix develop --command bash -c 'nixfmt --check flake.nix nix/*.nix tests/*.nix'
+      - run: nix develop --command cargo clippy --offline --all-targets -- -D warnings
+
+  outputs:
+    name: List checks and packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      checks: ${{ steps.list.outputs.checks }}
+      packages: ${{ steps.list.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
+      - id: list
+        run: |
+          echo "checks=$(nix eval --json ".#checks.$SYSTEM" --apply builtins.attrNames)" >> "$GITHUB_OUTPUT"
+          echo "packages=$(nix eval --json ".#packages.$SYSTEM" --apply builtins.attrNames)" >> "$GITHUB_OUTPUT"
+
+  packages:
+    needs: outputs
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.outputs.outputs.packages) }}
+    name: "${{ matrix.package }}: package"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
+      # The default package's build runs cargo test in the Nix sandbox.
+      - run: nix build --print-build-logs ".#packages.$SYSTEM.$PACKAGE"
+        env:
+          PACKAGE: ${{ matrix.package }}
+
+  checks:
+    needs: outputs
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(needs.outputs.outputs.checks) }}
+    name: "${{ matrix.check }}: check"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The installer gives the runner's user KVM for the virtual machine tests.
+      - uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
+      - run: nix build --print-build-logs ".#checks.$SYSTEM.$CHECK"
+        env:
+          CHECK: ${{ matrix.check }}
+
+  # One check to require on main, which passes only when every job above did.
+  all-checks:
+    name: All checks
+    if: always()
+    needs: [lint, outputs, packages, checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: exit 1
+      - run: echo "Every job passed."
