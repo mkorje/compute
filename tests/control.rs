@@ -272,6 +272,41 @@ if [ "$1" = suspend ]; then echo "$2"; fi
 }
 
 #[test]
+fn a_job_whose_state_stayed_on_the_gpu_resumes_without_more_vram() {
+    use std::os::unix::fs::PermissionsExt;
+    let queue = Queue::new("gpu-held");
+    let smi = queue.0.join("nvidia-smi");
+    fs::write(&smi, "#!/bin/sh\necho 'GPU-test, 100, 8192'\n").unwrap();
+    fs::set_permissions(&smi, fs::Permissions::from_mode(0o700)).unwrap();
+    let (_, dir) = queue.submit(&[
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        "touch started; while ! test -f finish; do sleep 0.1; done",
+    ]);
+    let path = std::env::var("PATH").unwrap();
+    let drain = queue
+        .compute(&["queue-drain"])
+        .env("COMPUTE_CAPACITY", "gpu=1\nvramReserve=0")
+        .env("PATH", format!("{}:{path}", queue.0.display()))
+        .spawn()
+        .unwrap();
+    wait_for("the job", || started(&dir));
+    // More than any host could take, or than the device has free.
+    fs::write(dir.join("vram_bytes"), (1u64 << 60).to_string()).unwrap();
+    queue.run(&["pause", "--gpu"]);
+    wait_for("GPU pause", || {
+        read(&dir.join("log")).contains("suspended in memory")
+    });
+    assert!(dir.join("gpu_held").exists());
+    finish(&dir);
+    queue.run(&["resume"]);
+    exits(drain);
+    assert_eq!(read(&dir.join("result")), "completed");
+}
+
+#[test]
 fn management() {
     let q = Queue::new("manage");
     let (a, da) = q.submit(&[

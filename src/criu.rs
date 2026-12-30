@@ -470,12 +470,13 @@ fn vram_short(footprint: u64) -> Option<String> {
     })
 }
 
-/// Return parked GPU state to the device once there is VRAM for FOOTPRINT
-/// bytes, retrying a driver that runs out of memory with backoff. RUN
-/// continues or stops the job's CPU threads, which stay stopped while the
-/// job waits. HOLD names a reason to keep waiting, such as a new pause.
-/// REPORT records why the job waits. Returns false without restoring if
-/// INTERRUPTED says to give up.
+/// Return the parked GPU state of PIDS to the device once there is VRAM for
+/// FOOTPRINT bytes, retrying a driver that runs out of memory with backoff.
+/// Without PIDS, the state never left the device and needs no more room
+/// there. RUN continues or stops the job's CPU threads, which stay stopped
+/// while the job waits. HOLD names a reason to keep waiting, such as a new
+/// pause. REPORT records why the job waits. Returns false without restoring
+/// if INTERRUPTED says to give up.
 pub fn return_gpu(
     pids: &[u32],
     helper: Helper,
@@ -491,7 +492,8 @@ pub fn return_gpu(
             report(None);
             return Ok(false);
         }
-        let why = match hold().or_else(|| vram_short(footprint)) {
+        let short = || (!pids.is_empty()).then(|| vram_short(footprint)).flatten();
+        let why = match hold().or_else(short) {
             Some(why) => why,
             None if pids.is_empty() => {
                 run(true);
