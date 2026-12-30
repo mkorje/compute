@@ -2244,7 +2244,7 @@ fn pause_running(
             };
             let _ = supervise::signal_all(signal);
         },
-        || (paused(root) || dir.join("paused").exists()).then(|| "paused".to_owned()),
+        || pause_wanted(root, dir).then(|| "paused".to_owned()),
         || dir.join("cancel").exists() || crate::shutdown::stopping(),
         |why| crate::criu::report_wait(dir, why),
     );
