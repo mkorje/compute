@@ -160,6 +160,16 @@ in
           jobs run only on mains power. Null ignores the battery.
         '';
       };
+      maxCpuWatts = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = ''
+          Limit each CPU package to this power while jobs run and no other
+          work needs the CPU, through the kernel's powercap interface. A
+          small root service sets it and restores the machine's own limits
+          afterwards. Null leaves them alone.
+        '';
+      };
       reserveCpuPercent = mkOption {
         type = types.ints.between 0 100;
         default = 10;
@@ -367,6 +377,10 @@ in
       {
         assertion = policy.minBatteryPercent == null || policy.enable;
         message = "worker.automatic.minBatteryPercent requires worker.automatic.enable.";
+      }
+      {
+        assertion = policy.maxCpuWatts == null || policy.enable;
+        message = "worker.automatic.maxCpuWatts requires worker.automatic.enable.";
       }
       {
         assertion = !cfg.worker.returnToSleep.enable || hasQueue;
@@ -761,7 +775,7 @@ in
           serviceConfig = {
             User = queueUser;
             RuntimeDirectory = "compute-pressure";
-            RuntimeDirectoryMode = "0700";
+            RuntimeDirectoryMode = if policy.maxCpuWatts != null then "0750" else "0700";
             # Worker services bind this directory, so it must outlive restarts.
             RuntimeDirectoryPreserve = true;
             # Jobs run as the same user, but without this group.
@@ -779,6 +793,39 @@ in
             ];
             ProtectSystem = "strict";
             ProtectHome = true;
+          }
+          # The power limit reads the monitor's state through this group.
+          // lib.optionalAttrs (policy.maxCpuWatts != null) { Group = "compute-energy"; };
+        };
+      }
+      // lib.optionalAttrs (policy.enable && policy.maxCpuWatts != null) {
+        # Only root may write the kernel's limits, so this stays apart from
+        # the monitor. It fails for good if the CPU has none to set.
+        compute-power-limit = {
+          description = "Limit CPU power while compute jobs run";
+          wantedBy = [ "multi-user.target" ];
+          after = [
+            "compute-pressure.service"
+            "systemd-modules-load.service"
+          ];
+          environment.COMPUTE_BUSY = toString policy.busy;
+          serviceConfig = {
+            Group = "compute-energy";
+            RuntimeDirectory = "compute-power-limit";
+            RuntimeDirectoryMode = "0700";
+            # It records the machine's own limits, also if a restore fails.
+            RuntimeDirectoryPreserve = true;
+            ExecStart = "${lib.getExe' cfg.package "compute"} limit-power ${toString policy.maxCpuWatts}";
+            ExecStopPost = "${lib.getExe' cfg.package "compute"} limit-power restore";
+            # Root owns the files below /sys, so it needs no capabilities.
+            CapabilityBoundingSet = "";
+            NoNewPrivileges = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            ProtectProc = "invisible";
+            PrivateDevices = true;
+            PrivateNetwork = true;
+            PrivateTmp = true;
           };
         };
       }

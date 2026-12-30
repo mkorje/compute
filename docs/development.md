@@ -74,6 +74,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/pressure.rs`, `src/pressure/gpu.rs` | The resource monitor |
 | `src/energy.rs` | The energy that a job uses |
 | `src/hours.rs`, `src/battery.rs` | The hours in which a worker runs jobs, and the battery charge it needs |
+| `src/powercap.rs` | The CPU power limit while jobs run |
 | `src/wake.rs`, `src/power.rs` | Waking workers and returning them to sleep |
 | `src/reboot.rs` | Rebooting a worker for an update once its jobs allow it |
 | `extensions/` | Programs for one kind of job, which only use what every job can |
@@ -135,7 +136,7 @@ NixOS virtual machines with KVM. Run one alone with
 | `pressure` | A worker beside other work: load inside compute, a desktop and a system service together, a cgroup that appears at runtime, and CPU, I/O and memory pressure at once |
 | `ssh` | A client and two workers, one of them also the scheduler, over real OpenSSH and rsync: staging, shared and offered inputs, results fetched from the local worker, unchanged inputs in results and the space they save, the space kept for an upload, inputs that the scheduler dropped, snapshots, arrays, dependencies, placement, jobs sized from earlier runs or kept alone, draining, lost connections, a full disk, events, checkpoint errors, key restrictions and a signed Nix package |
 | `power` | Returning a worker that compute woke to power-off or suspension, with a job, a login, an inhibitor, a desktop session's hints and an RTC alarm |
-| `limits` | Limits on when a worker runs jobs: its hours, by a clock that the test sets, and its battery, from files that stand in for the kernel's |
+| `limits` | Limits on when a worker runs jobs: its hours, by a clock that the test sets, and its battery, from files that stand in for the kernel's. The CPU power limit, with such files too |
 | `local` | The Python tests as an ordinary user, with a queue that takes the reflink backend and the pinned nixpkgs offline |
 | `update` | Reboots for updates after an upgrade that a stand-in runs: one that needs no reboot, a job that is waited for, others that go on or start after the boot, a reboot called off, a manual pause and a deadline |
 | `notify` | Desktop notifications from the Home Manager module's service, shown by mako under a headless compositor, also for jobs that finished after a logout |

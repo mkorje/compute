@@ -53,6 +53,10 @@ let
         }
       ];
     }).config.systemd;
+  limited =
+    (host.extendModules {
+      modules = [ { services.compute.worker.automatic.maxCpuWatts = 45; } ];
+    }).config.systemd.services;
 in
 assert services.compute-queue.serviceConfig.User == "tester";
 assert services.compute-queue.serviceConfig.PrivateDevices;
@@ -75,6 +79,14 @@ assert !(services.compute-queue.serviceConfig ? SupplementaryGroups);
 assert host.config.users.groups.compute-energy.members == [ ];
 # Only a worker that asks for it minds its battery.
 assert !(services.compute-pressure.environment ? COMPUTE_MIN_BATTERY);
+# Nothing touches the CPU's power limits unless asked to. The service that
+# does can look into the monitor's directory, and no user's group can.
+assert !(services ? compute-power-limit);
+assert services.compute-pressure.serviceConfig.RuntimeDirectoryMode == "0700";
+assert limited.compute-pressure.serviceConfig.RuntimeDirectoryMode == "0750";
+assert limited.compute-pressure.serviceConfig.Group == "compute-energy";
+assert limited.compute-power-limit.serviceConfig.Group == "compute-energy";
+assert limited.compute-power-limit.serviceConfig.CapabilityBoundingSet == "";
 # Returning to sleep, and its polkit rule, are opt-in.
 assert !(services ? compute-return) && !host.config.security.polkit.enable;
 # A worker reboots for an update only if asked to, after an automatic upgrade.

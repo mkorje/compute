@@ -68,8 +68,15 @@ cannot checkpoint a process under one.
 Linux lets only root read the processors' energy counters, since quick
 readings can reveal what other programs compute. For the [energy
 figures](workers.md#energy) the module lets the group `compute-energy` read
-them, which only the monitor's service has. Jobs run as the same user, but not
-in that group. They can only see the monitor's averages over about a second.
+them, which by default only the monitor's service has. Jobs run as the same
+user, but not in that group. They can only see the monitor's averages over
+about a second.
+
+Only root may change the processors' power limits, so the [CPU power
+limit](workers.md#cpu-power) has a root service of its own, without
+capabilities or access to the network. It is also in that group, which then
+lets it read the monitor's state. That state belongs to the user that runs
+jobs, so it only decides when the configured limit applies.
 
 ## CRIU and capabilities
 

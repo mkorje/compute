@@ -207,7 +207,8 @@ pub fn off_duty() -> bool {
     })
 }
 
-fn memory_only(reason: &str) -> bool {
+/// Whether a pause for REASON frees memory and leaves other jobs running.
+pub fn memory_only(reason: &str) -> bool {
     matches!(reason, "memory-reserve" | "memory-pressure")
 }
 

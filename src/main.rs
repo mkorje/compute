@@ -25,6 +25,7 @@ mod offer;
 mod pace;
 mod params;
 mod power;
+mod powercap;
 mod pressure;
 mod program;
 mod queue;
@@ -171,6 +172,10 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     if first == "monitor-pressure" {
         pressure::monitor()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "limit-power" {
+        powercap::command(&word(&mut args)?)?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-reclaim" || first == "scheduler-reclaim" {

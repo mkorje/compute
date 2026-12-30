@@ -13,6 +13,12 @@ let
         time.sleep(0.2)
   '';
   count = "${lib.getExe pkgs.python3} ${counter}";
+  game = pkgs.writeText "game.py" ''
+    import time
+    with open("/proc/self/comm", "w") as comm:
+        comm.write("test-game")
+    time.sleep(3600)
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "compute-limits";
@@ -20,7 +26,10 @@ pkgs.testers.runNixOSTest {
     imports = [ module ];
     time.timeZone = "Europe/Berlin";
     virtualisation = {
-      additionalPaths = [ counter ];
+      additionalPaths = [
+        counter
+        game
+      ];
       cores = 4;
       memorySize = 2048;
     };
@@ -33,6 +42,8 @@ pkgs.testers.runNixOSTest {
           "Sat,Sun 00:00-24:00"
         ];
         minBatteryPercent = 40;
+        maxCpuWatts = 45;
+        gpuProcesses = [ "test-game" ];
         # Only the limits under test should pause jobs.
         cpu = null;
         io = null;
@@ -41,7 +52,22 @@ pkgs.testers.runNixOSTest {
         cooldown = 1;
       };
     };
-    # The guest has no battery, so the test writes what the kernel would say.
+    # The guest's CPU has no limits to set, so files stand in for the kernel's.
+    systemd.tmpfiles.rules = [
+      "d /run/powercap/intel-rapl:0 0755 root root -"
+      "f /run/powercap/intel-rapl:0/name 0644 root root - package-0"
+      "f /run/powercap/intel-rapl:0/enabled 0644 root root - 1"
+      "f /run/powercap/intel-rapl:0/constraint_0_name 0644 root root - long_term"
+      "f /run/powercap/intel-rapl:0/constraint_0_power_limit_uw 0644 root root - 65000000"
+      "f /run/powercap/intel-rapl:0/constraint_1_name 0644 root root - short_term"
+      "f /run/powercap/intel-rapl:0/constraint_1_power_limit_uw 0644 root root - 100000000"
+    ];
+    systemd.services.compute-power-limit = {
+      after = [ "systemd-tmpfiles-setup.service" ];
+      environment.COMPUTE_POWERCAP = "/run/powercap";
+      serviceConfig.ReadWritePaths = [ "/run/powercap" ];
+    };
+    # The guest has no battery either.
     systemd.services.compute-pressure.environment.COMPUTE_POWER_SUPPLY = "/run/power-supply";
   };
 
@@ -198,5 +224,69 @@ pkgs.testers.runNixOSTest {
         for job in [held, saved]:
             machine.succeed(f"touch {queue}/{job}/work/finish")
             machine.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=60)
+
+    with subtest("the CPU's power is limited only while jobs use it"):
+        zone = "/run/powercap/intel-rapl:0"
+        long, short = (f"{zone}/constraint_{n}_power_limit_uw" for n in (0, 1))
+
+
+        def limits(*watts):
+            for file, limit in zip((long, short), watts):
+                machine.wait_until_succeeds(f"grep -qx {limit}000000 {file}", timeout=30)
+
+
+        def journal(text):
+            machine.wait_until_succeeds(
+                f"journalctl -u compute-power-limit.service | grep -qF '{text}'", timeout=30
+            )
+
+
+        def spin():
+            job = compute("submit --cpus 1 --memory 64M --no-checkpoint -- sh -c 'while :; do :; done'")
+            machine.wait_until_succeeds(f"test -e {queue}/{job}/started", timeout=30)
+            return job
+
+
+        machine.wait_for_unit("compute-power-limit.service")
+        machine.fail("runuser -u nobody -- cat /run/compute-pressure/state")
+        compute("mode default")
+        limits(65, 100)
+        job = spin()
+        limits(45, 45)
+        # A foreground program gets the machine's own limits back, while the
+        # job goes on with less CPU time.
+        machine.succeed("systemd-run --unit=game ${lib.getExe pkgs.python3} ${game}")
+        limits(65, 100)
+        journal("Lifted the limit, since the monitor holds jobs back")
+        monitored("action=park ")
+        compute("mode unlimited")
+        limits(45, 45)
+        compute("mode default")
+        limits(65, 100)
+        machine.succeed("systemctl stop game.service")
+        limits(45, 45)
+        # What another program sets stays if it is lower.
+        machine.succeed(f"echo 30000000 > {long}", f"echo 80000000 > {short}")
+        limits(30, 45)
+        compute(f"cancel {job}")
+        limits(30, 80)
+        journal("Lifted the limit, since no job runs")
+        machine.succeed(f"echo 65000000 > {long}")
+        job = spin()
+        limits(45, 45)
+        machine.succeed("systemctl kill -s KILL compute-power-limit.service")
+        limits(65, 80)
+        compute(f"status {job}")
+        machine.succeed("systemctl reset-failed compute-power-limit.service")
+        machine.succeed("systemctl start compute-power-limit.service")
+        limits(45, 45)
+        machine.succeed("systemctl stop compute-power-limit.service")
+        limits(65, 80)
+        compute(f"cancel {job}")
+
+    with subtest("a CPU without power limits to set is reported"):
+        machine.succeed(f"rm {long} {short}", "systemctl start compute-power-limit.service")
+        machine.wait_until_succeeds("systemctl is-failed compute-power-limit.service", timeout=60)
+        journal("has no CPU package whose power Linux can limit")
   '';
 }

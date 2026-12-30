@@ -208,6 +208,7 @@ under shared memory limits. The monitor adds:
 | `reserveCpuPercent` | 10 | Share of cores that further jobs leave free |
 | `maxCpuTempC` | null | CPU temperature that checkpoints and pauses every job |
 | `minBatteryPercent` | null | Battery charge below which every job pauses until [mains power](#battery-power) is back |
+| `maxCpuWatts` | null | [Power limit](#cpu-power) for each CPU package while jobs run |
 | `gpu.enable` | `worker.gpu.enable` | GPU telemetry and parking |
 | `gpu.externalPercent`, `gpu.videoPercent` | 30, 30 | Other processes' GPU use that parks GPU jobs |
 | `gpu.reserveMiB` | A tenth of VRAM, 512 MiB to 2 GiB | VRAM kept free |
@@ -390,6 +391,42 @@ that charge. The scheduler cannot tell whether a sleeping laptop is plugged
 in. While a job with `--wake` waits for a worker, it can wake one on its
 battery every five minutes, and one that holds unfinished jobs then stays
 awake. Leave out the laptop's `wake` target if it may sleep unplugged.
+
+### CPU power
+
+Quiet mode limits the CPU time of jobs, so fewer cores work, but each can still
+run at its highest clock. A power limit makes the whole CPU run slower
+instead, which usually takes less energy for the same work and keeps the fans
+down with every core in use:
+
+```nix
+services.compute.worker.automatic.maxCpuWatts = 45;
+```
+
+The hardware enforces it for each CPU package, and also over short bursts if
+the firmware limits those at all. It cannot tell jobs from other programs, so
+it holds only while jobs use the CPU and nothing else needs it. When the
+monitor throttles jobs or parks them, such as for a program that uses the GPU,
+other work gets the machine's own limits back within seconds, and keeps them
+until shortly after the monitor's `cooldown`. Jobs then draw what their CPU
+time allows. Lighter use, below `busy`, does run under the limit. The two
+combine: in quiet mode jobs get a quarter of their CPU time and the limit.
+Unlimited mode ignores other work, so there the limit holds whenever jobs run.
+
+The root service `compute-power-limit` sets the limit through
+`/sys/class/powercap` and restores the machine's own once jobs stop or it
+does. It never raises a limit. If the firmware or another program changes one
+meanwhile, that becomes the machine's own, and compute keeps to the lower of
+the two. A program that manages the same limits, such as thermald, can in turn
+take compute's for the machine's own and restore that later, so do not
+combine them.
+
+This needs an Intel CPU whose limits are on and open to change. A package whose
+firmware locked them or turned them off is left alone, since turning them on
+and off again could also turn off others that protect the machine. Linux only
+reads the energy use of AMD CPUs this way and cannot limit it. If there is
+nothing to set, or the service fails otherwise, its journal says why, and jobs
+run without a limit until it starts again.
 
 ### Yielding the GPU
 

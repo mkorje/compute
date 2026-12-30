@@ -367,7 +367,17 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   with `worker.automatic.minBatteryPercent`. The `limits` VM test simulates
   the kernel's power supplies. No real laptop has run it yet.
 - [x] Monitor CPU and GPU temperature and pause at configured thresholds.
-- [ ] Add hardware CPU power limits. The current quiet profile limits CPU time.
+- [x] Add hardware CPU power limits with `worker.automatic.maxCpuWatts`, beside
+  the quiet profile, which limits CPU time. They hold only while jobs use the
+  CPU and nothing else needs it. The `limits` VM test simulates the kernel's
+  powercap files.
+- [ ] Try the CPU power limit on a real Intel CPU: whether the firmware leaves
+  it open, whether the CPU stays below it under full load, how the kernel
+  rounds it, whether the machine's own limits are back after a sleep that began
+  under it, how much power and time a job then takes, and whether other work
+  near `busy` crosses it only because of the limit. A package whose limits are
+  off is left alone. Linux offers no such limit for AMD CPUs through powercap,
+  so look for another interface there.
 - [x] Send a Wake-on-LAN packet through a configured relay.
 - [x] Integrate automatic wake with submission.
 - [x] Verify a real wake cycle. Jobs submitted with `--wake` woke a desktop

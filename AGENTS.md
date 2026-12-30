@@ -516,6 +516,14 @@ All client jobs go through one scheduler.
   too weak for jobs, so it has to last a while first. Batteries of peripherals
   never count. Waits for hours or for mains power can last a day, so
   pressure::off_duty keeps both out of time limits.
+- src/powercap.rs limits the CPU's power while jobs run. Only root can, so
+  a service of its own does, without capabilities, and trusts the monitor's
+  state for nothing but when to apply it. A limit slows foreground work as
+  much as jobs, so it makes way whenever the monitor does. It records the
+  originals before each change and restores only values that are still its
+  own, since firmware and other programs set the same files. The kernel saves
+  the limits as a sleep begins and writes them again just after it, so look
+  after a lifted one for a while.
 - src/power.rs returns a worker that compute woke to the state it left. A
   systemd-sleep hook and a shutdown unit record that state as root in
   /var/lib/compute-power, with suspend-then-hibernate's phase. src/wake.rs
