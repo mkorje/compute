@@ -260,6 +260,18 @@ pkgs.testers.runNixOSTest {
             t.assertEqual(alice(f"cat sample{index}/index").strip(), str(index))
             t.assertIn("data", alice(f"compute logs {element}"))
 
+    with subtest("a sweep runs its command once for each combination"):
+        jobs = alice(
+            "compute sweep --param n=1,2 --param 'word=a b,c' --input project --no-checkpoint"
+            " -- sh -c 'cat input; echo \"$@\"' sh {n} {word}"
+        ).splitlines()
+        alice(f"timeout 150 compute wait {' '.join(jobs)}")
+        swept = [json.loads(alice(f"compute inspect --json {job}"))["description"] for job in jobs]
+        t.assertEqual(swept, ["n=1 word=a b", "n=1 word=c", "n=2 word=a b", "n=2 word=c"])
+        for job, words in zip(jobs, ["1 a b", "1 c", "2 a b", "2 c"], strict=True):
+            t.assertEqual(alice(f"compute logs {job}"), f"data\n{words}\n")
+            alice(f"compute clean {job}")
+
     with subtest("a client hears of finished jobs, also of those it missed"):
         # Notes each event, and keeps the last record.
         handler = 'read -r json; echo "$json" > record; echo "$COMPUTE_EVENT $COMPUTE_EVENT_NOTIFY $COMPUTE_EVENT_TITLE" >> heard'

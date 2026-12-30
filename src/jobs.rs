@@ -15,6 +15,8 @@ pub struct Metadata {
     pub after: Vec<(bool, String)>,
     pub dependencies: Vec<String>,
     pub array: Option<(u32, u32)>,
+    /// The parameters of a sweep that the scheduler has yet to expand.
+    pub params: Vec<String>,
     pub index: Option<u32>,
     pub group: String,
     pub count: u32,
@@ -66,6 +68,7 @@ impl Metadata {
                 self.after.push((key == "after-all", val.into()))
             }
             "array" if self.array.is_none() => self.array = Some(crate::batch::range(val)?),
+            "param" => self.params.push(val.into()),
             "name" => self.name = val.into(),
             "description" => self.description = val.into(),
             "time-limit" => self.limit = seconds(val)?,
@@ -91,6 +94,9 @@ impl Metadata {
         for (all, name) in &self.after {
             let key = if *all { "after-all" } else { "after" };
             out.push_str(&format!(" {key}={}", hex(name)));
+        }
+        for param in &self.params {
+            out.push_str(&format!(" param={}", hex(param)));
         }
         if !self.dependencies.is_empty() {
             out.push_str(&format!(" depends={}", self.dependencies.join(",")));
@@ -146,7 +152,7 @@ impl Metadata {
         }
         if matches!(
             key,
-            "after" | "after-all" | "name" | "description" | "priority"
+            "after" | "after-all" | "param" | "name" | "description" | "priority"
         ) {
             self.set(key, &unhex(val)?)
         } else {

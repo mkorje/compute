@@ -50,6 +50,8 @@ All client jobs go through one scheduler.
   removing results. A journal protects against dispatching a partial
   batch. The needs marker pins prerequisite results until the scheduler
   accepts them. Array elements are ordinary independent jobs afterwards.
+  src/params.rs turns a sweep's parameters into each element's command and
+  description there, so that workers need to know nothing of them.
 - src/scheduler.rs handles durable dispatch. The scheduler owns
   /var/lib/compute-scheduler, the only directory that its sandboxed
   compute-dispatch.service can write. Workers on the same host also use

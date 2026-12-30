@@ -1,6 +1,9 @@
 //! Expand a submission once on the scheduler. Each element subsequently
 //! follows the ordinary placement, delivery, recovery and retention paths.
-use crate::{queue, scheduler};
+use crate::{
+    params::{self, Sweep},
+    queue, scheduler,
+};
 use std::{
     fs::{self, File},
     path::Path,
@@ -12,7 +15,7 @@ pub fn range(value: &str) -> Result<(u32, u32)> {
     let (lo, hi) = value.split_once('-').ok_or("expected --array FIRST-LAST")?;
     let lo = lo.parse::<u32>()?;
     let hi = hi.parse::<u32>()?;
-    if hi < lo || hi - lo >= 10_000 {
+    if hi < lo || hi - lo >= params::JOBS {
         return Err("an array needs 1 to 10000 ascending indices".into());
     }
     Ok((lo, hi))
@@ -61,7 +64,13 @@ pub fn submit(
     let _guard = lock(&root)?;
     let mut job = queue::decode(data)?;
     let array = job.meta.array.take();
-    let count = array.map_or(1, |(lo, hi)| hi - lo + 1);
+    let sweep = Sweep::parse(&std::mem::take(&mut job.meta.params))?;
+    let (first, count) = match (array, &sweep) {
+        (Some(_), Some(_)) => return Err("a submission is either an array or a sweep".into()),
+        (Some((lo, hi)), None) => (Some(lo), hi - lo + 1),
+        (None, Some(sweep)) => (Some(0), sweep.count),
+        (None, None) => (None, 1),
+    };
     if !job.meta.dependencies.is_empty() {
         return Err("expected unresolved dependencies".into());
     }
@@ -80,7 +89,7 @@ pub fn submit(
         }
     }
     // A manual retry retains the element's index, but doesn't join its old array.
-    job.meta.group = if array.is_some() {
+    job.meta.group = if first.is_some() {
         ids[0].clone()
     } else {
         String::new()
@@ -88,10 +97,19 @@ pub fn submit(
     job.meta.count = count;
     let list = ids.join("\n");
     queue::publish(&root, JOURNAL, list.as_bytes())?;
+    let command = job.args.clone();
+    let description = job.meta.description.clone();
     let mut stage = || -> Result<()> {
         for (offset, id) in ids.iter().enumerate() {
-            if let Some((first, _)) = array {
+            if let Some(first) = first {
                 job.meta.index = Some(first + offset as u32);
+            }
+            if let Some(sweep) = &sweep {
+                job.args = sweep.command(&command, offset as u32)?;
+                job.meta.description = sweep.describe(offset as u32);
+                if !description.is_empty() {
+                    job.meta.description += &format!(" ({description})");
+                }
             }
             let token = if offset > 0 && input.is_some() {
                 Some(scheduler::clone_input(&root.join(&ids[0]))?)

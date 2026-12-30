@@ -89,6 +89,32 @@ Examples:
   compute submit --array 1-50 --name sweep --input . -- ./run",
     },
     Page {
+        name: "sweep",
+        group: Group::Jobs,
+        summary: "Submit a command once per combination of parameters",
+        usage: "\
+compute sweep [OPTIONS] --param NAME=VALUES... -- COMMAND [ARG...]",
+        details: "\
+Submit an array with one job for every combination of the parameters' values,
+and print each job's ID. The last parameter changes first. The description
+of each job lists its values, so status and inspect show them.
+
+  --param NAME=VALUES    The values of one parameter (repeatable)
+
+VALUES are separated by commas. FIRST-LAST stands for every whole number from
+FIRST to LAST, and 01-10 keeps the leading zero.
+
+Each {NAME} in COMMAND and its arguments becomes the parameter's value. If
+there is none, the parameters follow the arguments as --NAME=VALUE.
+
+A sweep has at most 10000 jobs. It takes the options of compute submit apart
+from --array, and applies them to every job.
+
+Examples:
+  compute sweep --param n=1,2,3 --param seed=1-100 -- ./simulation
+  compute sweep --param rate=0.1,0.01 --input . -- env RATE={rate} ./train",
+    },
+    Page {
         name: "status",
         group: Group::Jobs,
         summary: "List jobs, or explain one job's state",

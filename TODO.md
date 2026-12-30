@@ -669,7 +669,9 @@ Keep special cases in small extensions where possible.
 
 - [ ] FFmpeg segmentation, recovery from the last complete segment, distributed encoding when appropriate, concatenation and validation.
 - [ ] Discover native model checkpoints, resume training and report metrics with GPU memory admission.
-- [ ] Generate 300 independent jobs with `compute sweep --param n=1,2,3 --param seed=1-100 -- ./simulation`.
+- [x] Generate 300 independent jobs with `compute sweep --param n=1,2,3 --param seed=1-100 -- ./simulation`.
+  The scheduler expands it like an array, so older workers run its jobs
+  too, and each job's description lists its parameters.
 
 ## Automatic worker storage and workspace isolation
 

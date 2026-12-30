@@ -51,6 +51,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/nix.rs`, `src/roots.rs` | Nix environments and garbage collector roots |
 | `src/offer.rs` | Inputs and results handed between a client and the worker on its host |
 | `src/scheduler.rs`, `src/select.rs`, `src/batch.rs` | Dispatch, placement, arrays and dependencies |
+| `src/params.rs` | The parameters of `compute sweep` |
 | `src/counts.rs` | How many jobs are at which stage, for a status bar |
 | `src/history.rs` | What earlier runs of a command used |
 | `src/sweep.rs` | What runs of commands that differ only in numbers tell about another |

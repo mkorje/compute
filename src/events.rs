@@ -131,9 +131,35 @@ fn line(s: &str) -> String {
 
 /// What to call JOB: its name, or else the start of its command.
 fn label(job: &Submission) -> String {
+    label_with(job, &job.args)
+}
+
+/// What to call JOB's array. The commands of a sweep differ, so without a name
+/// it goes by the words that they share.
+fn array_label(root: &Path, job: &Submission) -> Result<String> {
+    let mut shared: Vec<_> = job.args.iter().map(Some).collect();
+    if job.meta.name.is_empty() {
+        for id in elements(job)? {
+            let Ok(other) = submission(&root.join(id)) else {
+                continue;
+            };
+            for (word, theirs) in shared.iter_mut().zip(&other.args) {
+                *word = word.filter(|word| *word == theirs);
+            }
+        }
+    }
+    let shared: Vec<_> = shared.into_iter().flatten().cloned().collect();
+    Ok(match label_with(job, &shared) {
+        label if label.is_empty() => "a sweep".into(),
+        label => label,
+    })
+}
+
+/// What to call JOB if its command is ARGS.
+fn label_with(job: &Submission, args: &[OsString]) -> String {
     const LONGEST: usize = 48;
     let mut label = if job.meta.name.is_empty() {
-        let words: Vec<_> = job.args.iter().map(|arg| arg.to_string_lossy()).collect();
+        let words: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
         words.join(" ")
     } else {
         job.meta.name.clone()
@@ -459,7 +485,7 @@ fn array(root: &Path, last: &str, job: &Submission) -> Result<()> {
     Event {
         kind: "array-finished",
         notify: job.meta.notify && cancelled < count,
-        title: format!("{} {title}", label(job)),
+        title: format!("{} {title}", array_label(root, job)?),
         text: text.join(", "),
         fields: vec![
             ("array", group.clone()),
@@ -889,7 +915,7 @@ mod tests {
     fn job(root: &Path, n: u32, result: &str, flags: &[&str], count: u32) {
         let args = flags.iter().chain(&["--no-checkpoint", "--", "./run", "x"]);
         let args: Vec<_> = args.map(OsString::from).collect();
-        let mut job = queue::submit(&args).unwrap().job;
+        let mut job = queue::submit("submit", &args).unwrap().job;
         if count > 0 {
             job.meta.group = id(1);
             job.meta.count = count;
@@ -977,6 +1003,28 @@ mod tests {
         let text = "1 completed, 1 failed, 1 cancelled, 1 already removed";
         assert_eq!(field(&events[4], "text"), format!("{text}, {}", id(1)));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_sweep_without_a_name_goes_by_what_its_commands_share() {
+        let title = |commands: [&str; 2]| {
+            let root = scratch("unnamed-sweep");
+            for (n, command) in (1..).zip(commands) {
+                job(&root, n, "completed", &[], 2);
+                let dir = root.join(id(n));
+                let mut job = submission(&dir).unwrap();
+                job.args = command.split(' ').map(OsString::from).collect();
+                fs::write(dir.join("command"), job.encode()).unwrap();
+                finished(&root, &id(n)).unwrap();
+            }
+            let title = titles(&root).pop().unwrap().0;
+            fs::remove_dir_all(root).unwrap();
+            title
+        };
+        let commands = ["./run x --n=1 1 2", "./run x --n=2 2 1"];
+        assert_eq!(title(commands), "./run x completed");
+        assert_eq!(title(["./run x", "./run x"]), "./run x completed");
+        assert_eq!(title(["./run-1", "./run-2"]), "a sweep completed");
     }
 
     #[test]

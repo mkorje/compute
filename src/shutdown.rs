@@ -185,7 +185,7 @@ mod tests {
         let task = job.join("compute/jobs/task");
         fs::create_dir_all(&task).unwrap();
         let args = ["--", "true"].map(std::ffi::OsString::from);
-        let submission = crate::queue::submit(&args).unwrap().job;
+        let submission = crate::queue::submit("submit", &args).unwrap().job;
         fs::write(job.join("command"), submission.encode()).unwrap();
         symlink(&task, job.join("images")).unwrap();
         // Its coordinator has yet to write the port.

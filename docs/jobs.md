@@ -336,6 +336,34 @@ transfers to workers happen per element. Inspect reports `array_index`
 and `array_id`, the ID of the first element. Retrying one element keeps
 its index and creates an independent job.
 
+### Sweeps
+
+```sh
+compute sweep --param n=1,2,3 --param seed=1-100 -- ./simulation
+compute sweep --param rate=0.1,0.01 --input . -- env RATE={rate} ./train
+```
+
+`compute sweep` submits an array with one job for every combination of the
+parameters' values, so the first example starts 300 jobs. Their IDs are
+printed in order, with the last parameter changing first.
+
+Values are separated by commas. `1-100` stands for every whole number from 1
+to 100, and `01-10` keeps the leading zero. A value can therefore not hold a
+comma, and one such as `1-2` always means a range.
+
+Each `{name}` in the command and its arguments becomes the value of the
+parameter with that name. A command that names one must name them all, and
+other braces stay as they are. If it names none, the parameters follow its
+arguments, as in `./simulation --n=1 --seed=1`.
+
+The description of each job lists its values, such as `n=1 seed=4`, before
+any that `--description` gives. `compute status` and `compute inspect` show
+it. All else works as for `--array`, which a sweep takes the place of: the
+other options of `compute submit` apply to every job, the scheduler stores
+all jobs or none, `array_index` counts them from 0 and `--after-all` waits
+for the whole sweep. A sweep needs a scheduler that knows it, but works with
+older workers.
+
 ## Dependencies
 
 ```sh

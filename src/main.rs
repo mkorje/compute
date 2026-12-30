@@ -18,6 +18,7 @@ mod keeper;
 mod landlock;
 mod nix;
 mod offer;
+mod params;
 mod power;
 mod pressure;
 mod queue;

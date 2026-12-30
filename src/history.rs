@@ -310,7 +310,7 @@ mod tests {
 
     fn submission(args: &[&str]) -> Submission {
         let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
-        queue::submit(&args).unwrap().job
+        queue::submit("submit", &args).unwrap().job
     }
 
     // A scheduler's directory, removed after the test.

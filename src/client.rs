@@ -114,8 +114,8 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     if action == "fetch" {
         return fetch(&args[1..], remote);
     }
-    if action == "submit" {
-        return submit(&args[1..], remote);
+    if matches!(action, "submit" | "sweep") {
+        return submit(action, &args[1..], remote);
     }
     // Worker-wide controls can name one worker instead of the whole fleet.
     let mut worker = None;
@@ -277,7 +277,7 @@ fn fetch(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-fn submit(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error>> {
+fn submit(action: &str, args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error>> {
     let queue::Options {
         mut job,
         input,
@@ -286,12 +286,12 @@ fn submit(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Err
         wake,
         release,
         fork,
-    } = queue::submit(args)?;
+    } = queue::submit(action, args)?;
     let target = host
         .as_deref()
         .unwrap_or("auto".as_ref())
         .to_str()
-        .ok_or_else(|| usage("submit"))?;
+        .ok_or_else(|| usage(action))?;
     validate_name(target)?;
     if target.starts_with('-') {
         return Err("invalid worker".into());

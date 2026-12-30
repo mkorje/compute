@@ -235,6 +235,7 @@ pub fn decode(data: &[u8]) -> Result<Submission> {
                         | "after-all"
                         | "depends"
                         | "array"
+                        | "param"
                         | "index"
                         | "group"
                         | "count"
@@ -285,7 +286,10 @@ pub struct Options {
     pub fork: Option<String>,
 }
 
-pub fn submit(args: &[OsString]) -> Result<Options> {
+/// The job that the arguments of `compute VERB` ask for, where VERB is submit
+/// or sweep.
+pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
+    let sweep = verb == "sweep";
     let mut args = args.iter();
     let mut job = Submission {
         interval: 3600,
@@ -301,24 +305,25 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
     let mut host = None;
     let mut release = false;
     let mut fork = None;
-    let usage = crate::help::usage;
+    let usage = || crate::help::usage(verb);
     loop {
         let flag = args
             .next()
-            .ok_or_else(|| format!("missing -- before the command\n{}", usage("submit")))?
+            .ok_or_else(|| format!("missing -- before the command\n{}", usage()))?
             .to_str()
-            .ok_or_else(|| usage("submit"))?;
+            .ok_or_else(usage)?;
         let mut value = || {
             args.next()
-                .ok_or_else(|| format!("{flag} needs a value\n{}", usage("submit")))
+                .ok_or_else(|| format!("{flag} needs a value\n{}", usage()))
         };
         match flag {
             "--" => break,
-            "--after" | "--after-all" | "--array" | "--name" | "--description" | "--priority"
-            | "--retries" | "--time-limit" | "--preflight" => job.meta.set(
-                &flag[2..],
-                value()?.to_str().ok_or_else(|| usage("submit"))?,
-            )?,
+            "--array" if sweep => return Err("a sweep takes --param in place of --array".into()),
+            "--param" if !sweep => return Err("--param is for compute sweep".into()),
+            "--after" | "--after-all" | "--array" | "--param" | "--name" | "--description"
+            | "--priority" | "--retries" | "--time-limit" | "--preflight" => job
+                .meta
+                .set(&flag[2..], value()?.to_str().ok_or_else(usage)?)?,
             "--criu" => job.criu = true,
             "--devshell" | "--flake" | "--package" if nix.is_none() => {
                 nix = Some((flag[2..].to_owned(), value()?.clone()))
@@ -327,10 +332,7 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
             "--alone" => job.request.exclusive = true,
             "--input" if input.is_none() => input = Some(value()?.clone()),
             "--input-from" if fork.is_none() => {
-                let id = value()?
-                    .to_str()
-                    .filter(|id| is_id(id))
-                    .ok_or_else(|| usage("submit"))?;
+                let id = value()?.to_str().filter(|id| is_id(id)).ok_or_else(usage)?;
                 fork = Some(id.to_owned());
             }
             "--wake" => wake = true,
@@ -343,15 +345,14 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
             "--interval" => {
                 job.interval = value()?
                     .to_str()
-                    .ok_or_else(|| usage("submit"))?
+                    .ok_or_else(usage)?
                     .parse::<std::num::NonZeroU32>()?
                     .get()
             }
-            "--disk" | "--cpus" | "--memory" | "--threads" | "--vram" => job.request.set(
-                &flag[2..],
-                value()?.to_str().ok_or_else(|| usage("submit"))?,
-            )?,
-            _ => return Err(format!("unknown option {flag}\n{}", usage("submit")).into()),
+            "--disk" | "--cpus" | "--memory" | "--threads" | "--vram" => job
+                .request
+                .set(&flag[2..], value()?.to_str().ok_or_else(usage)?)?,
+            _ => return Err(format!("unknown option {flag}\n{}", usage()).into()),
         }
     }
     if input.is_some() && fork.is_some() {
@@ -365,6 +366,12 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
     }
     job.criu |= job.request.gpu && job.interval != 0;
     job.args = args.cloned().collect();
+    // Before anything is built or uploaded.
+    match crate::params::Sweep::parse(&job.meta.params)? {
+        Some(params) => drop(params.command(&job.args, 0)?),
+        None if sweep => return Err(format!("missing --param\n{}", usage()).into()),
+        None => {}
+    }
     if nix.as_ref().is_none_or(|(kind, _)| kind != "flake") {
         decode(&job.encode())?;
     } else if job.interval == 0 && job.criu {
@@ -436,8 +443,9 @@ pub fn store(
 ) -> Result<String> {
     let job = decode(data)?;
     if route.is_none() {
-        if job.meta.array.is_some() || !job.meta.after.is_empty() {
-            return Err("arrays and dependencies need a scheduler".into());
+        let meta = &job.meta;
+        if meta.array.is_some() || !meta.params.is_empty() || !meta.after.is_empty() {
+            return Err("arrays, sweeps and dependencies need a scheduler".into());
         }
         crate::select::admit(&job, delivery.is_some())?;
     }
@@ -3102,7 +3110,7 @@ mod tests {
 
     fn submission(args: &[&str]) -> Result<Submission> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        decode(&submit(&args)?.job.encode())
+        decode(&submit("submit", &args)?.job.encode())
     }
 
     #[test]
@@ -3565,15 +3573,23 @@ mod tests {
         assert!(submission(&["--criu", "--no-checkpoint", "--", "true"]).is_err());
         assert!(submission(&["--criu"]).is_err());
         let args = ["--release-input", "--", "true"].map(OsString::from);
-        assert!(submit(&args).is_err());
+        assert!(submit("submit", &args).is_err());
         let args = ["--input", ".", "--release-input", "--", "true"].map(OsString::from);
-        assert!(submit(&args).is_ok_and(|o| o.release));
+        assert!(submit("submit", &args).is_ok_and(|o| o.release));
         let source = "q-01797914845536547937";
         let args = ["--input-from", source, "--release-input", "--", "true"].map(OsString::from);
-        assert!(submit(&args).is_ok_and(|o| o.fork.as_deref() == Some(source) && o.release));
+        assert!(
+            submit("submit", &args).is_ok_and(|o| o.fork.as_deref() == Some(source) && o.release)
+        );
         let args = ["--input", ".", "--input-from", source, "--", "true"].map(OsString::from);
-        assert!(submit(&args).is_err());
-        assert!(submit(&["--input-from", "..", "--", "true"].map(OsString::from)).is_err());
+        assert!(submit("submit", &args).is_err());
+        assert!(
+            submit(
+                "submit",
+                &["--input-from", "..", "--", "true"].map(OsString::from)
+            )
+            .is_err()
+        );
         // Older workers wrote the interval alone.
         assert!(decode(b"3600\0true\0").is_ok_and(|s| !s.criu));
     }

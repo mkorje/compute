@@ -840,7 +840,7 @@ mod tests {
 
     fn submit(args: &[&str]) -> Submission {
         let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
-        crate::queue::submit(&args).unwrap().job
+        crate::queue::submit("submit", &args).unwrap().job
     }
 
     // An older worker with QUEUED jobs, which reports no free capacity.

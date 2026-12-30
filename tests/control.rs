@@ -1409,6 +1409,53 @@ fn arrays_expand_once_and_deliver_independent_indices() {
 }
 
 #[test]
+fn a_sweep_becomes_an_array_of_ordinary_commands() {
+    let hub = Queue::new("sweep");
+    let refused = |args: &[&str], why: &str| {
+        let output = hub.central(args);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(error.contains(why), "{args:?}: {error}");
+    };
+    refused(&["sweep", "--", "true"], "missing --param");
+    refused(&["submit", "--param", "n=1", "--", "true"], "compute sweep");
+    refused(
+        &["sweep", "--param", "n=1", "--array", "1-2", "--", "true"],
+        "in place of --array",
+    );
+    refused(
+        &["sweep", "--param", "n=1", "--param", "m=1", "--", "x{n}"],
+        "not {m}",
+    );
+    refused(&["sweep", "--param", "n=0-10000", "--", "x"], "10000 jobs");
+    let sweep = |args: &[&str]| {
+        let params = ["sweep", "--param", "n=1,2,3", "--param", "seed=1-100"];
+        let list = hub.hub(&[&params[..], args].concat());
+        list.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let ids = sweep(&["--name", "sim", "--", "./simulation"]);
+    assert_eq!(ids.len(), 300);
+    let command = |id: &str| read(&hub.0.join(id).join("command"));
+    assert!(command(&ids[0]).ends_with("\0./simulation\0--n=1\0--seed=1\0"));
+    assert!(command(&ids[299]).ends_with("\0./simulation\0--n=3\0--seed=100\0"));
+    // Workers from before sweeps refuse a field that they do not know.
+    assert!(!ids.iter().any(|id| command(id).contains(" param=")));
+    let status = hub.hub(&["status", &ids[101]]);
+    assert!(status.ends_with(r#""sim"[101]  "n=2 seed=2""#), "{status}");
+    let join = hub.hub(&["submit", "--after-all", "sim", "--", "true"]);
+    assert_eq!(read(&hub.0.join(join).join("needs")), ids.join("\n"));
+    // The user's own description comes after the parameters.
+    let ids = sweep(&["--description", "trial", "--", "./run-{n}", "{seed}"]);
+    assert!(command(&ids[0]).ends_with("\0./run-1\x001\x00"));
+    hub.hub(&["cancel", &ids[299]]);
+    let retry = hub.hub(&["retry", &ids[299]]);
+    assert!(command(&retry).ends_with("\0./run-3\x00100\x00"));
+    let record = hub.hub(&["inspect", &retry, "--json"]);
+    assert!(record.contains(r#""array_index":299"#));
+    assert!(record.contains(r#""description":"n=3 seed=100 (trial)""#));
+}
+
+#[test]
 fn abandoned_batch_rolls_back_before_new_submissions() {
     let hub = Queue::new("abandoned-array");
     let id = hub.hub(&["submit", "--", "true"]);
