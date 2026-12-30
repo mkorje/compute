@@ -17,6 +17,9 @@ pub struct Request {
     /// limit it as a request does.
     pub expected_cpus: usize,
     pub expected_memory: u64,
+    /// The VRAM that such a job is expected to use if it is a GPU job
+    /// without --vram.
+    pub expected_vram: u64,
 }
 
 pub fn size(value: &str) -> Result<u64> {
@@ -322,6 +325,7 @@ impl Request {
         Self {
             expected_cpus: 0,
             expected_memory: 0,
+            expected_vram: 0,
             ..*self
         }
     }
@@ -337,19 +341,32 @@ impl Request {
 
     /// The CPUs and bytes of RAM that the job is expected to use, as the
     /// scheduler records them, or nothing if it requested both or nobody can
-    /// tell.
+    /// tell. The bytes of VRAM follow if earlier runs told them.
     pub fn expectation(&self) -> String {
         if self.alone() || (self.cpus > 0 && self.memory > 0) {
             return String::new();
         }
-        format!("{} {}", self.cores(), self.ram())
+        let mut size = format!("{} {}", self.cores(), self.ram());
+        if self.expected_vram > 0 {
+            size.push_str(&format!(" {}", self.expected_vram));
+        }
+        size
+    }
+
+    /// The host memory to keep free for parking the job's VRAM: as much as
+    /// it requested or was seen to use, or as earlier runs did.
+    pub fn parking(&self) -> u64 {
+        if self.gpu {
+            self.vram.max(self.expected_vram)
+        } else {
+            0
+        }
     }
 
     /// The host memory the job may need: its RAM, and for a GPU job room to
-    /// park the VRAM it requested.
+    /// park its VRAM.
     pub fn host_memory(&self) -> u64 {
-        self.ram()
-            .saturating_add(if self.gpu { self.vram } else { 0 })
+        self.ram().saturating_add(self.parking())
     }
 
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
@@ -360,6 +377,7 @@ impl Request {
             "memory" => self.memory = size(value)?,
             "expected-cpus" => self.expected_cpus = value.parse()?,
             "expected-memory" => self.expected_memory = size(value)?,
+            "expected-vram" => self.expected_vram = size(value)?,
             "vram" => {
                 self.vram = size(value)?;
                 self.gpu = true;
@@ -388,6 +406,7 @@ impl Request {
             // them only to those that know them.
             ("expected-cpus", self.expected_cpus as u64),
             ("expected-memory", self.expected_memory),
+            ("expected-vram", self.expected_vram),
         ] {
             if n > 0 {
                 header.push_str(&format!(" {key}={n}"));

@@ -2381,8 +2381,8 @@ impl Capacity {
         } else if !r.gpu && self.slots == 0 {
             "running maxJobs jobs".into()
         } else if r.host_memory() > memory {
-            let park = if r.gpu && r.vram > 0 {
-                format!(", {} of it to park its VRAM", gib(r.vram))
+            let park = if r.parking() > 0 {
+                format!(", {} of it to park its VRAM", gib(r.parking()))
             } else {
                 String::new()
             };
@@ -3168,6 +3168,10 @@ mod tests {
         assert_eq!(crate::storage::budget(&plain), space(1, 1));
         let asked = sized(&["--memory", "1G"]);
         assert_eq!(crate::storage::budget(&asked), space(4, 4));
+        // An image holds what the job had on the device too.
+        let mut gpu = sized(&["--gpu"]);
+        gpu.request.expected_vram = 1 << 30;
+        assert_eq!(crate::storage::budget(&gpu), space(1, 10));
         // A guess never keeps a job off an idle worker, but its images may
         // then need all that is left.
         let mut worker = Capacity {
@@ -3416,6 +3420,16 @@ mod tests {
         assert_eq!(
             reason.as_deref(),
             Some("2.0 GiB RAM free, needs 1024.0 GiB")
+        );
+        // A GPU job also needs room to park the VRAM it is expected to use.
+        let mut gpu = expecting(&["--gpu"], 1, 1 << 30);
+        assert!(free.admits(&gpu, 0.into()));
+        gpu.expected_vram = 3 << 30;
+        assert!(idle.admits(&gpu, 0.into()));
+        let reason = free.shortfall(&gpu, 0.into());
+        assert_eq!(
+            reason.as_deref(),
+            Some("2.0 GiB RAM free, needs 4.0 GiB, 3.0 GiB of it to park its VRAM")
         );
         // It keeps below where the kernel slows all jobs down, unlike a job
         // that asked for its memory.

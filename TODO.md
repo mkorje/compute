@@ -109,8 +109,11 @@ compute nodes
 - [x] Budget disk for the first checkpoint of a job sized from earlier runs
   by its expected memory. The guess only holds back other jobs: an idle
   worker with less space still takes the job, and still saves it.
-- [ ] Learn VRAM apart from host memory. A dump moves it into host memory,
-  so `peak_held_bytes` can count it, and a later run then keeps it twice.
+- [x] Learn VRAM apart from host memory. `peak_held_bytes` leaves out what a
+  dump or a pause moved there, and later runs keep room for it from the
+  start. The GPU VM check measures a stand-in for parked state, since the
+  test driver moves none. How soon a real driver gives that memory back
+  after a resume is untested.
 - [ ] Expect a size for commands that differ only in their arguments, as in
   a sweep without `--array`, which run alone now.
 - [x] Explain why a job is waiting, including which request each worker

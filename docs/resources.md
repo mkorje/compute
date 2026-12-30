@@ -29,12 +29,13 @@ cache. A job that exceeds its limit is killed at once, without swapping
 first. `wait` then returns 137 and the result reads
 `failed (out of memory at the 16 GiB limit)`.
 
-To choose a size, run the job once and read `peak_held_bytes` from
-`compute inspect`, then add some headroom. The job's `peak_bytes` says
-little about what it needs. It includes the page cache of files the job
-reads and writes, which grows up to the limit and is given back when
-something else needs the memory. `peak_cpu_percent` is the CPU use of its
-busiest ten seconds, so 390 suggests `--cpus 4`.
+To choose a size, run the job once and read `peak_held_bytes` from `compute
+inspect`, then add some headroom. The job's `peak_bytes` says little about
+what it needs. It includes the page cache of files the job reads and writes,
+which grows up to the limit and is given back when something else needs the
+memory. `peak_vram_bytes` is the most VRAM that a GPU job occupied, for
+choosing `--vram`. `peak_cpu_percent` is the CPU use of its busiest ten
+seconds, so 390 suggests `--cpus 4`.
 
 ## Running jobs side by side
 
@@ -77,6 +78,11 @@ largest held, plus 128 MiB. A run with `--cpus` says nothing about how many a
 job would use without it, and neither does one that other work kept from the
 CPU for a quarter of its time.
 
+For a GPU job without `--vram`, it also expects as much VRAM as the most that
+any of them occupied. The worker keeps host memory free to [park it](#gpus)
+from the start. Unlike `--vram`, this does not make it check how much VRAM is
+free.
+
 That size decides where and beside what the job runs, but it is no limit.
 The job sees every CPU, may use more than expected, and may grow into memory
 that no other job has reserved, which is then kept for it. An idle worker
@@ -102,9 +108,9 @@ memory and fails, or with the
 until you cancel a job. To avoid this, give such jobs `--memory` or
 [`--alone`](#running-a-job-alone), or let them have checkpoints.
 
-`compute inspect` shows the size a job was given as `expected_cpus` and
-`expected_bytes`. Workers from before this run such jobs alone. To decide
-yourself, pass both `--cpus` and `--memory`.
+`compute inspect` shows the size a job was given as `expected_cpus`,
+`expected_bytes` and `expected_vram_bytes`. Workers from before this run such
+jobs alone. To decide yourself, pass both `--cpus` and `--memory`.
 
 ## Running a job alone
 
@@ -192,15 +198,15 @@ they are submitted with `--no-checkpoint`. See
 
 Parking a GPU job, or a CRIU dump of one, moves its VRAM into host memory.
 The worker measures each GPU job's VRAM every two seconds and keeps that
-much host RAM, or `--vram` if larger, out of other jobs' admission. A GPU
-job's memory limit grows by the same amount, so its own parked state
-cannot exceed it, and `peak_held_bytes` leaves that state out. Before
-parking or dumping, the worker checks that the host can take the state
-now. If not, the job's CPU threads stop but its state stays on the device,
-and status shows `paused, GPU state on the device` with the shortfall. The
-worker retries every five seconds while the pause lasts. A dump that does
-not fit is skipped, and a planned stop then falls back as for any failed
-checkpoint.
+much host RAM, or if larger `--vram` or what [earlier
+runs](#jobs-without-requests) used, out of other jobs' admission. A GPU
+job's memory limit grows by the same amount, so its own parked state cannot
+exceed it, and `peak_held_bytes` leaves that state out. Before parking or
+dumping, the worker checks that the host can take the state now. If not, the
+job's CPU threads stop but its state stays on the device, and status shows
+`paused, GPU state on the device` with the shortfall. The worker retries
+every five seconds while the pause lasts. A dump that does not fit is
+skipped, and a planned stop then falls back as for any failed checkpoint.
 
 Parked state returns to the device only when it has free VRAM for the
 job's footprint. Until then the job stays stopped, and status shows
@@ -220,12 +226,12 @@ depends on compression, the job's writes and changed snapshot extents.
 
 For a job without `--memory`, the images count as large as the size that
 [earlier runs](#jobs-without-requests) suggest, or as what the job has grown
-to. VRAM that a GPU job was seen to use counts as well. Like the expected
-size, this only decides what runs beside the job. An idle worker takes it
-with less space, and no dump is skipped for it. A stopped job with a
-checkpoint needs only room for another as large to go on, unless writing one
-has failed since. A job that nobody has measured runs alone, with no space
-kept for its images.
+to. VRAM that this or an earlier run of a GPU job was seen to use counts as
+well. Like the expected size, this only decides what runs beside the job. An
+idle worker takes it with less space, and no dump is skipped for it. A
+stopped job with a checkpoint needs only room for another as large to go on,
+unless writing one has failed since. A job that nobody has measured runs
+alone, with no space kept for its images.
 
 `storage.reserveMiB` keeps space free on every filesystem compute writes,
 on workers and the scheduler alike. By default it keeps 5%, between

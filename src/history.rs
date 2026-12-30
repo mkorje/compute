@@ -31,6 +31,8 @@ struct Run {
     /// In percent of one CPU.
     cpu: Option<u64>,
     memory: Option<u64>,
+    /// Apart from the memory, since the worker keeps room for it apart too.
+    vram: Option<u64>,
 }
 
 impl Run {
@@ -56,18 +58,19 @@ impl Run {
             } else {
                 held
             },
+            vram: number(jobs::PEAK_VRAM),
         };
         (run.cpu.is_some() || run.memory.is_some()).then_some(run)
     }
 
     fn parse(line: &str) -> Option<Self> {
-        let [id, cpu, memory] = line.split(' ').collect::<Vec<_>>()[..] else {
-            return None;
-        };
+        let mut fields = line.split(' ');
+        let (id, cpu, memory) = (fields.next()?, fields.next()?, fields.next()?);
         Some(Self {
             id: id.to_owned(),
             cpu: cpu.parse().ok(),
             memory: memory.parse().ok(),
+            vram: fields.next().and_then(|vram| vram.parse().ok()),
         })
     }
 }
@@ -75,7 +78,8 @@ impl Run {
 impl std::fmt::Display for Run {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), |n| n.to_string());
-        write!(f, "{} {} {}", self.id, text(self.cpu), text(self.memory))
+        write!(f, "{} {} {}", self.id, text(self.cpu), text(self.memory))?;
+        self.vram.map_or(Ok(()), |vram| write!(f, " {vram}"))
     }
 }
 
@@ -152,7 +156,7 @@ pub fn learn(root: &Path, id: &str) -> Result<()> {
 }
 
 /// Fill in what JOB will probably use, if it requests no CPUs or no memory
-/// and earlier runs tell both.
+/// and earlier runs tell both. They may tell its VRAM as well.
 pub fn expect(root: &Path, job: &mut Submission) {
     if !job.request.alone() {
         return;
@@ -171,6 +175,13 @@ pub fn expect(root: &Path, job: &mut Submission) {
         && let Some(bytes) = memory
     {
         request.expected_memory = resources::with_headroom(bytes);
+    }
+    // Drivers and frameworks take VRAM in steps, so it hardly varies.
+    if request.gpu
+        && request.vram == 0
+        && let Some(bytes) = runs.iter().filter_map(|run| run.vram).max()
+    {
+        request.expected_vram = bytes;
     }
     if !request.alone() {
         job.request = request;
@@ -295,6 +306,45 @@ mod tests {
             .unwrap();
         expire(&root.0).unwrap();
         assert_eq!(root.expected(&run), (0, 0));
+    }
+
+    #[test]
+    fn vram_is_expected_apart_from_memory() {
+        let root = Root::new("vram");
+        let train = ["--gpu", "--", "train"];
+        let vram = |mib| [&used(100, 400)[..], &[("peak_vram_bytes", mib * MIB)]].concat();
+        root.finish(1, &train, &vram(3000));
+        root.finish(2, &train, &vram(5000));
+        let request = |args: &[&str]| {
+            let mut job = submission(args);
+            expect(&root.0, &mut job);
+            queue::decode(&job.encode()).unwrap().request
+        };
+        let sized = request(&train);
+        assert_eq!(sized.expected_memory, 628 * MIB);
+        assert_eq!(sized.expected_vram, 5000 * MIB);
+        assert_eq!(sized.host_memory(), 5628 * MIB);
+        assert_eq!(
+            sized.expectation(),
+            format!("1 {} {}", 628 * MIB, 5000 * MIB)
+        );
+        // It is no request, so any GPU will do, and an idle worker too.
+        assert_eq!((sized.vram, sized.requested().host_memory()), (0, 0));
+        // Requests win.
+        let asked = request(&["--vram", "2G", "--", "train"]);
+        assert_eq!((asked.expected_vram, asked.host_memory()), (0, 2676 * MIB));
+        let both = [&["--cpus", "1", "--memory", "1G"][..], &train].concat();
+        assert_eq!(request(&both).host_memory(), 1 << 30);
+        // Lines from before this tell no VRAM.
+        let line = format!("x 100 {}", 40 * MIB);
+        let run = Run::parse(&line).unwrap();
+        assert_eq!((run.memory, run.vram), (Some(40 * MIB), None));
+        assert_eq!(run.to_string(), line);
+        let run = Run {
+            vram: Some(7),
+            ..run
+        };
+        assert_eq!(Run::parse(&run.to_string()), Some(run));
     }
 
     #[test]

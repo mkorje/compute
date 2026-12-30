@@ -40,6 +40,9 @@ pub struct Load {
     /// that a job can ask to run alone. Older workers refuse a job that says
     /// either, but run one without requests alone.
     expects: bool,
+    /// Whether it also knows the VRAM that a job is expected to use. Others
+    /// refuse a job that says it.
+    expects_vram: bool,
     /// What running jobs leave free, from workers that report it.
     free: Option<Capacity>,
 }
@@ -48,7 +51,7 @@ impl Load {
     fn parse(line: &str) -> Option<Self> {
         let (mut queued, mut paused, mut cpus, mut load) = (None, None, None, None);
         let (mut memory, mut vram, mut criu, mut draining) = (0, None, false, false);
-        let (mut disk, mut pause, mut expects) = (None, None, false);
+        let (mut disk, mut pause, mut expects, mut expects_vram) = (None, None, false, false);
         let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
             (None, None, None, false);
         let (mut withheld, mut slots, mut limited, mut slowed) = (0, usize::MAX, false, 0);
@@ -65,6 +68,7 @@ impl Load {
                 ("vram", value) => vram = value.parse().ok(),
                 ("criu", value) => criu = value == "1",
                 ("expects", value) => expects = value == "1",
+                ("expects_vram", value) => expects_vram = value == "1",
                 ("draining", value) => draining = value == "1",
                 ("pause", value) => pause = Some(value.to_owned()),
                 ("running", value) => running = value.parse().ok(),
@@ -103,6 +107,7 @@ impl Load {
             vram,
             criu,
             expects,
+            expects_vram,
             // Older workers report no capacity.
             free: (|| {
                 Some(Capacity {
@@ -123,10 +128,14 @@ impl Load {
 
     /// What the worker counts for the job.
     fn request(&self, job: &Submission) -> resources::Request {
+        let mut request = job.request;
+        if !self.expects_vram {
+            request.expected_vram = 0;
+        }
         if self.expects {
-            job.request
+            request
         } else {
-            job.request.known_before()
+            request.known_before()
         }
     }
 
@@ -313,6 +322,7 @@ fn local(probe_gpu: bool) -> Result<Load> {
         },
         criu: resources::policy("criu").as_deref() == Some("1"),
         expects: true,
+        expects_vram: true,
         free: Some(free),
     })
 }
@@ -347,6 +357,7 @@ pub fn report() -> Result<()> {
         accel,
         kernel,
         expects,
+        expects_vram,
         free,
     } = local(true)?;
     let free = free.unwrap_or_default();
@@ -372,7 +383,7 @@ pub fn report() -> Result<()> {
         extra += &format!(" ends={}", ends.join(","));
     }
     println!(
-        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={} expects={}{extra}",
+        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={} expects={} expects_vram={}{extra}",
         // Older schedulers skip a draining worker as paused.
         u8::from(paused || draining),
         u8::from(draining),
@@ -386,6 +397,7 @@ pub fn report() -> Result<()> {
         free.withheld,
         u8::from(free.limited),
         u8::from(expects),
+        u8::from(expects_vram),
     );
     Ok(())
 }
@@ -744,6 +756,7 @@ mod tests {
             vram: None,
             criu: false,
             expects: false,
+            expects_vram: false,
             free: None,
         })
     }
@@ -805,7 +818,7 @@ mod tests {
         );
         assert_eq!(Load::parse("queued=2 paused=0 cpus=16"), None);
         assert_eq!(Load::parse("queued=2 paused=0 cpus=0 load=1"), None);
-        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 slowed_memory=512 gpu_running=1 withheld_cpus=2 cpu_limited=1 expects=1 free_slots=3 ends=60:1:512:0,90:2:1024:1";
+        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 slowed_memory=512 gpu_running=1 withheld_cpus=2 cpu_limited=1 expects=1 expects_vram=1 free_slots=3 ends=60:1:512:0,90:2:1024:1";
         let free = Capacity {
             cpus: 5,
             withheld: 2,
@@ -822,6 +835,7 @@ mod tests {
         };
         let parsed = Load::parse(report).unwrap();
         assert_eq!((parsed.free, parsed.expects), (Some(free), true));
+        assert!(parsed.expects_vram);
     }
 
     fn submit(args: &[&str]) -> Submission {
@@ -884,7 +898,13 @@ mod tests {
         assert!(!older.startable(&job, 0));
         assert!(newer.startable(&job, 0));
         newer.commit(&job, 0);
-        assert_eq!(newer.free.map(|free| free.cpus), Some(2));
+        assert_eq!(newer.free.as_ref().map(|free| free.cpus), Some(2));
+        // One that knows the size but not the VRAM learns that as it runs.
+        let mut gpu = submit(&["--gpu", "--", "true"]);
+        gpu.request.expected_vram = 1 << 30;
+        assert!(!newer.request(&gpu).header().contains("expected-vram"));
+        newer.expects_vram = true;
+        assert!(newer.request(&gpu).header().contains("expected-vram"));
         // An older worker runs it alone.
         older.free = worker(0, 0, 8, 0.0).free;
         assert!(older.startable(&job, 0));

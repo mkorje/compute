@@ -105,8 +105,9 @@ what each eligible worker still lacks.",
 Show the job's command, resources, placement, timing, disk and checkpoint
 use, restore attempts and CPU and memory statistics. peak_held_bytes is the
 most memory the job needed, for choosing --memory, while peak_bytes also
-counts its files' page cache. peak_cpu_percent is the CPU use of its busiest
-ten seconds, where 100 is one CPU. --json prints one record for scripts.",
+counts its files' page cache. peak_vram_bytes is the most VRAM it occupied.
+peak_cpu_percent is the CPU use of its busiest ten seconds, where 100 is one
+CPU. --json prints one record for scripts.",
     },
     Page {
         name: "logs",

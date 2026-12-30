@@ -229,6 +229,8 @@ pub fn own(dir: &Path, group: &crate::resources::Budget) -> Option<u64> {
     // It could have begun to move meanwhile.
     (!parked()).then_some(held)
 }
+/// The most VRAM that a GPU job occupied.
+pub const PEAK_VRAM: &str = "peak_vram_bytes";
 /// The CPU time a job used in its busiest stretch, as a percentage of one
 /// CPU. An average over its whole run would hide a busy phase.
 pub const PEAK_CPU: &str = "peak_cpu_percent";
@@ -376,6 +378,7 @@ impl<'a> Usage<'a> {
         };
         if bytes != seen {
             put(self.dir, queue::VRAM_BYTES, bytes);
+            put(self.dir, PEAK_VRAM, bytes.max(number(self.dir, PEAK_VRAM)));
         }
         if let Err(error) = g.cover(bytes) {
             eprintln!("compute: cannot raise the memory limit for GPU state: {error}");
@@ -766,7 +769,7 @@ fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
         fields.push((key, number(d, key).to_string()));
     }
     // Workers measure these only for jobs in a cgroup of their own.
-    for key in [HELD, PEAK_HELD, PEAK_CPU, STARVED] {
+    for key in [HELD, PEAK_HELD, PEAK_VRAM, PEAK_CPU, STARVED] {
         fields.push((key, json_number(d, key)));
     }
     // A scheduler's copy of the submission leaves this out.
@@ -775,9 +778,10 @@ fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
     } else {
         job.request.expectation()
     };
-    let (cpus, memory) = expected.split_once(' ').unwrap_or(("null", "null"));
-    fields.push(("expected_cpus", cpus.into()));
-    fields.push(("expected_bytes", memory.into()));
+    let mut expected = expected.split(' ').filter(|size| !size.is_empty());
+    for key in ["expected_cpus", "expected_bytes", "expected_vram_bytes"] {
+        fields.push((key, expected.next().unwrap_or("null").into()));
+    }
     let waiting: Vec<_> = waiting(d)
         .iter()
         .map(|(host, lasting, reason)| {

@@ -224,6 +224,7 @@ pkgs.testers.runNixOSTest {
           user("resume")
           wait(f"grep -qx {before[-1]+5} {job}/log")
           worker.succeed(f"rm {apps}", f"test ! -e {job}/gpu_parked")
+          worker.succeed(f"grep -qx {65536 * mib} {job}/peak_vram_bytes")
     ''}
 
     with subtest("CPU load from system services throttles compute"):

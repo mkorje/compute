@@ -60,7 +60,8 @@ All client jobs go through one scheduler.
   refuse a submission that says so, or that has --alone, so send either only
   to those whose probe reports `expects`. Learn CPU use only from runs
   without --cpus that got the CPU time they wanted. Any other would hold
-  later ones down for good.
+  later ones down for good. VRAM is learned apart from memory, only to keep
+  room for parking it, and only sent to workers that report `expects_vram`.
 - The scheduler holds jobs until a worker probed by src/select.rs can
   start them. Never reassign a job with an assignment record, unless the
   worker reports it withdrawn: while draining, after failed starts, or at
