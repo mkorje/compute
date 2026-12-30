@@ -340,6 +340,43 @@ pkgs.testers.runNixOSTest {
           wait(f"grep -qx cancelled {second}/result")
           worker.succeed(f"rm {free} {apps}")
 
+      with subtest("a job with a recent image gives up VRAM that host memory cannot take"):
+          third_id = user("submit --gpu --cpus 1 --memory 128M --criu --interval 3600 -- ${command}")
+          third = f"{root}/{third_id}"
+          wait(f"grep -qx 10 {third}/log")
+          user(f"checkpoint {third_id}")
+          wait(f"grep -q 'manual checkpoint complete' {third}/log")
+          process = worker.succeed(f"cat {third}/compute/jobs/task/pid").strip()
+          # The guest never has room for so much, so the job could not return.
+          worker.succeed(f"echo '{process}, 65536' > {apps}")
+          wait(f"grep -qx {65536 * mib} {third}/vram_bytes")
+          user("pause --gpu")
+          wait(f"test -e {third}/gpu_held")
+          worker.succeed("sleep 2", f"test -e /proc/{process}")
+          user("resume")
+          wait(f"test ! -e {third}/gpu_held")
+          worker.succeed(f"echo '{process}, 400' > {apps}")
+          wait(f"grep -qx {400 * mib} {third}/vram_bytes")
+          # Something else takes all but 300 MiB of what compute may use.
+          available = int(worker.succeed("awk '/^MemAvailable:/ {print $2}' /proc/meminfo")) // 1024
+          worker.succeed(f"fallocate -l {available - 512 - 300}M /dev/shm/hoard")
+          user("pause --gpu")
+          wait(f"grep -q 'stopped to free its VRAM, since host memory cannot take it (needs 0.4 GiB' {third}/log")
+          # Its cgroup is emptied just after that line.
+          wait(f"test ! -e /proc/{process}")
+          worker.fail(f"test -e {third}/home/parked-pid")
+          t.assertIn("paused", user(f"status {third_id}"))
+          user("resume")
+          worker.succeed("sleep 2", f"test -e {third}/vram_bytes")
+          worker.fail(f"grep -q 'restored the job from its last CRIU checkpoint' {third}/log")
+          worker.succeed(f"rm {apps} /dev/shm/hoard")
+          wait(f"grep -q 'restored the job from its last CRIU checkpoint' {third}/log")
+          wait(f"grep -qx completed {third}/result")
+          steps = [int(line) for line in worker.succeed(f"cat {third}/log").splitlines() if line.isdigit()]
+          # It repeats what it did after the image, and leaves nothing out.
+          t.assertEqual(sorted(set(steps)), list(range(1, 301)))
+          t.assertGreater(len(steps), 300)
+
       with subtest("a job whose VRAM is taken before it starts never starts"):
           # Submission checks the VRAM too, so it goes before the queue resumes.
           user("pause")

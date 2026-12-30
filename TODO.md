@@ -669,8 +669,11 @@ exchanged 114 KB in 1.2 seconds.
   then starts it again from that checkpoint.
 - [ ] Measure CRIU's and the driver's temporary allocations during a dump
   on real hardware, and test a foreground allocation arriving mid-dump.
-- [ ] Free VRAM for the foreground when parking cannot fit, for example by
-  killing a CRIU job that has a recent image and restoring it later.
+- [x] Free VRAM for the foreground when parking cannot fit. A CRIU job whose
+  last image is less than `maxLossMinutes` old is killed and restored later.
+  A job without one keeps its VRAM, and so does one that might not return.
+- [ ] Do the same while host memory is below its reserve as well. The monitor
+  then pauses all jobs, and one that cannot be saved keeps its VRAM.
 
 ### 8.3. Selective memory reclamation · very high
 

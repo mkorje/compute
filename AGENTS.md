@@ -455,6 +455,10 @@ All client jobs go through one scheduler.
 - A supervisor completes a dump even if whoever asked for the stop gave up
   meanwhile, and CRIU then ends the job. The drain watches for that answer
   and starts the job again from the image.
+- If host memory cannot take the state, the supervisor says so in `gpu_held`,
+  and the drain kills the job if its image is recent enough, is paired with
+  its files and can fit in host memory later. Freeze the supervisor and look
+  again first, since it may have parked the job by then.
 - The supervisor lists the processes whose state is in host memory until it
   is back on the device. A stop that fails must leave them on that list, or
   nothing would ever return their state. Whoever asked for the stop may want

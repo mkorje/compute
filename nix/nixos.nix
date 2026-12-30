@@ -202,6 +202,7 @@ in
         externalPercent = gpuLimit 30 "Park queued GPU work when other processes use this SM percentage, averaged over five samples and reached in at least two of them.";
         videoPercent = gpuLimit 30 "Park queued GPU work when other processes use this encoder and decoder percentage, averaged over five samples and reached in at least two of them.";
         reserveMiB = gpuLimit null "Leave this much free VRAM for other applications. Null uses a tenth of VRAM, at least 512 MiB and at most 2 GiB.";
+        maxLossMinutes = gpuLimit 10 "When GPU work has to park but host memory cannot take its VRAM, stop a CRIU job whose last checkpoint is newer than this, which loses its work since. Null leaves its state on the device.";
         maxWatts = gpuLimit null "Park the GPU workload at this measured device power draw.";
         maxTempC = gpuLimit null "Checkpoint and pause the queue at this measured GPU temperature.";
       };
@@ -434,6 +435,7 @@ in
           else
             "0"
         }
+        gpuMaxLoss=${toString policy.gpu.maxLossMinutes}
         ramReserve=${
           if !policy.enable then
             "0"

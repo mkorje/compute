@@ -2148,6 +2148,8 @@ fn watch(
     // Left behind if an earlier drain stopped while choosing or copying.
     let _ = fs::remove_file(dir.join(EVICT));
     let _ = fs::remove_file(dir.join(FROZEN));
+    // This would seem to say that the next pause cannot free any VRAM.
+    let _ = fs::remove_file(dir.join(GPU_HELD));
     let mut freezer = Freezer::default();
     // The answer to whoever stopped the job before stays too.
     let runtime = crate::shutdown::runtime().filter(|_| criu);
@@ -2328,6 +2330,9 @@ fn watch(
             return Ok(Outcome::Paused);
         }
         if checkpointed && let Some(outcome) = preflight.check(root, dir, child, usage)? {
+            return Ok(outcome);
+        }
+        if criu && let Some(outcome) = give_up_gpu(root, dir, child)? {
             return Ok(outcome);
         }
         if let Some(pause) = Pause::read(root, dir)
@@ -2599,6 +2604,58 @@ fn heed(dir: &Path, child: &mut Child, requests: &mut Requests) -> Result<Option
         let _ = fs::remove_file(dir.join(name));
     }
     note(dir, &format!("stopped to go back to checkpoint {number}"));
+    Ok(Some(Outcome::Paused))
+}
+
+/// Stop a CRIU job whose VRAM is wanted while host memory cannot take it, if
+/// it can go on later from a recent image with the files that belong to it.
+fn give_up_gpu(root: &Path, dir: &Path, child: &mut Child) -> Result<Option<Outcome>> {
+    // Its supervisor says so for as long as it cannot park the job.
+    let held = || {
+        !crate::shutdown::stopping()
+            && Pause::read(root, dir).is_some_and(|pause| pause.gpu)
+            && dir.join(GPU_HELD).exists()
+    };
+    if !held() {
+        return Ok(None);
+    }
+    let minutes = |name| crate::resources::policy(name)?.parse::<u64>().ok();
+    let most = Duration::from_secs(60 * minutes("gpuMaxLoss").unwrap_or(0));
+    let written = crate::jobs::checkpoint(dir).1;
+    let Some(age) = written
+        .and_then(|at| at.elapsed().ok())
+        .filter(|&age| age < most)
+    else {
+        return Ok(None);
+    };
+    // Newer files can keep CRIU from restoring an older image, and a job that
+    // never fits in host memory again would wait forever.
+    let request = load(dir)?.request;
+    let needed = expected(dir, &request).requested().host_memory();
+    if !dir.join("compute/jobs/task/paired").exists() || needed > crate::resources::idle_memory() {
+        return Ok(None);
+    }
+    // Its supervisor must not park it after all meanwhile.
+    supervise::signal_all(supervise::SIGSTOP)?;
+    if !held() {
+        supervise::signal_all(supervise::SIGCONT)?;
+        return Ok(None);
+    }
+    let why = crate::jobs::read(dir, GPU_HELD);
+    let status = supervise::kill_all(child)?;
+    // The watch loop handles a job that had just ended by itself.
+    if status.signal() != Some(supervise::SIGKILL) {
+        return Ok(None);
+    }
+    let _ = fs::remove_file(dir.join(GPU_HELD));
+    note(
+        dir,
+        &format!(
+            "stopped to free its VRAM, since host memory cannot take it ({why}). \
+             It resumes from its checkpoint of {} s ago",
+            age.as_secs()
+        ),
+    );
     Ok(Some(Outcome::Paused))
 }
 

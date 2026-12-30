@@ -255,11 +255,28 @@ much host RAM, or if larger `--vram` or what [earlier
 runs](#jobs-without-requests) used, out of other jobs' admission. A GPU
 job's memory limit grows by the same amount, so its own parked state cannot
 exceed it, and `peak_held_bytes` leaves that state out. Before parking or
-dumping, the worker checks that the host can take the state now. If not, the
-job's CPU threads stop but its state stays on the device, and status shows
-`paused, GPU state on the device` with the shortfall. The worker retries
-every five seconds while the pause lasts. A dump that does not fit is
-skipped, and a planned stop then falls back as for any failed checkpoint.
+dumping, the worker checks that the host can take the state now. If not,
+the job's CPU threads stop but its state stays on the device, and status
+shows `paused, GPU state on the device` with the shortfall. The worker
+retries every five seconds while the pause lasts. A dump that does not
+fit is skipped, and a planned stop then falls back as for any failed
+checkpoint.
+
+To give the GPU to whoever asked for it even without that room, the worker
+stops a job whose last checkpoint is less than
+`worker.automatic.gpu.maxLossMinutes` old, 10 by default. After the pause,
+the job resumes from that checkpoint as soon as host memory has room for its
+RAM and its VRAM, and repeats what it did since. Another job can take the
+room or the GPU first. A job keeps its VRAM if it might never resume, which
+is when:
+
+- its RAM and VRAM together come close to `memoryHigh` or to all of the
+  host's RAM, or
+- it runs without
+  [`worker.snapshotWork`](checkpoints.md#restoring-the-working-tree).
+
+It also does while host memory is below its reserve, since then all jobs
+pause.
 
 If a stop finds the job's state already parked but cannot save it, for
 example on a full disk, the state stays parked while the job is paused, and

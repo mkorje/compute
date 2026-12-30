@@ -31,7 +31,9 @@ once it has happened. If the driver refuses, the CPU threads still pause
 and the log records why. This works for CUDA jobs submitted with `--criu`
 or `--no-checkpoint`. DMTCP jobs only stop their CPU processes. A planned
 shutdown still checkpoints checkpointable jobs, saving a parked CRIU job's
-state directly. A job without checkpoints cannot survive a shutdown.
+state directly. A job without checkpoints cannot survive a shutdown. If
+host memory has no room for the state, a job with a recent checkpoint [stops
+instead](resources.md#gpus) and later resumes from it.
 
 ## Draining
 
@@ -214,6 +216,7 @@ under shared memory limits. The monitor adds:
 | `gpu.enable` | `worker.gpu.enable` | GPU telemetry and parking |
 | `gpu.externalPercent`, `gpu.videoPercent` | 30, 30 | Other processes' GPU use that parks GPU jobs |
 | `gpu.reserveMiB` | A tenth of VRAM, 512 MiB to 2 GiB | VRAM kept free |
+| `gpu.maxLossMinutes` | 10 | Minutes of work that a GPU job may lose to free its VRAM if host memory cannot take it |
 | `gpu.maxWatts`, `gpu.maxTempC` | null | Power draw that parks GPU jobs, and temperature that pauses all |
 | `gpuProcesses` | `[ ]` | Programs that always park GPU jobs |
 | `cooldown` | 30 | Seconds of relief before resuming |

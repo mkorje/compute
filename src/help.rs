@@ -285,7 +285,8 @@ Otherwise pause dispatch and every reachable worker, or only WORKER with
 --host. A paused worker checkpoints and stops its checkpointed jobs and
 suspends the rest in memory. It starts nothing until resumed, even after a
 reboot. --gpu instead keeps jobs in memory and moves their CUDA state off
-the GPU.",
+the GPU. If the host's memory has no room for it, a job with a checkpoint of
+the last few minutes stops, and later resumes from that.",
     },
     Page {
         name: "resume",

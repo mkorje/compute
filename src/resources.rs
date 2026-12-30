@@ -608,24 +608,40 @@ fn memory_below(file: &str, key: &str) -> u64 {
     let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let bytes = |name: &str| meminfo(&info, name);
     let available = bytes("MemAvailable:").saturating_sub(ram_reserve());
-    let slice = std::path::Path::new(SLICE);
-    let limit = fs::read_to_string(slice.join(file))
+    // The kernel takes page cache back before it enforces the limit, so a
+    // job's large files keep no other job waiting.
+    let used = held_in(std::path::Path::new(SLICE));
+    available.min(line(file, key, bytes("MemTotal:")).saturating_sub(used))
+}
+
+// That line, on a host with TOTAL bytes of RAM.
+fn line(file: &str, key: &str, total: u64) -> u64 {
+    fs::read_to_string(std::path::Path::new(SLICE).join(file))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| {
             let max = policy(key)?;
             if let Some(percent) = max.strip_suffix('%') {
-                Some((bytes("MemTotal:") as f64 * percent.parse::<f64>().ok()? / 100.) as u64)
+                Some((total as f64 * percent.parse::<f64>().ok()? / 100.) as u64)
             } else if max == "infinity" {
                 None
             } else {
                 Some(size(&max).unwrap_or(0))
             }
-        });
-    // The kernel takes page cache back before it enforces the limit, so a
-    // job's large files keep no other job waiting.
-    let used = held_in(slice);
-    available.min(limit.unwrap_or(u64::MAX).saturating_sub(used))
+        })
+        .unwrap_or(u64::MAX)
+}
+
+/// RAM that a job can count on once nothing else runs. The system itself
+/// takes some, which nobody knows while other programs run, so this leaves
+/// the reserve twice.
+pub fn idle_memory() -> u64 {
+    let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let total = meminfo(&info, "MemTotal:");
+    total
+        .saturating_sub(ram_reserve().saturating_mul(2))
+        .min(line("memory.high", "memoryHigh", total))
+        .min(line("memory.max", "memoryMax", total))
 }
 
 /// Memory that running queued jobs already hold. Free memory excludes it,
