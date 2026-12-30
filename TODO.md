@@ -353,9 +353,13 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   sat in a sleep it had begun before the reboot, since its image kept an
   absolute monotonic deadline and the clock restarts at boot. Restored
   jobs now continue their clocks.
-- [ ] Integrate scheduled updates with draining, checkpointing at the
+- [x] Integrate scheduled updates with draining, checkpointing at the
   shutdown deadline and resuming after boot. Preserve manual pauses and
-  report jobs that cannot survive reboot.
+  report jobs that cannot survive reboot. `worker.rebootForUpdates` does it
+  after `system.autoUpgrade` or any tool that starts
+  `compute-reboot.service`. The `update` VM test covers DMTCP jobs and a
+  stand-in for the upgrade. No real worker has rebooted this way yet, and
+  neither a CRIU nor a GPU job has been through it.
 
 ## 6. Power-aware computing · high
 

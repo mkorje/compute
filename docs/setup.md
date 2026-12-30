@@ -196,6 +196,8 @@ described in [managing workers](workers.md#automatic-resource-management).
 | `worker.retention` | null | Remove finished jobs older than this, such as `"30d"` |
 | `worker.returnToSleep.enable` | false | [Return a worker that compute woke](workers.md#returning-to-sleep) to the state it left |
 | `worker.returnToSleep.sleep`, `.hibernate`, `.poweroff` | 600, 1800, 3600 | Seconds without work before each return |
+| `worker.rebootForUpdates.enable` | false | [Reboot the worker](workers.md#rebooting-for-updates) when an installed update needs it and its jobs allow it |
+| `worker.rebootForUpdates.deadline` | null | How long the reboot waits for jobs without checkpoints, such as `"4h"` |
 | `worker.automatic.*` | | The [resource monitor](workers.md#automatic-resource-management) |
 | `memoryHigh`, `memoryMax` | 40%, 50% (80%, 90% with the monitor) | Limits shared by all jobs in compute.slice |
 | `storage.reserveMiB` | null (5%, 64 MiB to 8 GiB) | Free space to keep on each filesystem compute writes |
@@ -227,3 +229,6 @@ they resume under the new build. Each checkpoint records the build that
 wrote it, and a restore notes in the job's log what has changed since.
 To avoid restoring across an upgrade at all, `compute drain WORKER` first
 and upgrade once the worker has finished its jobs.
+
+A new kernel only runs after a reboot. A worker can
+[reboot by itself](workers.md#rebooting-for-updates) once its jobs allow it.

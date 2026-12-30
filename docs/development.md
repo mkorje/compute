@@ -137,6 +137,7 @@ NixOS virtual machines with KVM. Run one alone with
 | `power` | Returning a worker that compute woke to power-off or suspension, with a job, a login, an inhibitor, a desktop session's hints and an RTC alarm |
 | `limits` | Limits on when a worker runs jobs: its hours, by a clock that the test sets |
 | `local` | The Python tests as an ordinary user, with a queue that takes the reflink backend and the pinned nixpkgs offline |
+| `update` | Reboots for updates after an upgrade that a stand-in runs: one that needs no reboot, a job that is waited for, others that go on or start after the boot, a reboot called off, a manual pause and a deadline |
 | `notify` | Desktop notifications from the Home Manager module's service, shown by mako under a headless compositor, also for jobs that finished after a logout |
 | `ffmpeg` | `ffmpeg-segments`, without a virtual machine: a video encoded with an interruption and in shares, compared with its source frame by frame |
 | `module` | Module evaluation and generated configuration |

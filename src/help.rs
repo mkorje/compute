@@ -292,8 +292,9 @@ the GPU.",
         summary: "Resume a job, one worker or the whole fleet",
         usage: "compute resume ID\n       compute resume [--host WORKER]",
         details: "\
-Undo compute pause, or end a drain. Pauses by a worker's resource monitor
-are separate and end by themselves.",
+Undo compute pause, or end a drain. A worker that drains to reboot for an
+update stays up, until the next upgrade tries again. Pauses by a worker's
+resource monitor are separate and end by themselves.",
     },
     Page {
         name: "restore",

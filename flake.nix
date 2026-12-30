@@ -95,6 +95,10 @@
           inherit pkgs;
           module = self.nixosModules.default;
         };
+        update = import ./nix/update-test.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+        };
         limits = import ./nix/limits-test.nix {
           inherit pkgs;
           module = self.nixosModules.default;

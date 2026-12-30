@@ -226,10 +226,11 @@ DISK-GiB is queue capacity after the reserve and active commitments.
 
 STATE is online, draining, paused or unreachable. A paused worker says
 why: `manual`, `manual, GPU jobs only` or the monitor's reason, such as
-`monitor: io pressure`.
+`monitor: io pressure`. One that drains [for an
+update](workers.md#rebooting-for-updates) says `for a reboot`.
 
 `compute nodes --json` prints one record per worker, with `host`, `state`,
-`reason` (null unless paused), `cpus`, `free_cpus`, `load`,
+`reason` (null unless paused or draining for a reboot), `cpus`, `free_cpus`, `load`,
 `memory_bytes`, `free_memory_bytes`, `vram_bytes`, `gpu_running`, `criu`,
 `running`, `queued`, `arch`, `accelerator`, `kernel` and `disk_bytes`. An
 unreachable worker has only `host` and `state`.

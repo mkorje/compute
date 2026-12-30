@@ -60,6 +60,7 @@ let
   quota = cfg.worker.storage.quota;
   returning = hasQueue && cfg.worker.returnToSleep.enable;
   powerDir = "/var/lib/compute-power";
+  rebooting = hasQueue && cfg.worker.rebootForUpdates.enable;
   limited = hasQueue && quota != null;
   queueDir = "/var/lib/compute-queue";
   pressureDir = "/run/compute-pressure";
@@ -283,6 +284,23 @@ in
         description = "Seconds without work before powering off again.";
       };
     };
+    worker.rebootForUpdates = {
+      enable = lib.mkEnableOption ''
+        rebooting this worker when an installed update needs it. The worker
+        first stops starting jobs and waits for those that a reboot would
+        lose. The shutdown checkpoints the others, which resume after the
+        boot. nixos-upgrade.service starts this if system.autoUpgrade is
+        enabled, and any other update tool can start compute-reboot.service'';
+      deadline = mkOption {
+        type = types.nullOr (types.strMatching "[1-9][0-9]*[smhd]");
+        default = null;
+        example = "4h";
+        description = ''
+          Reboot after waiting this long, even if that ends jobs without
+          checkpoints. Null waits for as long as they take.
+        '';
+      };
+    };
     worker.readablePaths = mkOption {
       type = types.listOf (types.strMatching "/.*");
       default = [ ];
@@ -340,6 +358,15 @@ in
       {
         assertion = !cfg.worker.returnToSleep.enable || hasQueue;
         message = "worker.returnToSleep requires worker.enable.";
+      }
+      {
+        assertion = !cfg.worker.rebootForUpdates.enable || hasQueue;
+        message = "worker.rebootForUpdates requires worker.enable.";
+      }
+      {
+        assertion =
+          !rebooting || !config.system.autoUpgrade.enable || !config.system.autoUpgrade.allowReboot;
+        message = "worker.rebootForUpdates reboots for system.autoUpgrade itself, so turn off its allowReboot.";
       }
       {
         assertion =
@@ -593,6 +620,63 @@ in
             NoNewPrivileges = true;
           };
         };
+      }
+      // lib.optionalAttrs rebooting {
+        # A condition that fails skips the rest, without a failed unit.
+        compute-reboot = {
+          description = "Reboot for an update once compute's jobs allow it";
+          restartIfChanged = false;
+          serviceConfig = {
+            Type = "oneshot";
+            User = queueUser;
+            TimeoutStartSec = "infinity";
+            # A reload while this runs can make systemd skip any command after
+            # it, so it also checks that a reboot is still needed.
+            ExecCondition = lib.escapeShellArgs (
+              [
+                (lib.getExe' cfg.package "compute")
+                "queue-reboot"
+                "--system"
+                "/nix/var/nix/profiles/system"
+                "--after"
+                "nixos-upgrade.service"
+              ]
+              ++ lib.optionals (cfg.worker.rebootForUpdates.deadline != null) [
+                "--deadline"
+                cfg.worker.rebootForUpdates.deadline
+              ]
+              ++ lib.optionals (config.system.autoUpgrade.rebootWindow != null) [
+                "--window"
+                "${config.system.autoUpgrade.rebootWindow.lower}-${config.system.autoUpgrade.rebootWindow.upper}"
+              ]
+            );
+            # The shutdown can stop this unit before systemctl has its answer,
+            # which must not look like a reboot that was refused.
+            ExecStart = "+${pkgs.writeShellScript "compute-reboot" ''
+              trap "" TERM
+              exec ${config.systemd.package}/bin/systemctl reboot
+            ''}";
+            # An inhibitor can refuse the reboot.
+            ExecStopPost = pkgs.writeShellScript "compute-reboot-refused" ''
+              if test "$SERVICE_RESULT" != success; then
+                exec ${lib.getExe' cfg.package "compute"} queue-reboot --refused
+              fi
+            '';
+            ProtectSystem = "strict";
+            ReadWritePaths = [ queueDir ];
+            ProtectHome = true;
+            PrivateTmp = true;
+            PrivateNetwork = true;
+            NoNewPrivileges = true;
+          };
+        };
+      }
+      // lib.optionalAttrs (rebooting && config.system.autoUpgrade.enable) {
+        # One that failed may still have installed the system, and may fail each
+        # time until the reboot, so compute-reboot looks at how it failed.
+        nixos-upgrade.unitConfig = lib.genAttrs [ "OnSuccess" "OnFailure" ] (_: [
+          "compute-reboot.service"
+        ]);
       }
       // lib.optionalAttrs hasQueue {
         "compute-offer@" = {

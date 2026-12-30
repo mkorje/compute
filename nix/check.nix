@@ -35,6 +35,24 @@ let
     ];
   };
   inherit (host.config.systemd) services slices units;
+  updated =
+    (host.extendModules {
+      modules = [
+        {
+          services.compute.worker.rebootForUpdates = {
+            enable = true;
+            deadline = "4h";
+          };
+          system.autoUpgrade = {
+            enable = true;
+            rebootWindow = {
+              lower = "01:00";
+              upper = "05:00";
+            };
+          };
+        }
+      ];
+    }).config.systemd;
 in
 assert services.compute-queue.serviceConfig.User == "tester";
 assert services.compute-queue.serviceConfig.PrivateDevices;
@@ -57,6 +75,13 @@ assert !(services.compute-queue.serviceConfig ? SupplementaryGroups);
 assert host.config.users.groups.compute-energy.members == [ ];
 # Returning to sleep, and its polkit rule, are opt-in.
 assert !(services ? compute-return) && !host.config.security.polkit.enable;
+# A worker reboots for an update only if asked to, after an automatic upgrade.
+assert !(services ? compute-reboot);
+assert updated.services.nixos-upgrade.unitConfig.OnSuccess == [ "compute-reboot.service" ];
+assert updated.services.nixos-upgrade.unitConfig.OnFailure == [ "compute-reboot.service" ];
+assert nixpkgs.lib.hasSuffix
+  "/bin/compute queue-reboot --system /nix/var/nix/profiles/system --after nixos-upgrade.service --deadline 4h --window 01:00-05:00"
+  (updated.services.compute-reboot.serviceConfig.ExecCondition);
 assert
   builtins.match ".*ramReserve=auto.*" host.config.environment.etc."compute/capacity".text != null;
 assert nixpkgs.lib.hasInfix ''
@@ -75,4 +100,5 @@ pkgs.runCommand "compute-module-check" { } ''
   cp ${units."compute-queue.path".unit}/compute-queue.path "$out/"
   cp ${units."compute-queue.service".unit}/compute-queue.service "$out/"
   cp ${units."compute.slice".unit}/compute.slice "$out/"
+  cp ${updated.units."compute-reboot.service".unit}/compute-reboot.service "$out/"
 ''

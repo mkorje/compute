@@ -196,7 +196,9 @@ All client jobs go through one scheduler.
   checkpoints and have run here start again, such as retries. The probe
   reports it as a drain, with `reboot=1` for schedulers that know it.
   Resuming removes the marker, which tells the waiting process that the
-  reboot is off.
+  reboot is off. compute has no capabilities, so compute-reboot.service
+  itself reboots, after conditions that skip it if no reboot is needed or
+  it was called off.
 - Jobs can plant symlinks in their own directory, so open job files with
   open_job_file, replace them with publish and remove trees with
   btrfs::remove, which works relative to open directories. A running job

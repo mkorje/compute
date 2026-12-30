@@ -46,6 +46,86 @@ starts nothing new until `compute resume --host WORKER`. Draining an idle
 worker pauses it at once. A fleet `compute resume` ends every pause and
 drain.
 
+### Rebooting for updates
+
+A worker with `worker.rebootForUpdates.enable` reboots by itself when an
+installed update needs that, which means a new kernel, initrd or kernel
+modules. Set it beside `system.autoUpgrade`, whose own `allowReboot` must
+stay off:
+
+```nix
+system.autoUpgrade = {
+  enable = true;
+  flake = "github:you/dotfiles";
+  rebootWindow = { lower = "01:00"; upper = "06:00"; };
+};
+services.compute.worker.rebootForUpdates = {
+  enable = true;
+  deadline = "4h";
+};
+```
+
+Any other update tool can start `compute-reboot.service` once it has installed
+a new system, with `systemctl start --no-block`, since the service runs until
+the reboot. It waits while `nixos-upgrade.service` runs, though not for a
+`nixos-rebuild` by hand. If that unit failed before the bootloader had the new
+system, it gives up until the next upgrade. It does reboot if the system is
+installed but, say, a service could not start with it. After a repair by hand,
+`systemctl reset-failed nixos-upgrade.service` clears the failure. If the
+installed system needs no reboot, the service ends at once, as it does later if
+someone goes back to the running system meanwhile. A new `deadline` or window
+counts from the next start.
+
+Until the reboot, the worker starts no new jobs, and `compute nodes` shows it
+as `draining (for a reboot)`. The scheduler places the jobs that had not
+started elsewhere. A service that still runs an older build, from before you
+set this, may start some more until it ends. The worker does not wait for every
+job:
+
+- A job with a checkpoint goes on running. The shutdown saves it once more
+  and it resumes after the boot.
+- A job that has not saved its first checkpoint yet is asked for one, and the
+  worker waits until it has.
+- A job without checkpoints would be lost, so the worker waits for it to
+  finish. If it fails and has retries left, the next try waits for after the
+  boot.
+
+`deadline` limits that wait, and a job that still runs then is lost. The
+default, null, sets no limit. The job's log says from the start of the wait
+that it would not survive the reboot and how long the worker waits. A lost job
+ends as `interrupted (the worker rebooted for an update)` and is not retried,
+unless it was to have checkpoints and no [engine](checkpoints.md) could save
+its program. `journalctl -u compute-reboot` names it too. One that takes
+checkpoints but could not save its first in time ends as `failed (the worker
+rebooted for an update before the first checkpoint)`, unless it has a retry
+left. A job without a checkpoint that is paused, by you or by the worker's
+hours, can neither finish nor save one, so without a deadline the worker waits
+for that as well.
+
+If `system.autoUpgrade.rebootWindow` is set, the worker drains and reboots only
+within it. If it closes before the jobs allow the reboot, the worker goes back
+to normal and tries again in the next one. The deadline then starts anew, so
+choose one shorter than the window. Without a deadline, a job that outlasts
+every window keeps the worker from rebooting, and from starting other jobs in
+each of them. Logged-in users do not hold the reboot back, so choose a window
+in which nobody uses the machine. A program that blocks shutdowns, as with
+`systemd-inhibit`, does: the service then fails, and the worker goes on with
+its jobs until the next upgrade tries again.
+
+While the worker drains, `compute resume --host WORKER` calls the reboot off,
+as does a fleet `compute resume`. Before the window, stop
+`compute-reboot.service` on the worker instead, which then shows as failed. The
+update stays installed, and the next upgrade tries again. Your own pauses and
+drains stay as they are, also after the boot, so a paused worker reboots and
+comes back paused. A worker that compute woke stays up after such a reboot,
+since it no longer knows what to return to.
+
+An upgrade also replaces drivers while the old kernel still runs, and programs
+that then start on an NVIDIA GPU can fail until the reboot.
+`system.autoUpgrade.operation = "boot"` leaves the running system alone, but
+then an update that needs no reboot waits for the next one too. If the worker
+is also the scheduler, the whole fleet waits while it reboots.
+
 ## Waking workers
 
 `compute wake WORKER` makes the scheduler send one Wake-on-LAN packet at
