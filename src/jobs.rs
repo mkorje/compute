@@ -257,6 +257,10 @@ pub struct Usage<'a> {
     /// How long processes had waited for a CPU by then.
     queued: u64,
     pub limit: u64,
+    /// Whether to keep the job from outgrowing its expected size.
+    pub contained: bool,
+    /// The time the job spent held for others, which its limit leaves out.
+    waited: Duration,
     /// When to measure a GPU job's VRAM next, in milliseconds.
     gpu: Option<u64>,
 }
@@ -281,8 +285,14 @@ impl<'a> Usage<'a> {
             stretch: (0, 0),
             queued: 0,
             limit,
+            contained: false,
+            waited: Duration::ZERO,
             gpu: gpu.then_some(0),
         }
+    }
+    /// Leave TIME out of the job's running time.
+    pub fn waited(&mut self, time: Duration) {
+        self.waited += time;
     }
     /// The job's cgroup, where the worker delegates one.
     pub fn group(&self) -> Option<&'a crate::resources::Budget> {
@@ -290,7 +300,7 @@ impl<'a> Usage<'a> {
     }
     pub fn tick(&mut self, force: bool) -> bool {
         let ms = self.start.elapsed().as_millis() as u64;
-        let runtime = ms + self.previous;
+        let runtime = (ms + self.previous).saturating_sub(self.waited.as_millis() as u64);
         if ms - self.last >= 1000 || force {
             self.last = ms;
             put(self.dir, "runtime_ms", runtime);
@@ -504,12 +514,14 @@ fn pause_cause(dir: &Path, gpu: bool) -> Option<String> {
     if dir.join("paused").exists() {
         return Some("manual".into());
     }
-    // The monitor parks GPU jobs alone without pausing the queue.
-    queue::pause_cause(&queue::root()).or_else(|| {
-        (gpu && !queue::scheduling())
-            .then(queue::monitor_cause)
-            .flatten()
-    })
+    queue::pause_cause(&queue::root())
+        .or_else(|| queue::outgrown(dir).then(|| "waiting-to-run-alone".into()))
+        // The monitor parks GPU jobs alone without pausing the queue.
+        .or_else(|| {
+            (gpu && !queue::scheduling())
+                .then(queue::monitor_cause)
+                .flatten()
+        })
 }
 
 pub fn state(dir: &Path, gpu: bool) -> String {

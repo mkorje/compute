@@ -2,7 +2,7 @@
 use std::{fs, io, os::unix::process::CommandExt, process::Command};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Request {
     pub cpus: usize,
     pub memory: u64,
@@ -10,6 +10,11 @@ pub struct Request {
     pub gpu: bool,
     pub vram: u64,
     pub threads: usize,
+    /// The CPUs and RAM that the scheduler expects a job without --cpus or
+    /// --memory to use, or zero. They decide what runs beside it, and never
+    /// limit it as a request does.
+    pub expected_cpus: usize,
+    pub expected_memory: u64,
 }
 
 pub fn size(value: &str) -> Result<u64> {
@@ -46,6 +51,8 @@ pub struct Budget {
     applied: std::cell::Cell<u64>,
     /// The memory limit including room for parked GPU state.
     covered: std::cell::Cell<u64>,
+    /// Where the kernel slows the job's growth, if anywhere.
+    brake: std::cell::Cell<Option<u64>>,
 }
 
 /// Slack above a GPU job's measured footprint for parking it in host memory.
@@ -216,6 +223,7 @@ impl Budget {
             limit,
             applied: std::cell::Cell::new(100),
             covered: std::cell::Cell::new(limit),
+            brake: std::cell::Cell::new(None),
         };
         budget.refresh()?;
         if limit != 0 {
@@ -248,6 +256,19 @@ impl Budget {
         Ok(())
     }
 
+    /// Have the kernel slow the job down once it holds BYTES, or nowhere.
+    /// Unlike the limit, this never kills it.
+    pub fn brake(&self, bytes: Option<u64>) -> io::Result<()> {
+        // Free memory never stands still, so ignore small changes.
+        let bytes = bytes.map(|bytes| bytes.next_multiple_of(16 << 20));
+        if bytes != self.brake.get() {
+            let high = bytes.map_or_else(|| "max".into(), |bytes| bytes.to_string());
+            fs::write(self.path.join("memory.high"), high)?;
+            self.brake.set(bytes);
+        }
+        Ok(())
+    }
+
     /// Why the kernel killed the job's processes, if it ran out of memory.
     pub fn out_of_memory(&self) -> Option<Oom> {
         oom_cause(
@@ -264,10 +285,48 @@ impl Drop for Budget {
 }
 
 impl Request {
+    /// The CPUs to keep for the job beside others: those it requested, or
+    /// else those it is expected to use.
+    pub fn cores(&self) -> usize {
+        if self.cpus > 0 {
+            self.cpus
+        } else {
+            self.expected_cpus
+        }
+    }
+
+    /// The RAM to keep for the job, in the same way.
+    pub fn ram(&self) -> u64 {
+        if self.memory > 0 {
+            self.memory
+        } else {
+            self.expected_memory
+        }
+    }
+
+    /// Whether the job must run alone, since nobody knows what it needs.
+    pub fn alone(&self) -> bool {
+        self.cores() == 0 || self.ram() == 0
+    }
+
+    /// Whether the job could outgrow the RAM kept for it.
+    pub fn may_outgrow(&self) -> bool {
+        self.memory == 0 && !self.alone()
+    }
+
+    /// What the submitter requested, without what the job is expected to use.
+    pub fn requested(&self) -> Self {
+        Self {
+            expected_cpus: 0,
+            expected_memory: 0,
+            ..*self
+        }
+    }
+
     /// The host memory the job may need: its RAM, and for a GPU job room to
     /// park the VRAM it requested.
     pub fn host_memory(&self) -> u64 {
-        self.memory
+        self.ram()
             .saturating_add(if self.gpu { self.vram } else { 0 })
     }
 
@@ -277,6 +336,8 @@ impl Request {
             "threads" => self.threads = value.parse::<std::num::NonZeroUsize>()?.get(),
             "disk" => self.disk = size(value)?,
             "memory" => self.memory = size(value)?,
+            "expected-cpus" => self.expected_cpus = value.parse()?,
+            "expected-memory" => self.expected_memory = size(value)?,
             "vram" => {
                 self.vram = size(value)?;
                 self.gpu = true;
@@ -297,6 +358,10 @@ impl Request {
             ("disk", self.disk),
             ("vram", self.vram),
             ("threads", self.threads as u64),
+            // Workers from before these reject them, so the scheduler sends
+            // them only to those that know them.
+            ("expected-cpus", self.expected_cpus as u64),
+            ("expected-memory", self.expected_memory),
         ] {
             if n > 0 {
                 header.push_str(&format!(" {key}={n}"));
@@ -461,16 +526,28 @@ fn meminfo(info: &str, name: &str) -> u64 {
         * 1024
 }
 
+/// RAM that compute may still use, up to its shared limit.
 pub fn memory() -> u64 {
+    memory_below("memory.max", "memoryMax")
+}
+
+/// The same, up to where the kernel starts to slow all jobs down together.
+pub fn unslowed_memory() -> u64 {
+    memory_below("memory.high", "memoryHigh").min(memory())
+}
+
+// RAM that compute may still use before it reaches the line that the shared
+// slice keeps in FILE, or the policy under KEY while there is no slice.
+fn memory_below(file: &str, key: &str) -> u64 {
     let info = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let bytes = |name: &str| meminfo(&info, name);
     let available = bytes("MemAvailable:").saturating_sub(ram_reserve());
     let slice = std::path::Path::new(SLICE);
-    let limit = fs::read_to_string(slice.join("memory.max"))
+    let limit = fs::read_to_string(slice.join(file))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .or_else(|| {
-            let max = policy("memoryMax")?;
+            let max = policy(key)?;
             if let Some(percent) = max.strip_suffix('%') {
                 Some((bytes("MemTotal:") as f64 * percent.parse::<f64>().ok()? / 100.) as u64)
             } else if max == "infinity" {
@@ -513,6 +590,12 @@ fn unreclaimable(stat: &str) -> u64 {
     };
     let kernel = bytes("kernel").saturating_sub(bytes("slab_reclaimable"));
     bytes("anon") + bytes("shmem") + kernel
+}
+
+/// The RAM to keep for a job that has held BYTES: a quarter more, and 128 MiB
+/// for what varies in small jobs.
+pub fn with_headroom(bytes: u64) -> u64 {
+    bytes.saturating_add(bytes / 4).saturating_add(128 * MIB)
 }
 
 /// What a new job may request, given the memory compute may use now, the

@@ -86,6 +86,13 @@ const REFUSED: &[u8] = b"refused ";
 const LONGEST_FREEZE: Duration = Duration::from_secs(600);
 /// When a chosen job last freed its memory, in milliseconds.
 const EVICTED: &str = "evicted";
+/// Marks a job that outgrew the size it was expected to have, and so needs
+/// the worker to itself like a job of unknown size. It reads "waiting" while
+/// the job waits for that.
+const OUTGROWN: &str = "outgrown";
+/// The RAM kept for a job that has grown past its expected size.
+const KEPT: &str = "kept_memory";
+const WAITING: &[u8] = b"waiting";
 /// How long the worker waits after freeing memory before it chooses more
 /// jobs, so that the monitor's readings catch up.
 const SETTLE: Duration = Duration::from_secs(10);
@@ -671,14 +678,14 @@ impl Pause {
     /// which checkpoints and stops the job.
     fn read(root: &Path, dir: &Path) -> Option<Self> {
         Self::decide(
-            dir.join("paused").exists(),
+            dir.join("paused").exists() || outgrown(dir),
             manual_pause(root).as_deref(),
             automatic_pause().as_deref(),
             || dir.join(EVICT).exists(),
         )
     }
 
-    /// Combine a pause of the job alone, the queue-wide MANUAL pause and the
+    /// Combine a pause of this JOB alone, the queue-wide MANUAL pause and the
     /// monitor's AUTOMATIC one. A pause for memory alone stops only the jobs
     /// the worker chose to free it.
     fn decide(
@@ -773,7 +780,7 @@ fn choose_victims(root: &Path, shortfall: u64) -> Result<()> {
             memory: if measured > 0 {
                 measured
             } else {
-                job.request.memory
+                job.request.ram()
             },
             rank: rank(&dir),
             frees: job.interval != 0 && mark.as_deref() != Some(b"suspended"),
@@ -786,6 +793,128 @@ fn choose_victims(root: &Path, shortfall: u64) -> Result<()> {
         if !dir.join(EVICT).exists() {
             publish(&dir, EVICT, b"")?;
         }
+    }
+    Ok(())
+}
+
+/// Whether the job in DIR outgrew its expected size and waits for the other
+/// jobs to end.
+pub fn outgrown(dir: &Path) -> bool {
+    read_job_file(&dir.join(OUTGROWN)).is_ok_and(|state| state == WAITING)
+}
+
+/// A running job, as those beside it see it.
+struct Neighbor {
+    id: String,
+    /// The host memory kept for it.
+    kept: u64,
+    /// It could outgrow its expected size, and keeps its memory while it
+    /// waits, since it has no checkpoints.
+    stays: bool,
+}
+
+/// How much a job that may outgrow its expected size can hold beside OTHERS.
+/// Of the memory still AVAILABLE and that already TAKEN by jobs, it may use
+/// what is kept for none of them. If several jobs that stay in memory filled
+/// the worker together, none could go on, so all but the largest leave half
+/// of the worker.
+fn room(job: &Neighbor, others: &[Neighbor], available: u64, taken: u64) -> u64 {
+    let kept = |sum: u64, job: &Neighbor| sum.saturating_add(job.kept);
+    let requested = others.iter().fold(job.kept, kept);
+    let unclaimed = crate::resources::unreserved(available, requested, taken);
+    let first = !job.stays
+        || others
+            .iter()
+            .all(|other| !other.stays || (other.kept, &job.id) < (job.kept, &other.id));
+    job.kept.saturating_add(if first {
+        unclaimed
+    } else {
+        unclaimed.saturating_sub(available.saturating_add(taken) / 2)
+    })
+}
+
+/// Keep the job in DIR, whose size only earlier runs tell, from taking the
+/// memory kept for others. It may use what nobody has claimed, and what it
+/// grows into is kept for it from then on, so that no later job takes it.
+/// Past that the kernel slows it down, and here it pauses until it can run
+/// alone. That frees its memory if it has checkpoints, and otherwise ends
+/// its growth.
+fn contain(root: &Path, dir: &Path, group: &crate::resources::Budget) -> Result<()> {
+    use crate::resources::{gib, held, unslowed_memory, with_headroom};
+    if dir.join(OUTGROWN).exists() {
+        return Ok(group.brake(None)?);
+    }
+    let guard = File::open(root.join("pending"))?;
+    guard.lock()?;
+    let (mut own, mut others) = (None, Vec::new());
+    for Queued { id, job, lock } in queued(root)? {
+        if lock.is_some() {
+            continue;
+        }
+        let other = root.join(&id);
+        let request = expected(&other, &job.request);
+        let neighbor = Neighbor {
+            id,
+            kept: request.host_memory(),
+            stays: job.interval == 0 && request.may_outgrow(),
+        };
+        if other == dir {
+            own = Some((neighbor, request.ram()));
+        } else {
+            others.push(neighbor);
+        }
+    }
+    let Some((job, ram)) = own else {
+        return Ok(());
+    };
+    let holding = group.held();
+    let room = (!others.is_empty()).then(|| room(&job, &others, unslowed_memory(), held()));
+    group.brake(room)?;
+    if room.is_none_or(|room| holding < room / 10 * 9) {
+        // Whatever it parks from the GPU is already counted.
+        let grown = with_headroom(holding)
+            .min(room.unwrap_or(u64::MAX))
+            .saturating_sub(job.kept - ram);
+        // Publishing syncs the disk, so follow in steps.
+        if grown >= ram.saturating_add(16 << 20) {
+            publish(dir, KEPT, grown.to_string().as_bytes())?;
+        }
+        return Ok(());
+    }
+    // Under the lock, so that no further job starts meanwhile.
+    publish(dir, OUTGROWN, WAITING)?;
+    group.brake(None)?;
+    note(
+        dir,
+        &format!(
+            "holds {}, more than its earlier runs, and other jobs need the rest, \
+             so it waits to run alone",
+            gib(holding)
+        ),
+    );
+    Ok(())
+}
+
+/// Let the waiting job in DIR go on once the others have ended. If they all
+/// wait too, the one that holds the most goes first, since what the rest
+/// hold is out of its reach.
+fn let_go(root: &Path, dir: &Path) -> Result<()> {
+    let guard = File::open(root.join("pending"))?;
+    guard.lock()?;
+    let holds = |dir: &Path| {
+        crate::jobs::read(dir, crate::jobs::HELD)
+            .parse::<u64>()
+            .unwrap_or(0)
+    };
+    let own = holds(dir);
+    let first = queued(root)?.iter().all(|other| {
+        let path = root.join(&other.id);
+        other.lock.is_some()
+            || path == dir
+            || (outgrown(&path) && (holds(&path), dir) < (own, &path))
+    });
+    if first && !survey(root)?.returning(root) {
+        publish(dir, OUTGROWN, b"")?;
     }
     Ok(())
 }
@@ -1210,6 +1339,8 @@ struct Launch {
     interval: u32,
     criu: bool,
     gpu: bool,
+    /// Whether to keep the job from outgrowing its expected size.
+    contained: bool,
     limit: u64,
     restoring: bool,
     preflight: Option<Duration>,
@@ -1324,6 +1455,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         interval,
         criu,
         gpu,
+        contained,
         limit,
         restoring,
         preflight,
@@ -1345,6 +1477,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         .spawn()?;
     drop(keeper);
     let mut usage = crate::jobs::Usage::new(dir, budget.as_ref(), limit, restoring, gpu);
+    usage.contained = contained;
     let preflight = Preflight {
         after: preflight,
         restoring: (preflight.is_some() && restoring).then(|| survival(dir)),
@@ -1447,7 +1580,9 @@ fn prepare(
     open_job_file(&report, OpenOptions::new().create(true).append(true))?;
     command.env("COMPUTE_PROGRESS", &report);
     request.apply(&mut command, cores)?;
-    let budget = crate::resources::Budget::attach(&mut command, request.memory, request.cpus)?;
+    // Quotas are a share of the job's CPUs, also of those it is expected to
+    // use.
+    let budget = crate::resources::Budget::attach(&mut command, request.memory, request.cores())?;
     // A restore brings GPU state back through host memory.
     if let Some(budget) = &budget {
         budget.cover(parking(dir, &request))?;
@@ -1495,6 +1630,10 @@ fn prepare(
         if dir.join("cancel").exists() {
             return Ok(Err(Outcome::Finished("cancelled".into())));
         }
+        // It starts only once it has the worker to itself.
+        if outgrown(dir) {
+            publish(dir, OUTGROWN, b"")?;
+        }
         if !dir.join("started_at").exists() {
             publish(dir, "started_at", timestamp().as_bytes())?;
         }
@@ -1509,6 +1648,7 @@ fn prepare(
         interval,
         criu,
         gpu: request.gpu,
+        contained: request.may_outgrow(),
         limit: meta.limit,
         restoring: state.exists(),
         preflight: match meta.preflight.unwrap_or(DEFAULT_PREFLIGHT) {
@@ -1647,6 +1787,12 @@ fn watch(
                 && let Err(err) = choose_victims(root, shortfall)
             {
                 eprintln!("compute: cannot choose jobs to free memory: {err}");
+            }
+            if usage.contained
+                && let Some(group) = usage.group()
+                && let Err(err) = contain(root, dir, group)
+            {
+                eprintln!("compute: cannot compare a job with its expected size: {err}");
             }
             if crate::storage::check(root, 0).is_err() {
                 supervise::signal_all(supervise::SIGSTOP)?;
@@ -1921,7 +2067,7 @@ fn pause_running(
     child: &mut Child,
     checkpointed: bool,
     Pause { gpu, evicting }: Pause,
-    usage: &crate::jobs::Usage<'_>,
+    usage: &mut crate::jobs::Usage<'_>,
 ) -> Result<Option<Outcome>> {
     if evicting {
         note(dir, "chosen to free memory");
@@ -1986,9 +2132,16 @@ fn pause_running(
         // Suspension frees nothing, so the worker chooses other jobs too.
         publish(dir, EVICT, b"suspended")?;
     }
+    // A job held for the sake of others loses none of its time limit.
+    let waiting = outgrown(dir).then(Instant::now);
     let mut retry = Instant::now() + Duration::from_secs(5);
     // ExecStop needs a running job to checkpoint it.
     while pause_wanted(root, dir) && (!gpu || gpu_pause(root)) && !crate::shutdown::stopping() {
+        if outgrown(dir)
+            && let Err(err) = let_go(root, dir)
+        {
+            eprintln!("compute: cannot tell whether a job can run alone: {err}");
+        }
         if dir.join("cancel").exists() {
             let _ = fs::remove_file(dir.join(GPU_HELD));
             return cancel_running(dir, child).map(Some);
@@ -2001,6 +2154,9 @@ fn pause_running(
             supervise::signal_all(supervise::SIGSTOP)?;
         }
         std::thread::sleep(Duration::from_millis(500));
+    }
+    if let Some(since) = waiting {
+        usage.waited(since.elapsed());
     }
     let _ = fs::remove_file(dir.join(GPU_HELD));
     let _ = fs::remove_file(dir.join(EVICT));
@@ -2091,6 +2247,9 @@ pub struct Capacity {
     /// reserve.
     pub withheld: usize,
     pub memory: u64,
+    /// Of that, what lies past the line where the kernel slows down all of
+    /// compute. A job that could outgrow its size keeps below it.
+    pub slowed: u64,
     pub disk: u64,
     pub running: usize,
     /// A running job holds the GPU.
@@ -2143,6 +2302,7 @@ impl Default for Capacity {
             cpus: 0,
             withheld: 0,
             memory: 0,
+            slowed: 0,
             disk: 0,
             running: 0,
             gpu: false,
@@ -2171,7 +2331,7 @@ impl Capacity {
     }
 
     /// Whether a job with this request, needing NEEDED bytes of disk, can
-    /// start now. A job without CPU or memory requests runs alone.
+    /// start now. A job of unknown size runs alone.
     pub fn admits(&self, r: &crate::resources::Request, needed: u64) -> bool {
         self.shortfall(r, needed).is_none()
     }
@@ -2179,20 +2339,29 @@ impl Capacity {
     /// Why a job with this request cannot start now, if it cannot.
     pub fn shortfall(&self, r: &crate::resources::Request, needed: u64) -> Option<String> {
         use crate::resources::gib;
+        // What a job is expected to use only decides what may run beside it,
+        // so an idle worker takes it in any case.
+        let r = &if self.running == 0 { r.requested() } else { *r };
         let room = self.room(r.gpu);
+        let memory = if r.may_outgrow() {
+            self.memory.saturating_sub(self.slowed)
+        } else {
+            self.memory
+        };
         Some(if needed >= self.disk {
             format!(
                 "{} of disk space free, needs {}",
                 gib(self.disk),
                 gib(needed)
             )
-        } else if self.running > 0 && (r.cpus == 0 || r.memory == 0) {
-            "busy, and a job without --cpus and --memory runs alone".into()
+        } else if self.running > 0 && r.alone() {
+            "busy, and a job without --cpus and --memory runs alone until compute has measured one"
+                .into()
         } else if r.gpu && self.gpu {
             "GPU in use".into()
         } else if !r.gpu && self.slots == 0 {
             "running maxJobs jobs".into()
-        } else if r.host_memory() > self.memory {
+        } else if r.host_memory() > memory {
             let park = if r.gpu && r.vram > 0 {
                 format!(", {} of it to park its VRAM", gib(r.vram))
             } else {
@@ -2200,13 +2369,13 @@ impl Capacity {
             };
             format!(
                 "{} RAM free, needs {}{park}",
-                gib(self.memory),
+                gib(memory),
                 gib(r.host_memory())
             )
-        } else if r.cpus > room && self.limited && r.cpus <= self.cpus {
+        } else if r.cores() > room && self.limited && r.cores() <= self.cpus {
             "its monitor is limiting CPU use".into()
-        } else if r.cpus > room {
-            format!("{room} CPUs free, needs {}", r.cpus)
+        } else if r.cores() > room {
+            format!("{room} CPUs free, needs {}", r.cores())
         } else {
             return None;
         })
@@ -2223,21 +2392,21 @@ impl Capacity {
         } else {
             self.slots = self.slots.saturating_sub(1);
         }
-        // A job that made no requests leaves nothing for others.
-        if r.cpus == 0 || r.memory == 0 {
+        // A job of unknown size leaves nothing for others.
+        if r.alone() {
             (self.cpus, self.memory) = (0, 0);
         }
-        self.cpus = self.cpus.saturating_sub(r.cpus);
+        self.cpus = self.cpus.saturating_sub(r.cores());
         self.memory = self.memory.saturating_sub(r.host_memory());
     }
 
-    /// Note that a job counted here ends within SECONDS. One without
-    /// requests runs alone, so what it frees is unknown and beside the point.
+    /// Note that a job counted here ends within SECONDS. One of unknown size
+    /// runs alone, so what it frees is unknown and beside the point.
     pub fn expect(&mut self, r: &crate::resources::Request, seconds: u64) {
-        if r.cpus > 0 && r.memory > 0 {
+        if !r.alone() {
             self.ends.push(End {
                 seconds,
-                cpus: r.cpus,
+                cpus: r.cores(),
                 memory: r.host_memory(),
                 gpu: r.gpu,
             });
@@ -2297,55 +2466,125 @@ fn disk_needed(dir: &Path, job: &Submission) -> u64 {
     crate::storage::budget(job)
 }
 
+// A job in the queue. The survey holds the lock of one that no drain runs.
+struct Queued {
+    id: String,
+    job: Submission,
+    lock: Option<File>,
+}
+
+// The queue's jobs, under the pending lock.
+fn queued(root: &Path) -> Result<Vec<Queued>> {
+    let mut jobs = Vec::new();
+    for id in ids(&root.join("pending"))? {
+        let dir = root.join(&id);
+        let lock = File::open(&dir)?;
+        let job = decode(&read_job_file(&dir.join("command"))?)?;
+        let lock = match lock.try_lock() {
+            Ok(()) => Some(lock),
+            // Not a drain, but someone who only looks at the job.
+            Err(std::fs::TryLockError::WouldBlock) if !dir.join("cores").exists() => continue,
+            Err(std::fs::TryLockError::WouldBlock) => None,
+            Err(e) => return Err(e.into()),
+        };
+        jobs.push(Queued { id, job, lock });
+    }
+    Ok(jobs)
+}
+
+// What admission keeps for the job in DIR with REQUEST. A GPU job keeps host
+// memory free to park what it holds on the device, and a job that grew past
+// its expected size keeps what it grew into.
+fn expected(dir: &Path, request: &crate::resources::Request) -> crate::resources::Request {
+    let mut request = *request;
+    request.vram = parking(dir, &request);
+    if request.may_outgrow() {
+        let kept = crate::jobs::read(dir, KEPT).parse().unwrap_or(0);
+        request.expected_memory = request.expected_memory.max(kept);
+    }
+    request
+}
+
 // A queued job that no drain is running, held locked during a claim.
 struct Idle {
     id: String,
     lock: File,
     job: Submission,
     needed: u64,
+    /// It ran and outgrew its expected size, so it is next and needs the
+    /// worker to itself.
+    outgrown: bool,
 }
 
-// Survey the queue under the pending lock. Returns the free capacity with
-// the free cores, and the jobs no drain is running.
-fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
-    let pending = root.join("pending");
+// What a survey of the queue finds.
+struct Survey {
+    capacity: Capacity,
+    /// The free cores.
+    cores: Vec<usize>,
+    /// The jobs that no drain is running.
+    idle: Vec<Idle>,
+    /// A job waits in memory to run alone. The capacity counts what is kept
+    /// for it, which leaves room only for jobs that ran beside it.
+    waiting: bool,
+}
+
+impl Survey {
+    /// Whether the worker can go on with a job that has stopped for a moment,
+    /// such as one whose checkpoint is put to the test. Those that wait to run
+    /// alone wait for it too, or it would lose its place to them.
+    fn returning(&self, root: &Path) -> bool {
+        let draining = draining(root);
+        self.idle.iter().any(|j| {
+            let dir = root.join(&j.id);
+            !j.outgrown
+                && begun(&dir)
+                && ready(&dir, &j.job, None, draining)
+                && self.capacity.admits(&j.job.request, j.needed)
+        })
+    }
+}
+
+// Survey the queue under the pending lock.
+fn survey(root: &Path) -> Result<Survey> {
     let mut cores = crate::resources::cores()?;
     let total = cores.len();
     let mut requested = 0;
     let mut disk = crate::storage::available(root)?;
     let mut running = 0;
     let mut gpu = false;
-    let mut exclusive = false;
+    let (mut exclusive, mut waiting, mut active) = (false, false, false);
     let mut slots = crate::resources::max_jobs();
     let mut timed = Capacity::default();
     let mut idle = Vec::new();
-    for id in ids(&pending)? {
+    for Queued { id, mut job, lock } in queued(root)? {
         let dir = root.join(&id);
-        let lock = File::open(&dir)?;
-        let mut job = decode(&read_job_file(&dir.join("command"))?)?;
         let needed = disk_needed(&dir, &job);
-        // A GPU job keeps host memory free to park what it holds on the device.
-        job.request.vram = parking(&dir, &job.request);
-        match lock.try_lock() {
-            Ok(()) => idle.push(Idle {
+        job.request = expected(&dir, &job.request);
+        let suspended = lock.is_none() && outgrown(&dir);
+        waiting |= suspended;
+        active |= lock.is_none() && !suspended;
+        let outgrown = dir.join(OUTGROWN).exists();
+        if outgrown && !suspended {
+            job.request = job.request.requested();
+        }
+        match lock {
+            Some(lock) => idle.push(Idle {
                 id,
                 lock,
                 job,
                 needed,
+                outgrown,
             }),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if !dir.join("cores").exists() {
-                    continue;
-                }
+            None => {
                 let r = &job.request;
                 running += 1;
-                exclusive |= r.cpus == 0 || r.memory == 0;
+                exclusive |= r.alone();
                 gpu |= r.gpu;
                 if !r.gpu {
                     slots = slots.saturating_sub(1);
                 }
                 requested += r.host_memory();
-                if let Some(seconds) = time_left(&dir, &job) {
+                if let Some(seconds) = time_left(&dir, &job).filter(|_| !suspended) {
                     timed.expect(r, seconds);
                 }
                 disk = disk.saturating_sub(needed);
@@ -2356,22 +2595,22 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
                     cores.retain(|n| *n != cpu);
                 }
             }
-            Err(e) => return Err(e.into()),
         }
     }
-    let memory = crate::resources::unreserved(
-        crate::resources::memory(),
-        requested,
-        crate::resources::held(),
-    );
-    // A job that made no requests leaves nothing for others.
+    let held = crate::resources::held();
+    let unreserved = |available| crate::resources::unreserved(available, requested, held);
+    let memory = unreserved(crate::resources::memory());
+    let slowed = memory.saturating_sub(unreserved(crate::resources::unslowed_memory()));
+    // A job of unknown size leaves nothing for others.
     if exclusive {
         cores.clear();
     }
     let cpus = cores.len();
     // Further jobs need their CPUs beside what other work uses and a
     // reserve, and none start while the monitor holds back compute's CPU use.
-    let (withheld, limited) = if crate::pressure::enabled() {
+    // Beside suspended jobs alone, the next is as good as the first.
+    let first = waiting && !active;
+    let (withheld, limited) = if crate::pressure::enabled() && !first {
         match crate::pressure::other_cpus() {
             Some(other) if crate::pressure::quota() >= 100 => (
                 cpus - crate::resources::spare(cpus, total, other, crate::resources::cpu_reserve()),
@@ -2386,6 +2625,7 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
         cpus,
         withheld,
         memory: if exclusive { 0 } else { memory },
+        slowed: if exclusive { 0 } else { slowed },
         disk,
         running,
         gpu,
@@ -2393,7 +2633,12 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
         limited,
         ends: timed.ends,
     };
-    Ok((capacity, cores, idle))
+    Ok(Survey {
+        capacity,
+        cores,
+        idle,
+        waiting,
+    })
 }
 
 // Whether a drain for SLOT, or any drain without one, would start the job.
@@ -2411,12 +2656,21 @@ fn ready(dir: &Path, job: &Submission, slot: Option<&str>, draining: bool) -> bo
 pub fn capacity(root: &Path) -> Result<Capacity> {
     let guard = File::open(root.join("pending"))?;
     guard.lock()?;
-    let (mut capacity, _, mut idle) = survey(root)?;
+    let Survey {
+        mut capacity,
+        mut idle,
+        waiting,
+        ..
+    } = survey(root)?;
+    if waiting {
+        (capacity.cpus, capacity.memory, capacity.slowed) = (0, 0, 0);
+    }
     let draining = draining(root);
     idle.retain(|j| ready(&root.join(&j.id), &j.job, None, draining));
-    idle.sort_by_cached_key(|j| rank(&root.join(&j.id)));
+    idle.sort_by_cached_key(|j| (!j.outgrown, rank(&root.join(&j.id))));
     for job in idle {
-        if capacity.admits(&job.job.request, job.needed) {
+        // Nothing starts ahead of a job that waits to run alone.
+        if job.outgrown || capacity.admits(&job.job.request, job.needed) {
             capacity.commit(&job.job.request, job.needed);
             if let Some(seconds) = time_left(&root.join(&job.id), &job.job) {
                 capacity.expect(&job.job.request, seconds);
@@ -2429,20 +2683,38 @@ pub fn capacity(root: &Path) -> Result<Capacity> {
 fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     let guard = File::open(root.join("pending"))?;
     guard.lock()?;
-    let (capacity, mut cores, idle) = survey(root)?;
+    let survey = survey(root)?;
     let draining = draining(root);
+    let returning = survey.returning(root);
+    let Survey {
+        capacity,
+        mut cores,
+        idle,
+        waiting: suspended,
+    } = survey;
+    // Smaller jobs could otherwise keep one that waits to run alone waiting.
+    let alone = idle
+        .iter()
+        .any(|j| j.outgrown && ready(&root.join(&j.id), &j.job, None, draining));
     let mut waiting = Vec::new();
     for Idle {
         id,
         lock,
         job,
         needed,
+        outgrown,
     } in idle
     {
         let dir = root.join(&id);
         if dir.join("result").exists() || dir.join("cancel").exists() {
             finish(root, &id, "cancelled")?;
-        } else if ready(&dir, &job, slot, draining) {
+        } else if ready(&dir, &job, slot, draining)
+            && if suspended || (alone && returning) {
+                !outgrown && begun(&dir)
+            } else {
+                outgrown == alone
+            }
+        {
             waiting.push((id, job.request, needed));
         }
         drop(lock);
@@ -2468,7 +2740,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         let lock = File::open(&dir)?;
         lock.lock()?;
         publish(root, LAST_START, now.to_string().as_bytes())?;
-        cores.truncate(r.cpus);
+        cores.truncate(r.cores());
         publish(
             &dir,
             "cores",
@@ -2857,6 +3129,7 @@ mod tests {
             cpus: 3,
             withheld: 2,
             memory: 4 << 30,
+            slowed: 0,
             disk: u64::MAX,
             running: 1,
             gpu: true,
@@ -2987,6 +3260,85 @@ mod tests {
         };
         idle.commit(&alone.request, 0);
         assert_eq!((idle.cpus, idle.memory), (0, 0));
+    }
+
+    #[test]
+    fn a_job_of_expected_size_runs_beside_others() {
+        let expecting = |args: &[&str], cpus, memory| {
+            let mut job = submission(&[args, &["--", "true"]].concat()).unwrap();
+            job.request.expected_cpus = cpus;
+            job.request.expected_memory = memory;
+            decode(&job.encode()).unwrap().request
+        };
+        let small = expecting(&[], 2, 1 << 30);
+        assert_eq!((small.expected_cpus, small.expected_memory), (2, 1 << 30));
+        let idle = Capacity {
+            cpus: 6,
+            memory: 4 << 30,
+            disk: 100,
+            ..Capacity::default()
+        };
+        let mut free = idle.clone();
+        free.commit(&small, 0);
+        assert!(free.admits(&small, 0));
+        free.expect(&small, 60);
+        assert_eq!(free.ends, ["60:2:1073741824:0".parse().unwrap()]);
+        free.commit(&small, 0);
+        assert_eq!((free.cpus, free.memory), (2, 2 << 30));
+        // Whatever it is expected to use, it can have an idle worker.
+        let large = expecting(&[], 64, 1 << 40);
+        assert!(idle.admits(&large, 0));
+        let reason = free.shortfall(&large, 0);
+        assert_eq!(
+            reason.as_deref(),
+            Some("2.0 GiB RAM free, needs 1024.0 GiB")
+        );
+        // It keeps below where the kernel slows all jobs down, unlike a job
+        // that asked for its memory.
+        let tight = Capacity {
+            slowed: 3 << 30,
+            ..free.clone()
+        };
+        let asked = expecting(&["--cpus", "1", "--memory", "1G"], 0, 0);
+        assert!(!tight.admits(&small, 0) && tight.admits(&asked, 0));
+        let reason = tight.shortfall(&small, 0);
+        assert_eq!(reason.as_deref(), Some("0.0 GiB RAM free, needs 1.0 GiB"));
+        // Requests win over what earlier runs used, and one that nobody can
+        // tell still leaves the job alone.
+        let both = expecting(&["--cpus", "1", "--memory", "3G"], 2, 1 << 30);
+        assert_eq!((both.cores(), both.ram()), (1, 3 << 30));
+        assert!(!both.may_outgrow() && small.may_outgrow());
+        assert!(expecting(&["--cpus", "1"], 0, 0).alone());
+        assert!(!expecting(&["--cpus", "1"], 0, 1 << 30).alone());
+    }
+
+    #[test]
+    fn a_job_that_outgrows_its_size_leaves_others_their_memory() {
+        let job = |id: &str, kept, stays| Neighbor {
+            id: id.into(),
+            kept,
+            stays,
+        };
+        // Of 100, 60 are held and 70 promised, so 30 are left.
+        let (available, taken) = (40, 60);
+        let alone = job("a", 20, true);
+        assert_eq!(room(&alone, &[job("b", 50, false)], available, taken), 50);
+        // Beside others that would also stay, only the largest takes that,
+        // or the oldest of equals. The rest keep what they have.
+        let pair = [job("a", 35, true), job("b", 35, true)];
+        assert_eq!(room(&pair[0], &pair[1..], available, taken), 65);
+        assert_eq!(room(&pair[1], &pair[..1], available, taken), 35);
+        let grown = job("b", 50, true);
+        assert_eq!(room(&grown, &[job("a", 20, true)], available, taken), 80);
+        assert_eq!(room(&alone, &[grown], available, taken), 20);
+        // On a worker with room to spare, they can grow a little too.
+        let small = [job("a", 10, true), job("b", 10, true)];
+        assert_eq!(room(&small[1], &small[..1], 90, 10), 40);
+        // One that frees its memory while it waits need not hold back.
+        let frees = job("c", 20, false);
+        assert_eq!(room(&frees, &[job("a", 50, true)], available, taken), 50);
+        // A newcomer that took all the rest leaves it what is kept for it.
+        assert_eq!(room(&alone, &[job("d", 80, false)], available, taken), 20);
     }
 
     #[test]

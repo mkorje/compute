@@ -36,6 +36,9 @@ pub struct Load {
     arch: String,
     accel: String,
     kernel: String,
+    /// Whether it knows what jobs without requests are expected to use.
+    /// Older workers refuse a job that says so, and run it alone.
+    expects: bool,
     /// What running jobs leave free, from workers that report it.
     free: Option<Capacity>,
 }
@@ -44,10 +47,10 @@ impl Load {
     fn parse(line: &str) -> Option<Self> {
         let (mut queued, mut paused, mut cpus, mut load) = (None, None, None, None);
         let (mut memory, mut vram, mut criu, mut draining) = (0, None, false, false);
-        let (mut disk, mut pause) = (None, None);
+        let (mut disk, mut pause, mut expects) = (None, None, false);
         let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
             (None, None, None, false);
-        let (mut withheld, mut slots, mut limited) = (0, usize::MAX, false);
+        let (mut withheld, mut slots, mut limited, mut slowed) = (0, usize::MAX, false, 0);
         let mut ends = Vec::new();
         let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
         for field in line.split_whitespace() {
@@ -60,6 +63,7 @@ impl Load {
                 ("memory", value) => memory = value.parse().ok()?,
                 ("vram", value) => vram = value.parse().ok(),
                 ("criu", value) => criu = value == "1",
+                ("expects", value) => expects = value == "1",
                 ("draining", value) => draining = value == "1",
                 ("pause", value) => pause = Some(value.to_owned()),
                 ("running", value) => running = value.parse().ok(),
@@ -67,6 +71,7 @@ impl Load {
                 ("withheld_cpus", value) => withheld = value.parse().ok()?,
                 ("free_slots", value) => slots = value.parse().ok()?,
                 ("cpu_limited", value) => limited = value == "1",
+                ("slowed_memory", value) => slowed = value.parse().ok()?,
                 ("free_memory", value) => free_memory = value.parse().ok(),
                 ("ends", value) => {
                     ends = value
@@ -96,12 +101,14 @@ impl Load {
             kernel,
             vram,
             criu,
+            expects,
             // Older workers report no capacity.
             free: (|| {
                 Some(Capacity {
                     cpus: free_cpus?,
                     withheld,
                     memory: free_memory?,
+                    slowed,
                     disk: disk?,
                     running: running?,
                     gpu: gpu_running,
@@ -111,6 +118,15 @@ impl Load {
                 })
             })(),
         })
+    }
+
+    /// What the worker counts for the job.
+    fn request(&self, job: &Submission) -> resources::Request {
+        if self.expects {
+            job.request
+        } else {
+            job.request.requested()
+        }
     }
 
     fn fits(&self, job: &Submission) -> Result<()> {
@@ -217,7 +233,9 @@ impl Load {
             return wait(&self.label());
         }
         match &self.free {
-            Some(free) => free.shortfall(&job.request, needed).and_then(|t| wait(&t)),
+            Some(free) => free
+                .shortfall(&self.request(job), needed)
+                .and_then(|t| wait(&t)),
             None if self.queued > 0 => wait("busy"),
             None if self.disk.is_some_and(|n| n <= needed) => wait("too little disk for the input"),
             None => None,
@@ -227,11 +245,12 @@ impl Load {
     /// Count a job assigned to this worker until the next probe.
     fn commit(&mut self, job: &Submission, input: u64) {
         self.queued += 1;
+        let request = self.request(job);
         if let Some(free) = &mut self.free {
             let needed = crate::storage::budget(job).saturating_add(input);
-            free.commit(&job.request, needed);
+            free.commit(&request, needed);
             if job.meta.limit > 0 {
-                free.expect(&job.request, job.meta.limit);
+                free.expect(&request, job.meta.limit);
             }
         }
     }
@@ -246,7 +265,7 @@ impl Load {
             return None;
         }
         let needed = crate::storage::budget(job).saturating_add(input);
-        free.opens(&job.request, needed)
+        free.opens(&self.request(job), needed)
     }
 }
 
@@ -286,6 +305,7 @@ fn local(probe_gpu: bool) -> Result<Load> {
             None
         },
         criu: resources::policy("criu").as_deref() == Some("1"),
+        expects: true,
         free: Some(free),
     })
 }
@@ -319,6 +339,7 @@ pub fn report() -> Result<()> {
         arch,
         accel,
         kernel,
+        expects,
         free,
     } = local(true)?;
     let free = free.unwrap_or_default();
@@ -333,6 +354,9 @@ pub fn report() -> Result<()> {
     } else {
         format!(" free_slots={}", free.slots)
     };
+    if free.slowed > 0 {
+        extra += &format!(" slowed_memory={}", free.slowed);
+    }
     if let Some(pause) = pause.filter(|_| paused) {
         extra += &format!(" pause={pause}");
     }
@@ -341,7 +365,7 @@ pub fn report() -> Result<()> {
         extra += &format!(" ends={}", ends.join(","));
     }
     println!(
-        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={}{extra}",
+        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={} expects={}{extra}",
         // Older schedulers skip a draining worker as paused.
         u8::from(paused || draining),
         u8::from(draining),
@@ -354,6 +378,7 @@ pub fn report() -> Result<()> {
         u8::from(free.gpu),
         free.withheld,
         u8::from(free.limited),
+        u8::from(expects),
     );
     Ok(())
 }
@@ -700,6 +725,7 @@ mod tests {
             disk: None,
             vram: None,
             criu: false,
+            expects: false,
             free: None,
         })
     }
@@ -761,12 +787,13 @@ mod tests {
         );
         assert_eq!(Load::parse("queued=2 paused=0 cpus=16"), None);
         assert_eq!(Load::parse("queued=2 paused=0 cpus=0 load=1"), None);
-        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 gpu_running=1 withheld_cpus=2 cpu_limited=1 free_slots=3 ends=60:1:512:0,90:2:1024:1";
+        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 slowed_memory=512 gpu_running=1 withheld_cpus=2 cpu_limited=1 expects=1 free_slots=3 ends=60:1:512:0,90:2:1024:1";
         let free = Capacity {
             cpus: 5,
             withheld: 2,
             slots: 3,
             memory: 4096,
+            slowed: 512,
             disk: 900,
             running: 2,
             gpu: true,
@@ -775,7 +802,8 @@ mod tests {
                 .map(|end| end.parse().unwrap())
                 .into(),
         };
-        assert_eq!(Load::parse(report).unwrap().free, Some(free));
+        let parsed = Load::parse(report).unwrap();
+        assert_eq!((parsed.free, parsed.expects), (Some(free), true));
     }
 
     fn submit(args: &[&str]) -> Submission {
@@ -825,6 +853,25 @@ mod tests {
         let alone = submit(&["--", "true"]);
         assert!(!worker(0, 1, 4, 0.0).startable(&alone, 0));
         assert!(worker(0, 0, 8, 0.0).startable(&alone, 0));
+    }
+
+    #[test]
+    fn only_workers_that_expect_a_size_share_themselves() {
+        let mut job = submit(&["--", "true"]);
+        job.request.expected_cpus = 2;
+        job.request.expected_memory = 1 << 30;
+        let mut older = worker(1, 1, 4, 0.0);
+        let mut newer = older.clone();
+        newer.expects = true;
+        assert!(!older.startable(&job, 0));
+        assert!(newer.startable(&job, 0));
+        newer.commit(&job, 0);
+        assert_eq!(newer.free.map(|free| free.cpus), Some(2));
+        // An older worker runs it alone.
+        older.free = worker(0, 0, 8, 0.0).free;
+        assert!(older.startable(&job, 0));
+        older.commit(&job, 0);
+        assert_eq!(older.free.map(|free| free.cpus), Some(0));
     }
 
     #[test]

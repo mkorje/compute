@@ -154,6 +154,23 @@ All client jobs go through one scheduler.
 - Decide how a running job pauses from one reading of the markers and the
   monitor, as Pause::read does. A pause can lift between two readings, and
   a GPU pause would then pass for a full one, which stops the job.
+- What a job without --cpus or --memory is expected to use only decides
+  what runs beside it. It never limits the job as a request does, since a
+  guess must not kill one, so an idle worker takes it in any case. A job
+  that grows past it may use memory that nobody has claimed, and
+  `kept_memory` then keeps that for it, with headroom, so that no newcomer
+  can take it. The drain keeps `memory.high` at the end of the unclaimed
+  memory, where the kernel only slows a job, so that it cannot take what
+  others requested before the next sample. Once it gets there beside other
+  jobs, it is marked outgrown and pauses until it can run alone, like a job
+  of unknown size. Count its room below compute.slice's own `memory.high`,
+  or the kernel slows everything before it pauses.
+- Suspending a job without checkpoints frees nothing. If several outgrow
+  their sizes, all but the largest leave half of the worker's memory
+  unclaimed, and the largest of those that wait goes on first.
+- Nothing new starts ahead of a job that waits to run alone. A job that has
+  started but stopped, such as for its restore test, does, and those that
+  wait for the worker wait for it too.
 - src/jobs.rs owns job controls, metrics and retention. `held_bytes` leaves
   out the page cache that `memory_bytes` counts, as admission does. Use it
   wherever memory is compared with what the host has available. Automatic

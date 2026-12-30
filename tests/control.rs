@@ -43,8 +43,27 @@ impl Queue {
         (id, dir)
     }
 
+    /// Submit a job as the scheduler delivers one without requests that ran
+    /// before. It runs until told to finish.
+    fn submit_sized(&self) -> (String, PathBuf) {
+        let gate = "touch started; while ! test -f finish; do sleep 0.05; done";
+        let (id, dir) = self.submit(&["--no-checkpoint", "--", "sh", "-c", gate]);
+        let command = read(&dir.join("command"));
+        let expected = command.replacen("0\0", "0 expected-cpus=1 expected-memory=1048576\0", 1);
+        assert_ne!(command, expected);
+        fs::write(dir.join("command"), expected).unwrap();
+        (id, dir)
+    }
+
     fn drain(&self) -> Child {
         self.compute(&["queue-drain"]).spawn().unwrap()
+    }
+
+    fn slot(&self) -> Child {
+        self.compute(&["queue-drain"])
+            .env("COMPUTE_SLOT", "cpu")
+            .spawn()
+            .unwrap()
     }
 }
 
@@ -72,6 +91,14 @@ fn exits(mut drain: Child) {
         sleep(Duration::from_millis(50));
     };
     assert!(status.success());
+}
+
+fn started(dir: &Path) -> bool {
+    dir.join("work/started").exists()
+}
+
+fn finish(dir: &Path) {
+    fs::write(dir.join("work/finish"), "").unwrap();
 }
 
 fn read(path: &Path) -> String {
@@ -569,6 +596,131 @@ fn further_jobs_start_only_beside_other_work() {
     state("0");
     wait_for("the second job", || second.join("work/started").exists());
     fs::write(q.0.join("finish"), "").unwrap();
+    for slot in slots {
+        exits(slot);
+    }
+    fs::remove_dir_all(&monitor).unwrap();
+}
+
+#[test]
+fn a_job_that_outgrows_its_expected_size_goes_on_alone() {
+    let q = Queue::new("outgrown");
+    let load = || String::from_utf8(q.run(&["load"]).stdout).unwrap();
+    let idle = load();
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cores < 2 {
+        return;
+    }
+    let submit = || q.submit_sized();
+    assert!(idle.contains(" expects=1"), "{idle}");
+    let (grown, first) = submit();
+    let (_, second) = submit();
+    let busy = load();
+    let left = format!(" running=2 free_cpus={} ", cores - 2);
+    assert!(busy.contains(&left), "{busy}");
+    let slots = [q.slot(), q.slot()];
+    let start = Instant::now();
+    wait_for("both jobs", || started(&first) && started(&second));
+    // As the drain marks it. Only the VM test measures memory.
+    fs::write(first.join("outgrown"), "waiting").unwrap();
+    wait_for("suspension", || {
+        read(&first.join("log")).contains("suspended in memory")
+    });
+    let held = Instant::now();
+    let status = String::from_utf8(q.run(&["status", &grown]).stdout).unwrap();
+    assert!(status.contains("paused (waiting to run alone)"), "{status}");
+    // Nothing starts ahead of it, not even in the space that is left.
+    let (_, third) = submit();
+    let full = load();
+    assert!(full.contains(" free_cpus=0 free_memory=0 "), "{full}");
+    sleep(Duration::from_secs(2));
+    finish(&second);
+    wait_for("the job that outgrew its size", || {
+        read(&first.join("log")).ends_with("compute: resumed\n")
+    });
+    let held = held.elapsed();
+    assert_eq!(read(&first.join("outgrown")), "");
+    sleep(Duration::from_secs(6));
+    assert!(!started(&third));
+    finish(&first);
+    wait_for("the next job", || started(&third));
+    finish(&third);
+    let ran = start.elapsed();
+    for slot in slots {
+        exits(slot);
+    }
+    for dir in [&first, &second, &third] {
+        assert_eq!(read(&dir.join("result")), "completed");
+    }
+    // Its time limit leaves out the time it was held for the others.
+    let runtime = Duration::from_millis(read(&first.join("runtime_ms")).parse().unwrap());
+    assert!(runtime < ran - held + Duration::from_secs(1), "{runtime:?}");
+}
+
+#[test]
+fn a_job_that_stops_for_a_moment_keeps_its_place() {
+    let q = Queue::new("returning");
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+        return;
+    }
+    let (_, grown) = q.submit_sized();
+    let (_, other) = q.submit_sized();
+    let monitor = q.0.with_extension("monitor");
+    fs::create_dir_all(&monitor).unwrap();
+    let state = |quota: u32| {
+        let line = format!("action=run mode=background reason=clear cpu_pct={quota} other_cpus=0");
+        fs::write(monitor.join("state"), line).unwrap();
+    };
+    state(100);
+    let slot = || {
+        q.compute(&["queue-drain"])
+            .env("COMPUTE_SLOT", "cpu")
+            .env("COMPUTE_CAPACITY", "automatic=1\ncpuReserve=0")
+            .env("COMPUTE_PRESSURE_DIR", &monitor)
+            .spawn()
+            .unwrap()
+    };
+    let slots = [slot(), slot()];
+    wait_for("both jobs", || started(&grown) && started(&other));
+    fs::write(grown.join("outgrown"), "waiting").unwrap();
+    wait_for("suspension", || {
+        read(&grown.join("log")).contains("suspended in memory")
+    });
+    // From here on, the machine is busy with other work.
+    state(25);
+    // Like a job between two attempts, or one whose restore is tested.
+    let (_, returning) = q.submit_sized();
+    fs::write(returning.join("retries"), "1").unwrap();
+    let (_, newer) = q.submit_sized();
+    finish(&other);
+    wait_for("the job that ran before", || started(&returning));
+    sleep(Duration::from_secs(1));
+    assert_eq!(read(&grown.join("outgrown")), "waiting");
+    assert!(!started(&newer));
+    // One that waits without its memory lets such a job go first, too.
+    let (_, stopped) = q.submit_sized();
+    fs::write(stopped.join("outgrown"), "waiting").unwrap();
+    let (_, again) = q.submit_sized();
+    fs::write(again.join("retries"), "1").unwrap();
+    finish(&returning);
+    wait_for("the next one that ran before", || started(&again));
+    assert_eq!(read(&grown.join("outgrown")), "waiting");
+    finish(&again);
+    wait_for("the job in memory", || {
+        read(&grown.join("log")).ends_with("compute: resumed\n")
+    });
+    assert!(!started(&stopped));
+    let (_, last) = q.submit_sized();
+    fs::write(last.join("retries"), "1").unwrap();
+    finish(&grown);
+    wait_for("the last one that ran before", || started(&last));
+    assert!(!started(&stopped) && !started(&newer));
+    finish(&last);
+    wait_for("the stopped job", || started(&stopped));
+    assert!(!started(&newer));
+    finish(&stopped);
+    wait_for("the new job", || started(&newer));
+    finish(&newer);
     for slot in slots {
         exits(slot);
     }
