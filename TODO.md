@@ -461,7 +461,13 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   backoff and surface permanent restore errors. Test cancellation while
   waiting and successful restoration when memory becomes available.
 - [ ] Verify real CUDA recovery across a guest or host reboot.
-- [ ] Investigate `compute migrate 42 server`. Move the checkpoint, files and Nix closure and validate CPU features, kernel, PIDs, external resources and GPU compatibility before restoring.
+- [x] Investigate `compute migrate 42 server`. A copied DMTCP job goes on if
+  the target has the same kernel, compute build, queue path and store paths,
+  and a CPU with every feature of the first. CRIU jobs also need free PIDs, the same
+  user number and, with CUDA, the same GPU.
+  [experiments/migrate](experiments/migrate/README.md) has the design.
+- [ ] Try a move by hand between two workers with different CPUs, then build
+  `compute migrate` for DMTCP jobs if programs survive it.
 
 ## 8. Automatic resource management · critical safeguards first
 
