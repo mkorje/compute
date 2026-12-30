@@ -113,7 +113,8 @@ pub fn clone_input(dir: &Path) -> Result<String> {
     let token = crate::transfer::upload_token()?;
     let dest = root.join(format!(".upload-{token}"));
     let result = if crate::btrfs::native(&source)? {
-        crate::btrfs::snapshot(&source, &dest, true)
+        // The new job's directory cannot take over a read-only one.
+        crate::btrfs::snapshot(&source, &dest, false)
     } else {
         crate::btrfs::copy_tree(&source, &dest)
     };

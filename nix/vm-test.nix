@@ -519,6 +519,30 @@ pkgs.testers.runNixOSTest {
         t.assertGreater(json.loads(as_tester(f"compute worker inspect {crowded} --json"))["cpu_starved_ms"], 1000)
         as_tester(f"compute worker clean {crowded}")
 
+    with subtest("a scheduler on Btrfs shares inputs between jobs"):
+        hub = f"{queue}/hub"
+        as_tester(f"mkdir -p {hub}/pending")
+        as_tester("sh -c 'mkdir -p /tmp/shared && echo data > /tmp/shared/input'")
+
+        def schedule(command):
+            settings = f"env COMPUTE_QUEUE_DIR={hub} COMPUTE_WORKERS=elsewhere"
+            return as_tester(f"{settings} compute scheduler {command}").split()
+
+        jobs = schedule("submit --array 1-2 --input /tmp/shared --no-checkpoint -- true")
+        jobs += schedule(f"submit --input-from {jobs[1]} --no-checkpoint -- true")
+        schedule(f"cancel {jobs[0]}")
+        jobs += schedule(f"retry {jobs[0]}")
+        t.assertEqual(len(set(jobs)), 4)
+        for job in jobs:
+            t.assertEqual(worker.succeed(f"cat {hub}/{job}/work/input"), "data\n")
+            # Nobody may change them before their job is placed.
+            worker.fail(f"touch {hub}/{job}/work/input")
+        for job in jobs[1:]:
+            schedule(f"cancel {job}")
+        for job in jobs:
+            schedule(f"clean {job}")
+        worker.succeed(f"rm -r {hub}")
+
     with subtest("a checkpointed job cannot write its records"):
         probed = as_tester(f"compute worker submit -- ${python} ${probe} {queue}").strip()
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{probed}/result", timeout=60)
