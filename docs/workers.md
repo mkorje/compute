@@ -230,15 +230,15 @@ whatever else the desktop does, while a game does within seconds. The sum
 never counts for more than the device's own utilization. `external_demand`
 in `compute mode` calls the current use `baseline`, a `spike` or
 `sustained`, of which only the last parks a job, or `unknown` if `pmon`
-fails.
+fails. Such a sample counts as full use: a single one parks nothing by itself,
+but an enabled external threshold parks GPU work if it goes on.
 
 Free VRAM below `gpu.reserveMiB` parks GPU work. While a GPU job runs, the
 monitor reads the free VRAM four times a second, so that it need not wait
 for the next sample when other programs suddenly take VRAM. A job that grows
 by itself waits for that sample. `gpu.maxWatts` parks GPU work too, while
 `gpu.maxTempC` checkpoints and pauses everything. These and the VRAM
-reserve stay active in unlimited mode. If `pmon` fails, an enabled
-external threshold parks GPU work. A CPU job can keep running while the
+reserve stay active in unlimited mode. A CPU job can keep running while the
 GPU job is parked.
 
 `gpuProcesses` matches exact Linux task names outside compute, up to 15

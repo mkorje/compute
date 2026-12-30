@@ -22,6 +22,8 @@ const SUSTAINED: usize = 2;
 const GLANCE: Duration = Duration::from_millis(50);
 /// Readings of one process's VRAM can differ this much, in MiB.
 const SLACK: f64 = 64.;
+/// What a sample that failed counts as, in percent. The desktop may be busy.
+const UNKNOWN: (f64, f64) = (100., 100.);
 
 #[derive(Clone, Default)]
 struct Processes {
@@ -205,15 +207,13 @@ enum Demand {
 
 impl Demand {
     /// Judge recent SAMPLES, the newest last, by the THRESHOLD that parks a
-    /// job. Without samples, assume the worst.
+    /// job.
     fn judge(samples: impl ExactSizeIterator<Item = f64> + Clone, threshold: Option<f64>) -> Self {
         let Some(threshold) = threshold else {
             return Demand::Baseline;
         };
         let count = samples.len();
-        let Some(newest) = samples.clone().last() else {
-            return Demand::Sustained;
-        };
+        let newest = samples.clone().last().unwrap_or(0.);
         let high = samples.clone().filter(|&n| n >= threshold).count();
         let average = samples.sum::<f64>() / count as f64;
         if average >= threshold && high >= SUSTAINED {
@@ -241,6 +241,8 @@ pub(super) struct Monitor {
     // Once a job is parked its memory looks free. Retain the pre-park
     // footprint until resume or the end of the service workload.
     parked_mib: f64,
+    // What the job held in the last sample that could tell.
+    own_mib: f64,
     // Recent external SM and video engine percentages.
     recent: VecDeque<(f64, f64)>,
     // The last sample.
@@ -264,6 +266,7 @@ impl Default for Monitor {
             program: "/run/current-system/sw/bin/nvidia-smi".into(),
             workload: Path::new(crate::resources::SLICE).join("compute-gpu.service/workload"),
             parked_mib: 0.,
+            own_mib: 0.,
             recent: VecDeque::new(),
             device: Device::default(),
             processes: None,
@@ -280,7 +283,7 @@ impl Default for Monitor {
 pub(super) struct Reading {
     pub summary: String,
     pub response: Response,
-    /// How other programs use the device, if anyone can tell.
+    /// How other programs use the device, if the monitor looks.
     demand: Option<Demand>,
 }
 
@@ -435,10 +438,7 @@ impl Monitor {
     ) -> Reading {
         self.device = device;
         let Device { load, enc, dec, .. } = device;
-        if let Some(p) = &processes {
-            if self.recent.len() == WINDOW {
-                self.recent.pop_front();
-            }
+        let used = processes.as_ref().map_or(UNKNOWN, |p| {
             // Each process's sample can cover a different moment, so
             // their sum can exceed what the whole device did. The
             // desktop then looked busy while the GPU was nearly idle.
@@ -447,8 +447,12 @@ impl Monitor {
                 (Some(enc), Some(dec)) => p.video.min(enc + dec),
                 _ => p.video,
             };
-            self.recent.push_back((sm, video));
+            (sm, video)
+        });
+        if self.recent.len() == WINDOW {
+            self.recent.pop_front();
         }
+        self.recent.push_back(used);
         self.processes = processes;
         self.respond(running, mode, limits)
     }
@@ -465,13 +469,12 @@ impl Monitor {
             ..
         } = self.device;
         let p = self.processes.as_ref();
-        let judge = |pick: fn(&(f64, f64)) -> f64, threshold| match p {
-            Some(_) => Demand::judge(self.recent.iter().map(pick), threshold),
-            None => Demand::judge([].into_iter(), threshold),
+        let judge = |pick: fn(&(f64, f64)) -> f64, threshold| {
+            Demand::judge(self.recent.iter().map(pick), threshold)
         };
         let sm = judge(|n| n.0, limits.sm);
         let video = judge(|n| n.1, limits.video);
-        let demand = p.map(|_| if sm > video { sm } else { video });
+        let demand = if sm > video { sm } else { video };
         let mut summary = format!(
             " gpu_free_mib={} gpu_pct={} gpu_w={} gpu_c={} enc_pct={} dec_pct={} external_pids={} external_sm_pct={} external_video_pct={} external_demand={}",
             metric(free),
@@ -483,12 +486,15 @@ impl Monitor {
             p.map_or_else(|| "-".into(), |v| v.external.to_string()),
             metric(p.map(|v| v.sm)),
             metric(p.map(|v| v.video)),
-            demand.map_or("unknown", Demand::name),
+            p.map_or("unknown", |_| demand.name()),
         );
         if !running {
-            self.parked_mib = 0.;
+            (self.parked_mib, self.own_mib) = (0., 0.);
         }
         let own = p.map_or(0., |v| v.own_mib);
+        if p.is_some() && running {
+            self.own_mib = own;
+        }
         let required = (self.parked_mib - own).max(0.);
         let high = |value: Option<f64>, threshold: Option<f64>| {
             threshold.is_some_and(|max| value.is_none_or(|n| n >= max))
@@ -510,7 +516,7 @@ impl Monitor {
             Response::default()
         };
         if response.0 == Level::Park {
-            self.parked_mib = self.parked_mib.max(own);
+            self.parked_mib = self.parked_mib.max(self.own_mib);
         } else if own > 0. {
             self.parked_mib = 0.;
         }
@@ -521,7 +527,7 @@ impl Monitor {
         Reading {
             summary,
             response,
-            demand,
+            demand: Some(demand),
         }
     }
 }
@@ -694,6 +700,52 @@ mod tests {
             sample("6500,0,24,50,25,10"),
             Response(Level::Park, "external-video")
         );
+    }
+    #[test]
+    fn a_job_survives_one_sample_without_processes() {
+        let mut monitor = Monitor::default();
+        let mut sample = |own_mib: Option<f64>| {
+            let known = own_mib.map(|own_mib| Processes {
+                own_mib,
+                ..Default::default()
+            });
+            let limits = Limits {
+                sm: Some(30.),
+                video: Some(30.),
+                reserve: Some(1024.),
+                ..Default::default()
+            };
+            monitor.evaluate(
+                Device::parse("3000,99,90,50,0,0"),
+                known,
+                true,
+                "background",
+                limits,
+            )
+        };
+        for _ in 0..WINDOW {
+            assert_eq!(sample(Some(4000.)).response, Response::default());
+        }
+        let r = sample(None);
+        assert_eq!(r.response, Response::default());
+        assert!(
+            r.summary
+                .ends_with("external_demand=unknown pmon=unavailable")
+        );
+        assert_eq!(sample(Some(4000.)).response, Response::default());
+        // Two of the last few are too many. What the job held is still known.
+        assert_eq!(sample(None).response, Response(Level::Park, "external-gpu"));
+        assert_eq!(monitor.parked_mib, 4000.);
+        // A monitor that has never seen the processes parks the job at once.
+        let mut monitor = Monitor::default();
+        let limits = || Limits {
+            video: Some(30.),
+            ..Default::default()
+        };
+        for expected in [Level::Run, Level::Park] {
+            let r = monitor.evaluate(Device::default(), None, true, "background", limits());
+            assert_eq!(r.response.0, expected);
+        }
     }
     #[test]
     fn parked_vram_does_not_count_as_foreground_headroom() {
