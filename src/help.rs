@@ -74,8 +74,10 @@ Bookkeeping:
   --notify               Ask for a notification when the job or array ends
 
 Without --cpus or --memory, a job runs alone until earlier runs of the same
-command tell its size. Several such jobs with --no-checkpoint can run out of
-memory if they outgrow that together. --memory or --alone avoids this.
+command tell its size, or of three that differ from it only in numbers, as
+in a sweep, if those used much the same. Several such jobs with
+--no-checkpoint can run out of memory if they outgrow that together.
+--memory or --alone avoids this.
 
 SIZE takes bytes or a K, M, G or T suffix. DURATION takes seconds or an s,
 m, h or d suffix. Write the job's progress to the file named by

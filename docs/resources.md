@@ -60,7 +60,8 @@ outgrowing the size that earlier runs suggested.
 ## Jobs without requests
 
 compute remembers how much CPU and memory each command used, so a job that
-omits `--cpus` or `--memory` runs alone only the first time:
+omits `--cpus` or `--memory` runs alone only the first time, or the first
+three times in a [sweep](#sweeps):
 
 ```sh
 compute submit --input . -- ./simulate   # alone, and measured
@@ -107,6 +108,56 @@ memory and fails, or with the
 [monitor](workers.md#automatic-resource-management) the worker stays paused
 until you cancel a job. To avoid this, give such jobs `--memory` or
 [`--alone`](#running-a-job-alone), or let them have checkpoints.
+
+### Sweeps
+
+A command that has not run yet can still get a size from others that differ
+from it only in their numbers:
+
+```sh
+compute submit --input . -- ./simulate --seed 1 --out r1.csv   # alone
+compute submit --input . -- ./simulate --seed 2 --out r2.csv   # alone
+compute submit --input . -- ./simulate --seed 3 --out r3.csv   # alone
+compute submit --input . -- ./simulate --seed 4 --out r4.csv   # beside others
+```
+
+A small run must not make a large one look small, so all of this has to hold:
+
+- **Same command:** the program and everything but the numbers in its
+  arguments agree, as do its environment, `--gpu` and `--threads`.
+- **Three that line up:** at least three different commands have completed,
+  and their numbers change in step with the new one's. Either one number
+  changes, or several do together, such as a seed and a file name or the
+  start and end of a range. If `--n 1000 --m 1` and `--n 1 --m 1000` were
+  both small, that tells nothing about `--n 1000 --m 1000`.
+- **Much the same size:** the largest used no more memory than a quarter over
+  the smallest plus 128 MiB, and no more CPU than a quarter over plus one
+  CPU. The same limit holds for VRAM as for memory.
+- **No steep growth:** if memory or VRAM grew towards the new numbers, it would
+  still fit after growing on at the same pace. That stops a sweep over
+  `--qubits`, say, although its first runs are all small.
+- **Not far away:** each number lies at most as far outside those seen as they
+  lie apart, is at least half of the smallest and has the same sign. After
+  seeds 1 to 3, that allows 4 and 5, then up to 9, then up to 17.
+- **A number by itself:** at least one that changes is an argument of its own,
+  such as `3` or `--seed=3`. Files that are only numbered, such as
+  `part-3.csv`, can hold anything. If they go along with such a number, as in
+  `--id 3 --in part-3.csv`, they still count as a sweep. Use `--memory` or
+  [`--alone`](#running-a-job-alone) if such files differ much in size.
+- **No sign of more:** no other run that lines up with the new command, or
+  differs from it in one thing, suggests that it needs more. If `--method 1`
+  to `3` are small with `--n 400`, but `--method 4` already took more with
+  `--n 100`, then `--method 4 --n 400` runs alone.
+
+The job then counts as large as the largest of those runs, with the same
+headroom as above, which here goes on top of its VRAM too. It can still outgrow
+that, such as when growth is too small at first to tell from chance, and then
+waits to run alone like any other. Its own command's runs count instead as soon
+as there are any. The scheduler keeps the last 64 runs of each set of such
+commands, up to three of each command: a hash of the command, its numbers and
+what it used.
+
+### Seeing the size
 
 `compute inspect` shows the size a job was given as `expected_cpus`,
 `expected_bytes` and `expected_vram_bytes`. Workers from before this run such

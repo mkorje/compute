@@ -30,6 +30,7 @@ mod snapshot;
 mod stall;
 mod storage;
 mod supervise;
+mod sweep;
 mod transfer;
 mod wake;
 

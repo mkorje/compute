@@ -114,8 +114,10 @@ compute nodes
   start. The GPU VM check measures a stand-in for parked state, since the
   test driver moves none. How soon a real driver gives that memory back
   after a resume is untested.
-- [ ] Expect a size for commands that differ only in their arguments, as in
-  a sweep without `--array`, which run alone now.
+- [x] Expect a size for commands that differ only in their arguments, as in
+  a sweep without `--array`. They may differ only in numbers, and three that
+  line up with the new one must have used much the same. Other arguments,
+  such as names of methods or files, still make another command.
 - [x] Explain why a job is waiting, including which request each worker
   cannot satisfy and whether the constraint is temporary.
 - [x] Rank eligible workers by resource fit as well as queue length and load.

@@ -750,9 +750,9 @@ pkgs.testers.runNixOSTest {
         def finish(job):
             worker2.succeed(f"touch {queue}/{job}/work/finish")
 
-        def sized(tree, options):
+        def sized(tree, options, args=""):
             return alice(
-                f"compute submit --host worker2 --input {tree} {options} -- ${python} ${grow}"
+                f"compute submit --host worker2 --input {tree} {options} -- ${python} ${grow} {args}"
             ).split()
 
         first = sized("brief", "--no-checkpoint")[0]
@@ -767,6 +767,22 @@ pkgs.testers.runNixOSTest {
             t.assertGreater(record["expected_bytes"], 128 << 20)
             t.assertLess(record["expected_bytes"], 256 << 20)
             worker2.succeed(f"touch {queue}/{job}/work/finish")
+        alice(f"compute wait {' '.join(pair)}")
+
+    with subtest("a sweep shares a worker once its first commands have run"):
+
+        def step(tree, seed):
+            return sized(tree, "--no-checkpoint --threads 5", f"--seed {seed}")[0]
+
+        alice(f"compute wait {' '.join(step('brief', seed) for seed in [1, 2, 3])}")
+        pair = [step("small", seed) for seed in [4, 5]]
+        for job in pair:
+            worker2.wait_until_succeeds(f"test -e {queue}/{job}/work/grown", timeout=60)
+        for job in pair:
+            record = inspect(job)
+            t.assertEqual((record["state"], record["expected_cpus"]), ("running", 1))
+            t.assertLess(record["expected_bytes"], 256 << 20)
+            finish(job)
         alice(f"compute wait {' '.join(pair)}")
 
     with subtest("jobs that ask to run alone share no worker"):

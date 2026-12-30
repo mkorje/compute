@@ -62,6 +62,9 @@ All client jobs go through one scheduler.
   without --cpus that got the CPU time they wanted. Any other would hold
   later ones down for good. VRAM is learned apart from memory, only to keep
   room for parking it, and only sent to workers that report `expects_vram`.
+  src/sweep.rs says when runs of commands that differ only in numbers tell
+  the size of another. Keep that strict: a small run must not put a large job
+  beside others.
 - The scheduler holds jobs until a worker probed by src/select.rs can
   start them. Never reassign a job with an assignment record, unless the
   worker reports it withdrawn: while draining, after failed starts, or at

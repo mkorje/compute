@@ -1,6 +1,6 @@
 //! What earlier runs of a command used, so that a job without --cpus or
 //! --memory need not run alone.
-use crate::{jobs, queue, queue::Submission, resources};
+use crate::{jobs, queue, queue::Submission, resources, sweep};
 use std::{
     fs, io,
     os::unix::ffi::OsStrExt,
@@ -16,6 +16,15 @@ const HISTORY: &str = "history";
 /// does not hide what the others needed, while a program that has changed
 /// is believed in the end.
 const RUNS: usize = 10;
+/// The same for the commands that differ only in their numbers, which share
+/// a file. It must hold some of each part of a sweep.
+const SIMILAR: usize = 64;
+/// How many of those runs may be of one command.
+const REPEATS: usize = 3;
+/// Memory in bytes that may differ by chance between runs of a small job.
+const CHANCE: u64 = 4 << 20;
+/// A command with more numbers than this, such as a script, is no sweep.
+const NUMBERS: usize = 32;
 /// How long to keep a command that no longer runs.
 const RETENTION: Duration = Duration::from_secs(90 * 86400);
 /// Samples miss brief peaks, which matters in runs shorter than this many
@@ -107,20 +116,43 @@ fn unhashed(arg: &[u8]) -> Vec<u8> {
 // do the elements of an array. The inputs do not, since a project that is
 // run again has often changed a little.
 fn file(root: &Path, job: &Submission) -> PathBuf {
+    let args = job.args.iter().map(|arg| unhashed(arg.as_bytes()));
+    root.join(HISTORY).join(format!("{:016x}", hash(job, args)))
+}
+
+// The file that the job shares with commands that differ only in the numbers
+// among their arguments, and its own numbers, if it has any. A program with
+// another number in its name is another program.
+fn similar(root: &Path, job: &Submission) -> Option<(PathBuf, Vec<sweep::Number>)> {
+    let mut numbers = Vec::new();
+    let args = job.args.iter().enumerate().map(|(i, arg)| {
+        let arg = unhashed(arg.as_bytes());
+        if i == 0 {
+            arg
+        } else {
+            sweep::split(&arg, &mut numbers)
+        }
+    });
+    let name = format!("similar-{:016x}", hash(job, args));
+    (1..=NUMBERS)
+        .contains(&numbers.len())
+        .then(|| (root.join(HISTORY).join(name), numbers))
+}
+
+fn hash(job: &Submission, args: impl Iterator<Item = Vec<u8>>) -> u64 {
     let request = &job.request;
     let mut key = format!("{} {}\0", request.gpu, request.threads).into_bytes();
     key.extend(unhashed(
         job.environment.as_deref().unwrap_or("").as_bytes(),
     ));
-    for arg in &job.args {
+    for arg in args {
         key.push(0);
-        key.extend(unhashed(arg.as_bytes()));
+        key.extend(arg);
     }
-    // FNV-1a. Two commands that share a file only expect too much.
-    let hash = key.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+    // FNV-1a, whose collisions are too rare to matter.
+    key.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    root.join(HISTORY).join(format!("{hash:016x}"))
+    })
 }
 
 fn runs(file: &Path) -> Vec<Run> {
@@ -131,6 +163,20 @@ fn runs(file: &Path) -> Vec<Run> {
         .collect()
 }
 
+/// The runs in FILE of commands that differ only in their numbers, which come
+/// first on each line.
+fn similar_runs(file: &Path) -> Vec<(Vec<String>, Run)> {
+    fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (numbers, run) = line.split_once(' ')?;
+            let numbers = numbers.split(',').map(str::to_owned).collect();
+            Some((numbers, Run::parse(run)?))
+        })
+        .collect()
+}
+
 /// Remember what the finished job ID used. A pass can repeat this.
 pub fn learn(root: &Path, id: &str) -> Result<()> {
     let dir = root.join(id);
@@ -138,32 +184,81 @@ pub fn learn(root: &Path, id: &str) -> Result<()> {
     let Some(run) = Run::read(&dir, id, &job) else {
         return Ok(());
     };
-    let file = file(root, &job);
-    let mut runs = runs(&file);
-    if runs.contains(&run) {
+    append(&file(root, &job), "", &run.to_string(), RUNS)?;
+    if let Some((file, numbers)) = similar(root, &job) {
+        let numbers: Vec<_> = numbers.into_iter().map(|number| number.text).collect();
+        append(
+            &file,
+            &format!("{} ", numbers.join(",")),
+            &run.to_string(),
+            SIMILAR,
+        )?;
+    }
+    Ok(())
+}
+
+/// Add a line with RUN after its NUMBERS, if any, to FILE unless it is there.
+/// Keep the last KEEP lines, and the last few with the same numbers, so that
+/// a command that is often repeated leaves room for others.
+fn append(file: &Path, numbers: &str, run: &str, keep: usize) -> Result<()> {
+    let line = format!("{numbers}{run}");
+    let text = fs::read_to_string(file).unwrap_or_default();
+    let mut lines: Vec<_> = text.lines().collect();
+    if lines.contains(&line.as_str()) {
         return Ok(());
     }
-    runs.push(run);
-    let lines: Vec<_> = runs[runs.len().saturating_sub(RUNS)..]
+    if !numbers.is_empty() {
+        let same = |line: &&str| line.starts_with(numbers);
+        let mut spare =
+            (lines.iter().filter(|line| same(line)).count() + 1).saturating_sub(REPEATS);
+        lines.retain(|line| {
+            let drop = spare > 0 && same(line);
+            spare -= usize::from(drop);
+            !drop
+        });
+    }
+    lines.push(&line);
+    let lines: Vec<_> = lines[lines.len().saturating_sub(keep)..]
         .iter()
-        .map(|run| format!("{run}\n"))
+        .map(|line| format!("{line}\n"))
         .collect();
-    let parent = root.join(HISTORY);
-    fs::create_dir_all(&parent)?;
+    let parent = file.parent().ok_or("invalid history file")?;
+    fs::create_dir_all(parent)?;
     let name = file.file_name().and_then(|name| name.to_str());
     let name = name.ok_or("invalid history file")?;
-    Ok(queue::publish(&parent, name, lines.concat().as_bytes())?)
+    Ok(queue::publish(parent, name, lines.concat().as_bytes())?)
 }
 
 /// Fill in what JOB will probably use, if it requests no CPUs or no memory
-/// and earlier runs tell both. They may tell its VRAM as well.
+/// and earlier runs tell both. They may tell its VRAM as well. Its own
+/// command's runs count first, and then those of commands that differ only in
+/// their numbers, if they agree.
 pub fn expect(root: &Path, job: &mut Submission) {
     if !job.request.alone() {
         return;
     }
     let runs = runs(&file(root, job));
-    let cpu = runs.iter().filter_map(|run| run.cpu).max();
-    let memory = runs.iter().filter_map(|run| run.memory).max();
+    let similar = similar(root, job).map(|(file, numbers)| (similar_runs(&file), numbers));
+    let own = |used: fn(&Run) -> Option<u64>| runs.iter().filter_map(used).max();
+    let sweep = |used: fn(&Run) -> Option<u64>, agree: fn(u64, u64) -> bool, steep| {
+        let (runs, numbers) = similar.as_ref()?;
+        let runs: Vec<_> = runs
+            .iter()
+            .filter_map(|(numbers, run)| Some((numbers.clone(), used(run)?)))
+            .collect();
+        sweep::expect(numbers, &runs, agree, steep)
+    };
+    // Any of them would have fitted the size that another alone suggests, or
+    // nearly so for the CPUs, where a wrong guess does little harm.
+    let cpu = own(|run| run.cpu).or_else(|| {
+        let agree = |least, most| most <= least + least / 4 + 100;
+        sweep(|run| run.cpu, agree, None)
+    });
+    let bytes = |used| {
+        let agree = |least, most| most <= resources::with_headroom(least);
+        sweep(used, agree, Some(CHANCE))
+    };
+    let memory = own(|run| run.memory).or_else(|| bytes(|run| run.memory));
     let mut request = job.request;
     if request.cpus == 0
         && let Some(percent) = cpu
@@ -176,12 +271,17 @@ pub fn expect(root: &Path, job: &mut Submission) {
     {
         request.expected_memory = resources::with_headroom(bytes);
     }
-    // Drivers and frameworks take VRAM in steps, so it hardly varies.
-    if request.gpu
-        && request.vram == 0
-        && let Some(bytes) = runs.iter().filter_map(|run| run.vram).max()
-    {
-        request.expected_vram = bytes;
+    if request.gpu && request.vram == 0 {
+        // Drivers and frameworks take VRAM in steps, so it hardly varies
+        // between runs of one command.
+        let vram =
+            own(|run| run.vram).or_else(|| bytes(|run| run.vram).map(resources::with_headroom));
+        let told = |(runs, _): &(Vec<(_, Run)>, _)| runs.iter().any(|(_, run)| run.vram.is_some());
+        // Others that disagree on it do not tell what this one needs.
+        if vram.is_none() && runs.is_empty() && similar.as_ref().is_some_and(told) {
+            return;
+        }
+        request.expected_vram = vram.unwrap_or(0);
     }
     if !request.alone() {
         job.request = request;
@@ -345,6 +445,98 @@ mod tests {
             ..run
         };
         assert_eq!(Run::parse(&run.to_string()), Some(run));
+    }
+
+    #[test]
+    fn a_sweep_tells_how_much_vram_the_next_needs() {
+        let root = Root::new("sweep-vram");
+        let finish = |number, args: &[&str], vram: u64| {
+            let records = [&used(100, 400)[..], &[("peak_vram_bytes", vram * MIB)]].concat();
+            root.finish(number, args, &records);
+        };
+        let request = |args: &[&str]| {
+            let mut job = submission(args);
+            expect(&root.0, &mut job);
+            job.request
+        };
+        let train = |seed| ["--gpu", "--", "train", "--seed", seed];
+        finish(1, &train("1"), 4000);
+        finish(2, &train("2"), 4400);
+        assert_eq!(request(&train("3")), submission(&train("3")).request);
+        finish(3, &train("3"), 4200);
+        let next = request(&train("4"));
+        assert_eq!(next.expected_memory, 628 * MIB);
+        assert_eq!(next.expected_vram, 5628 * MIB);
+        // Its own runs come first here too.
+        assert_eq!(request(&train("1")).expected_vram, 4000 * MIB);
+        // Memory that agrees is not enough if VRAM grows.
+        let batch = |size| ["--gpu", "--", "train", "--batch", size];
+        for (number, size, vram) in [(4, "8", 100), (5, "16", 200), (6, "24", 400)] {
+            finish(number, &batch(size), vram);
+        }
+        let next = batch("32");
+        assert_eq!(request(&next), submission(&next).request);
+        // A request settles it, and so does a run of its own.
+        let asked = [&["--vram", "2G"][..], &next].concat();
+        assert_eq!(request(&asked).expected_memory, 628 * MIB);
+        root.finish(7, &next, &used(100, 400));
+        assert_eq!(request(&next).expected_memory, 628 * MIB);
+    }
+
+    #[test]
+    fn runs_that_differ_only_in_numbers_tell_what_the_next_needs() {
+        let root = Root::new("sweep");
+        let run = |seed: &str| {
+            let args = ["--", "./sim2", "--seed", seed];
+            args.map(str::to_owned)
+        };
+        let expected = |args: &[String]| {
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            root.expected(&args)
+        };
+        let finish = |number, seed: &str, records: &[(&str, u64)]| {
+            let run = run(seed);
+            root.finish(number, &run.each_ref().map(String::as_str), records);
+        };
+        finish(1, "1", &used(100, 400));
+        finish(2, "2", &used(190, 500));
+        assert_eq!(expected(&run("3")), (0, 0));
+        finish(3, "3", &used(90, 440));
+        assert_eq!(expected(&run("4")), (2, 753));
+        assert_eq!(expected(&run("40")), (0, 0));
+        // A command that has run goes by its own runs.
+        assert_eq!(expected(&run("1")), (1, 628));
+        // Repeating a pass adds nothing.
+        let (file, _) = similar(&root.0, &submission(&["--", "./sim2", "--seed", "9"])).unwrap();
+        learn(&root.0, "q-00000000000000000002").unwrap();
+        assert_eq!(similar_runs(&file).len(), 3);
+        // Another program, or other work, tells nothing.
+        assert_eq!(root.expected(&["--", "./sim3", "--seed", "4"]), (0, 0));
+        assert_eq!(
+            root.expected(&["--threads", "2", "--", "./sim2", "--seed", "4"]),
+            (0, 0)
+        );
+        // Once the sizes differ, each runs alone again.
+        finish(4, "4", &used(100, 900));
+        assert_eq!(expected(&run("5")), (0, 0));
+        assert_eq!(expected(&run("4")), (1, 1253));
+        // A command that is often repeated leaves the others in place.
+        for number in 5..5 + SIMILAR as u32 {
+            finish(number, "1", &used(100, 400));
+        }
+        let runs = similar_runs(&file);
+        assert_eq!(runs.len(), 3 + REPEATS);
+        assert!(runs.last().unwrap().1.id.ends_with("68"));
+        // A script full of numbers is no sweep.
+        let script = "1 ".repeat(NUMBERS + 1);
+        assert!(similar(&root.0, &submission(&["--", "sh", "-c", &script])).is_none());
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
+        expire(&root.0).unwrap();
+        assert!(!file.exists());
     }
 
     #[test]
