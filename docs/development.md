@@ -124,7 +124,7 @@ NixOS virtual machines with KVM. Run one alone with
 
 | Check | Covers |
 |---|---|
-| `vm` | A queue on Btrfs: path activation, planned stops, failed snapshots and checkpoints, a job killed for memory during a dump, crashes, reboots, disk quotas, multi-process jobs, CPU and memory measurements, the job sandbox, restore tests, restores that fail or hang, falling back to an older checkpoint, going back to a chosen one, and programs that DMTCP cannot save or that launch others |
+| `vm` | A queue on Btrfs: path activation, planned stops, failed snapshots and checkpoints, a job killed for memory during a dump, crashes, reboots, disk quotas, multi-process jobs, CPU and memory measurements, the job sandbox, restore tests, restores that fail or hang, falling back to an older checkpoint, going back to a chosen one, and programs that DMTCP cannot save or that launch others, also for jobs that need a checkpoint |
 | `criu` | CRIU jobs without a GPU, with Yama's `ptrace_scope` at 1: capabilities, stops, crashes, reboots, pause, cancel, tampered images and records, falling back to an older checkpoint when a restore fails or hangs, going back to a chosen one, saving a program that DMTCP cannot, and under both engines a job in the slot of one that could not be saved and then ran out of memory |
 | `gpu` | The GPU queue with real CRIU and a test double for the CUDA driver, including automatic parking, a stop without disk space for the parked state and recovery after a fresh boot |
 | `pressure` | A worker beside other work: load inside compute, a desktop and a system service together, a cgroup that appears at runtime, and CPU, I/O and memory pressure at once |

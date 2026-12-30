@@ -280,6 +280,10 @@ All client jobs go through one scheduler.
   may launch another that DMTCP saves, since that inherits the environment.
   When in doubt, find nothing, so that no job loses checkpoints that would
   have worked.
+- Only the first checkpoint shows what else a job runs, so
+  --require-checkpoint ends a job that its restore test cannot save. Workers
+  from before refuse that field, so send it only to those whose probe reports
+  `examines`.
 - src/hook.c, loaded into every process of a DMTCP job, puts each
   checkpoint's images in a generation directory, since image names
   persist and an exited child's image would otherwise look live. DMTCP

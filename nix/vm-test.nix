@@ -206,8 +206,12 @@ pkgs.testers.runNixOSTest {
     };
     # Test VMs panic even on an out-of-memory kill inside a job's cgroup.
     boot.kernel.sysctl."vm.panic_on_oom" = 1;
-    # Give up soon on a restore that hangs, but after a test of one passes.
-    systemd.services.compute-queue.environment.COMPUTE_RESTORE_PATIENCE = "15";
+    systemd.services.compute-queue.environment = {
+      # Give up soon on a restore that hangs, but after a test of one passes.
+      COMPUTE_RESTORE_PATIENCE = "15";
+      # Likewise on a checkpoint that DMTCP never begins.
+      COMPUTE_CHECKPOINT_PATIENCE = "20";
+    };
     # Only the disposable guest provisions filesystem-wide accounting.
     systemd.services.compute-quota.preStart = ''
       cd /var/lib/compute-queue
@@ -646,6 +650,21 @@ pkgs.testers.runNixOSTest {
         report = worker.succeed(f"cat {queue}/{launched}/log")
         t.assertIn("which is statically linked, and this worker offers no CRIU", report)
         t.assertIn("the job survived a restore", report)
+
+    with subtest("a job that needs a checkpoint does not run without"):
+        needy = "compute worker submit --require-checkpoint --preflight 3s --"
+        refused = as_tester(f"{needy} ${foreign}/dated 80").strip()
+        worker.wait_until_succeeds(f"test -e {queue}/{refused}/result", timeout=60)
+        t.assertIn("failed to start (DMTCP cannot save", worker.succeed(f"cat {queue}/{refused}/result"))
+        worker.succeed(f"test ! -e {queue}/{refused}/started")
+        # Only its first checkpoint shows what a shell turns into.
+        hidden = as_tester(f"{needy} sh -c 'exec ${foreign}/static 3000'").strip()
+        worker.wait_until_succeeds(f"test -e {queue}/{hidden}/result", timeout=180)
+        t.assertIn("failed (no checkpoint could be saved", worker.succeed(f"cat {queue}/{hidden}/result"))
+        t.assertEqual(worker.succeed(f"grep -c 'cannot save the job yet' {queue}/{hidden}/log").strip(), "2")
+        saved = as_tester(f"{needy} ${python} ${counter}").strip()
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{saved}/result", timeout=120)
+        t.assertIn("the job survived a restore", worker.succeed(f"cat {queue}/{saved}/log"))
 
     with subtest("a damaged checkpoint falls back to the pair before it"):
         kept = as_tester("compute worker submit --interval 2 -- ${python} ${counter}").strip()

@@ -58,6 +58,27 @@ such as a static program in a shell script. DMTCP takes no checkpoint until
 that has ended. If that takes longer than a minute, the checkpoint fails
 with an error that names it. Submit such a job with `--criu`.
 
+## Jobs that need a checkpoint
+
+```sh
+compute submit --require-checkpoint -- ./simulate
+```
+
+By default a job runs on if nothing can save it. With
+`--require-checkpoint` it does not. If its program cannot start with DMTCP
+and the worker offers no CRIU, the job goes to another worker, and after
+three of them ends as `failed to start`. With only some workers that offer
+CRIU, submit such a job with `--criu`, which goes straight to one of those.
+
+If the job runs, but the checkpoint that [tests a
+restore](#testing-a-restore-early) fails, the worker tries twice more within
+a few minutes, in case a full disk or the like was to blame, and then ends
+the job with `failed (no checkpoint could be saved: ...)`. That is how a
+static program ends. Once the job has a checkpoint to go back to, a failure
+only causes a [checkpoint error](#when-a-checkpoint-fails). The option works
+only on workers that know it, and needs that test, so it cannot go with
+`--no-preflight`.
+
 ## Testing a restore early
 
 Ten minutes into a checkpointed job, the worker takes a checkpoint, stops

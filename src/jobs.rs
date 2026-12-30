@@ -28,6 +28,8 @@ pub struct Metadata {
     /// Seconds before a test of the job's restore, zero for none, or the
     /// default if unset.
     pub preflight: Option<u64>,
+    /// Whether the job must not run where nothing can save it.
+    pub needs_checkpoint: bool,
     /// Whether the submitter wants to be told when the job ends. Only the
     /// scheduler knows.
     pub notify: bool,
@@ -122,6 +124,10 @@ impl Metadata {
         if let Some(seconds) = self.preflight {
             out.push_str(&format!(" preflight={seconds}"));
         }
+        // Only for workers whose probe says that they know it.
+        if self.needs_checkpoint {
+            out.push_str(" require-checkpoint=1");
+        }
         if self.notify {
             out.push_str(" notify=1");
         }
@@ -143,6 +149,10 @@ impl Metadata {
             }
             "count" => {
                 self.count = val.parse()?;
+                return Ok(());
+            }
+            "require-checkpoint" if val == "1" => {
+                self.needs_checkpoint = true;
                 return Ok(());
             }
             "notify" if val == "1" => {

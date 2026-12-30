@@ -388,7 +388,9 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   it offers that. Otherwise it runs the first kind without checkpoints, and
   leaves the second to DMTCP, since it may launch another program. The VM
   tests cover both on workers with and without CRIU.
-- [ ] Offer `--require-checkpoint` for jobs that must not run unsaved.
+- [x] Offer `--require-checkpoint` for jobs that must not run unsaved. One
+  that DMTCP cannot save goes to another worker or fails to start, and one
+  whose first checkpoint fails three times ends. The VM test covers both.
 - [x] Retain multiple generations and fall back on corruption. Both
   engines keep the checkpoint before the newest, which placement budgets
   for. A restore falls back to it, with its paired files, when the newest

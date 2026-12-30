@@ -245,6 +245,7 @@ pub fn decode(data: &[u8]) -> Result<Submission> {
                         | "priority"
                         | "time-limit"
                         | "preflight"
+                        | "require-checkpoint"
                         | "notify"
                 ) {
                     meta.decode(key, value)?;
@@ -342,6 +343,7 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
             "--no-preflight" => job.meta.preflight = Some(0),
             "--notify" => job.meta.notify = true,
             "--checkpoint" if value()? == "auto" => {}
+            "--require-checkpoint" => job.meta.needs_checkpoint = true,
             "--interval" => {
                 job.interval = value()?
                     .to_str()
@@ -360,6 +362,13 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
     }
     if release && input.is_none() && fork.is_none() {
         return Err("--release-input needs --input or --input-from".into());
+    }
+    if job.meta.needs_checkpoint && (job.interval == 0 || job.meta.preflight == Some(0)) {
+        return Err(
+            "--require-checkpoint tests whether the job can be saved, so it goes with \
+             neither --no-checkpoint nor --no-preflight"
+                .into(),
+        );
     }
     if job.interval == 0 && job.meta.preflight.is_some_and(|s| s > 0) {
         return Err("--preflight tests a restore, so it needs checkpoints".into());
@@ -1480,6 +1489,8 @@ struct Launch {
     limit: u64,
     restoring: bool,
     preflight: Option<Duration>,
+    /// Whether to end the job if that test cannot save it.
+    needs_checkpoint: bool,
 }
 
 /// Records whether a restore from the job's checkpoint has worked: absent
@@ -1507,7 +1518,16 @@ struct Preflight {
     restoring: Option<Duration>,
     /// When the job started, or was last seen being restored.
     since: Instant,
+    /// How often a job that needs a checkpoint may still fail to save one,
+    /// or None for a job that runs on without.
+    tries: Option<u32>,
 }
+
+/// How often to try before a job that needs a checkpoint has to end. What
+/// keeps it from being saved can pass, such as a full disk.
+const PREFLIGHT_TRIES: u32 = 3;
+/// The longest wait between two tries, and for the engine to start.
+const PREFLIGHT_RETRY: Duration = Duration::from_secs(60);
 
 impl Preflight {
     fn state(dir: &Path) -> String {
@@ -1557,12 +1577,26 @@ impl Preflight {
             return Ok(None);
         }
         self.after = None;
-        let Some(runtime) =
-            crate::shutdown::runtime().filter(|runtime| crate::shutdown::registered(runtime))
-        else {
+        let Some(runtime) = crate::shutdown::runtime() else {
             return Ok(None);
         };
-        match save(root, dir, &runtime, usage) {
+        let saved = if crate::shutdown::registered(&runtime) {
+            save(root, dir, &runtime, usage)
+        } else if self.tries.is_none() {
+            return Ok(None);
+        } else if self.since.elapsed() < PREFLIGHT_RETRY {
+            // The engine may yet start, on a busy worker.
+            self.after = Some(after + Duration::from_secs(1));
+            return Ok(None);
+        } else {
+            Err("its checkpoint engine does not answer".into())
+        };
+        // The first periodic checkpoint may have come before this one.
+        let task = dir.join("compute/jobs/task");
+        let tries = self
+            .tries
+            .filter(|_| crate::rollback::kept(&task).is_empty());
+        match saved {
             Ok(true) => {
                 // Without the record, a failed restore would go unexplained.
                 if let Err(err) = publish(dir, PREFLIGHT, b"testing") {
@@ -1579,6 +1613,24 @@ impl Preflight {
             Ok(false) => Ok(None),
             // The watch loop handles a job that the attempt ended.
             Err(_) if child.try_wait()?.is_some() => Ok(None),
+            Err(err) if tries.is_some_and(|left| left > 1) => {
+                self.tries = tries.map(|left| left - 1);
+                self.after = Some(self.since.elapsed() + after.min(PREFLIGHT_RETRY));
+                note(dir, &format!("cannot save the job yet: {err}"));
+                crate::faults::record(dir, &err.to_string());
+                Ok(None)
+            }
+            Err(err) if tries.is_some() => {
+                let status = supervise::kill_all(child)?;
+                if status.signal() != Some(supervise::SIGKILL) {
+                    return Ok(Some(finished(status)));
+                }
+                let _ = publish(dir, PREFLIGHT, b"failed");
+                note(dir, &format!("ended, since it cannot be saved: {err}"));
+                Ok(Some(Outcome::Finished(format!(
+                    "failed (no checkpoint could be saved: {err})"
+                ))))
+            }
             Err(err) => {
                 let why = format!("untested, since its checkpoint failed: {err}");
                 let _ = publish(dir, PREFLIGHT, why.as_bytes());
@@ -1603,6 +1655,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         limit,
         restoring,
         preflight,
+        needs_checkpoint,
     } = match prepare(root, dir, cores) {
         Ok(Ok(launch)) => launch,
         Ok(Err(outcome)) => return Ok(outcome),
@@ -1626,6 +1679,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         after: preflight,
         restoring: (preflight.is_some() && restoring).then(|| survival(dir)),
         since: Instant::now(),
+        tries: needs_checkpoint.then_some(PREFLIGHT_TRIES),
     };
     let outcome = watch(root, dir, &mut child, interval, criu, preflight, &mut usage);
     if outcome.is_err() {
@@ -1815,6 +1869,7 @@ fn prepare(
         contained: request.may_outgrow(),
         limit: meta.limit,
         restoring: state.exists(),
+        needs_checkpoint: meta.needs_checkpoint,
         preflight: match (interval, meta.preflight) {
             // The drain then reports what keeps it from having checkpoints.
             (0, seconds) => {
@@ -1841,6 +1896,12 @@ fn choose_engine(dir: &Path) -> Result<()> {
             None
         })
     };
+    if let Some(Obstacle { why, fatal: true }) = &obstacle
+        && job.meta.needs_checkpoint
+        && !crate::criu::keeper()
+    {
+        return Err(format!("{why}, and this worker offers no CRIU").into());
+    }
     let engine = obstacle.and_then(|Obstacle { why, fatal }| {
         if crate::criu::keeper() {
             note(dir, &format!("{why}, so CRIU saves the job instead"));
@@ -3869,8 +3930,34 @@ mod tests {
             )
             .is_err()
         );
+        // Only when asked for, since older workers refuse the field.
+        assert!(!String::from_utf8_lossy(&plain.encode()).contains("require"));
+        let needed = submission(&["--require-checkpoint", "--", "true"]).unwrap();
+        assert!(decode(&needed.encode()).unwrap().meta.needs_checkpoint);
+        for flag in ["--no-checkpoint", "--no-preflight"] {
+            assert!(submission(&["--require-checkpoint", flag, "--", "true"]).is_err());
+        }
         // Older workers wrote the interval alone.
         assert!(decode(b"3600\0true\0").is_ok_and(|s| !s.criu));
+    }
+
+    #[test]
+    fn a_worker_can_run_a_job_under_another_engine() {
+        let dir = std::env::temp_dir().join(format!("compute-engine-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let job = submission(&["--interval", "60", "--", "true"]).unwrap();
+        fs::write(dir.join("command"), job.encode()).unwrap();
+        let ran = || {
+            let job = load(&dir).unwrap();
+            (job.interval, job.criu)
+        };
+        assert_eq!((ran(), engine_reason(&dir)), ((60, false), None));
+        fs::write(dir.join(ENGINE), "criu\nit is static").unwrap();
+        assert_eq!(ran(), (60, true));
+        assert_eq!(engine_reason(&dir).as_deref(), Some("it is static"));
+        fs::write(dir.join(ENGINE), "none\nit is static").unwrap();
+        assert_eq!(ran(), (0, false));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3891,6 +3978,7 @@ mod tests {
             after: Some(Duration::from_secs(600)),
             restoring: Some(Duration::ZERO),
             since: Instant::now(),
+            tries: None,
         };
         assert!(check(&mut preflight).unwrap().is_none());
         assert_eq!(Preflight::state(&dir), "testing");

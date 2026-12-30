@@ -43,6 +43,8 @@ pub struct Load {
     /// Whether it also knows the VRAM that a job is expected to use. Others
     /// refuse a job that says it.
     expects_vram: bool,
+    /// Whether it knows of jobs that need a checkpoint. Others refuse them.
+    examines: bool,
     /// What running jobs leave free, from workers that report it.
     free: Option<Capacity>,
 }
@@ -52,6 +54,7 @@ impl Load {
         let (mut queued, mut paused, mut cpus, mut load) = (None, None, None, None);
         let (mut memory, mut vram, mut criu, mut draining) = (0, None, false, false);
         let (mut disk, mut pause, mut expects, mut expects_vram) = (None, None, false, false);
+        let mut examines = false;
         let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
             (None, None, None, false);
         let (mut withheld, mut slots, mut limited, mut slowed) = (0, usize::MAX, false, 0);
@@ -69,6 +72,7 @@ impl Load {
                 ("criu", value) => criu = value == "1",
                 ("expects", value) => expects = value == "1",
                 ("expects_vram", value) => expects_vram = value == "1",
+                ("examines", value) => examines = value == "1",
                 ("draining", value) => draining = value == "1",
                 ("pause", value) => pause = Some(value.to_owned()),
                 ("running", value) => running = value.parse().ok(),
@@ -108,6 +112,7 @@ impl Load {
             criu,
             expects,
             expects_vram,
+            examines,
             // Older workers report no capacity.
             free: (|| {
                 Some(Capacity {
@@ -184,6 +189,10 @@ impl Load {
                 false,
             ),
             _ if job.criu && !self.criu => ("no CRIU".into(), true),
+            _ if job.meta.needs_checkpoint && !self.examines => (
+                "its compute is too old for --require-checkpoint".into(),
+                true,
+            ),
             _ => return None,
         };
         Some(Reason { text, lasting })
@@ -339,6 +348,7 @@ fn local(probe_gpu: bool) -> Result<Load> {
         criu: resources::policy("criu").as_deref() == Some("1"),
         expects: true,
         expects_vram: true,
+        examines: true,
         free: Some(free),
     })
 }
@@ -374,6 +384,7 @@ pub fn report() -> Result<()> {
         kernel,
         expects,
         expects_vram,
+        examines,
         free,
     } = local(true)?;
     let free = free.unwrap_or_default();
@@ -399,7 +410,7 @@ pub fn report() -> Result<()> {
         extra += &format!(" ends={}", ends.join(","));
     }
     println!(
-        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={} expects={} expects_vram={}{extra}",
+        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={} expects={} expects_vram={} examines={}{extra}",
         // Older schedulers skip a draining worker as paused.
         u8::from(paused || draining),
         u8::from(draining),
@@ -414,6 +425,7 @@ pub fn report() -> Result<()> {
         u8::from(free.limited),
         u8::from(expects),
         u8::from(expects_vram),
+        u8::from(examines),
     );
     Ok(())
 }
@@ -773,6 +785,7 @@ mod tests {
             criu: false,
             expects: false,
             expects_vram: false,
+            examines: false,
             free: None,
         })
     }
@@ -937,7 +950,15 @@ mod tests {
             (unfit.text.as_str(), unfit.lasting),
             ("its compute is too old for --alone", true)
         );
+        let needed = submit(&["--require-checkpoint", "--", "true"]);
+        let unfit = idle.unfit(&needed).unwrap();
+        assert_eq!(
+            (unfit.text.as_str(), unfit.lasting),
+            ("its compute is too old for --require-checkpoint", true)
+        );
         let mut newer = idle;
+        newer.examines = true;
+        assert!(newer.startable(&needed, 0));
         newer.expects = true;
         assert!(newer.startable(&sized, 0));
         assert!(newer.request(&sized).header().contains(" alone"));
