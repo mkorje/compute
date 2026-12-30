@@ -133,7 +133,9 @@ All client jobs go through one scheduler.
   reach daemonized processes such as DMTCP's coordinator. The drain also
   collects orphans that exit while the job runs, such as DMTCP's image
   compressors. While jobs are pending, compute-queue.path restarts a
-  stopped worker, so a paused drain waits rather than exiting.
+  stopped worker, so a paused drain waits rather than exiting. Jobs that
+  end at once restart the drain often, so its start limit is far above
+  systemd's default, which would stop the path unit too.
 - Jobs can plant symlinks in their own directory, so open job files with
   open_job_file, replace them with publish and remove trees with
   btrfs::remove, which works relative to open directories. A running job

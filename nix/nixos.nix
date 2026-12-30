@@ -630,6 +630,12 @@ in
             requires = lib.optional limited "compute-quota.service";
             after = lib.optional limited "compute-quota.service";
             restartIfChanged = false;
+            # The drain exits once its queue is empty, so jobs that end at once
+            # start it again and again. By default systemd gives up on the sixth
+            # start within ten seconds, and the path unit with it. Leave room
+            # for them, but still stop a drain that keeps failing.
+            startLimitIntervalSec = 10;
+            startLimitBurst = 100;
             serviceConfig =
               workerConfig
               // {

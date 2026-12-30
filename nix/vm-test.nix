@@ -492,6 +492,18 @@ pkgs.testers.runNixOSTest {
             t.assertIn(line, report)
         worker.succeed(f"test ! -e {queue}/{probed}/beside")
 
+    with subtest("jobs that end at once never exhaust the queue's starts"):
+        # The drain starts anew for each, more often than systemd's defaults
+        # allow.
+        worker.succeed(
+            "for n in $(seq 8); do"
+            " id=$(runuser -u tester -- compute worker submit --no-checkpoint -- true);"
+            f" until grep -qsx completed {queue}/$id/result"
+            " && ! systemctl is-active -q compute-queue.service; do sleep 0.1; done; done",
+            timeout=60,
+        )
+        worker.require_unit_state("compute-queue.path", "active")
+
     with subtest("cancelling stops a checkpointed job and its coordinator"):
         port = "/run/compute/compute-queue/port"
         running = as_tester("compute worker submit -- sleep 600").strip()
