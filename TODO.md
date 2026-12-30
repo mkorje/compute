@@ -122,8 +122,11 @@ compute nodes
   cannot satisfy and whether the constraint is temporary.
 - [x] Rank eligible workers by resource fit as well as queue length and load.
   Test preserving scarce GPU capacity when a CPU job fits another worker.
-- [ ] Consider best-fit packing by free CPUs and RAM, which keeps whole
-  workers free for large jobs at the cost of spreading load.
+- [x] Offer best-fit packing by free CPUs and RAM, which keeps whole
+  workers free for large jobs at the cost of spreading load. Spreading stays
+  the default, since large jobs gained only a few minutes in a simulation
+  with guessed sizes. Jobs that run alone, and those with --no-checkpoint
+  but no --memory, are spread in either case.
 - [x] Assign a job only when a worker can start it now and hold it
   centrally otherwise. Subtract each assignment from the probed capacity
   within a dispatch pass. Withdraw a job left unstarted while another worker

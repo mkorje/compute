@@ -207,6 +207,7 @@ described in [managing workers](workers.md#automatic-resource-management).
 | `scheduler.eventKeys` | `[ ]` | Keys that can only read [events](jobs.md#events-and-notifications) and [counts](jobs.md#counts-for-a-status-bar) |
 | `scheduler.identityFile` | | The dispatch key, generated if missing |
 | `scheduler.identityType` | `"ed25519"` | Key type for a generated dispatch key |
+| `scheduler.placement` | `"spread"` | Whether to [spread jobs or pack them](resources.md#spreading-or-packing-jobs) |
 | `scheduler.workers.NAME` | | `hostName`, `port`, `user`, `local`, `publicKey` and `wake` for each worker |
 | `package` | this flake's | The compute package |
 

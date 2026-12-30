@@ -38,6 +38,15 @@ pub fn workers() -> Result<Vec<String>> {
     Ok(hosts)
 }
 
+/// How to rank workers, from the unit of the dispatch service.
+fn placement() -> Result<select::Placement> {
+    match env::var("COMPUTE_PLACEMENT") {
+        Ok(value) => value.parse(),
+        Err(env::VarError::NotPresent) => Ok(select::Placement::default()),
+        Err(error) => Err(format!("COMPUTE_PLACEMENT: {error}").into()),
+    }
+}
+
 /// The configured workers that TARGET allows, or an error if there are none.
 pub fn eligible(target: &str) -> Result<Vec<String>> {
     let mut list = workers()?;
@@ -959,13 +968,14 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
 
 pub fn tick() -> Result<()> {
     workers()?;
+    let placement = placement()?;
     let root = queue::root();
     let guard = crate::batch::lock(&root)?;
     let mut jobs = queue::ids(&root)?;
     drop(guard);
     jobs.retain(|id| root.join(id).join("route").exists());
     jobs.sort_by_cached_key(|id| queue::rank(&root.join(id)));
-    let mut fleet = select::Fleet::default();
+    let mut fleet = select::Fleet::new(placement);
     let mut contact = Contact::default();
     for id in jobs {
         let dir = root.join(&id);

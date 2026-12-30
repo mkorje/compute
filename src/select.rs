@@ -484,24 +484,75 @@ fn probe(host: &str) -> Option<Load> {
         .then(|| Load::parse(String::from_utf8_lossy(&output.stdout).trim()))?
 }
 
-/// Among workers that can start the job now, prefer the shortest queue,
-/// then for a CPU job a worker without a GPU, which keeps the scarce GPU
-/// workers' CPUs and memory for GPU jobs, then the idlest machine per CPU,
-/// then list order.
+/// How the scheduler ranks the workers that can start a job.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Placement {
+    /// Over as many workers as it can.
+    #[default]
+    Spread,
+    /// Onto as few as it can, so that others stay free for large jobs.
+    Pack,
+}
+
+impl std::str::FromStr for Placement {
+    type Err = Box<dyn Error>;
+    fn from_str(text: &str) -> Result<Self> {
+        match text {
+            "spread" => Ok(Self::Spread),
+            "pack" => Ok(Self::Pack),
+            _ => Err(format!("placement is spread or pack, not {text:?}").into()),
+        }
+    }
+}
+
+impl Placement {
+    /// What this comes to for one job. Packing leaves out a job that runs
+    /// alone, as nothing can share its worker. It also leaves out one that
+    /// asked for no checkpoints and has no limit on its memory. If it and
+    /// others like it outgrow their sizes, they cannot give memory back, and
+    /// one can fail.
+    fn applied(self, job: &Submission) -> Self {
+        if job.request.alone() || (job.interval == 0 && job.request.may_outgrow()) {
+            Self::Spread
+        } else {
+            self
+        }
+    }
+}
+
+/// Among workers that can start the job now, spreading prefers the shortest
+/// queue, then for a CPU job a worker without a GPU, which keeps the scarce
+/// GPU workers' CPUs and memory for GPU jobs. Packing prefers a worker
+/// without a GPU first, then one that has jobs, then the fewest free CPUs and,
+/// among those with jobs, the least free memory. Both then take the idlest
+/// machine per CPU, then list order.
 fn choose<'a>(
     candidates: impl IntoIterator<Item = (&'a str, &'a Load)>,
     job: &Submission,
     input: u64,
+    placement: Placement,
 ) -> Option<&'a str> {
     let spare = |load: &Load| !job.request.gpu && load.offers_gpu();
+    // What jobs leave of a worker. The free memory of one without any says
+    // only what other programs use, and the load tells that better. An older
+    // worker that reports nothing comes last.
+    let left = |load: &Load| match &load.free {
+        Some(free) if load.queued == 0 => (free.cpus, 0),
+        Some(free) => (free.cpus, free.memory),
+        None => (usize::MAX, 0),
+    };
+    let placement = placement.applied(job);
     candidates
         .into_iter()
         .filter(|(_, load)| load.startable(job, input))
         .min_by(|(_, a), (_, b)| {
-            a.queued
-                .cmp(&b.queued)
-                .then(spare(a).cmp(&spare(b)))
-                .then(a.per_cpu().total_cmp(&b.per_cpu()))
+            match placement {
+                Placement::Spread => a.queued.cmp(&b.queued).then(spare(a).cmp(&spare(b))),
+                Placement::Pack => {
+                    (spare(a), a.queued == 0, left(a)).cmp(&(spare(b), b.queued == 0, left(b)))
+                }
+            }
+            .then(a.per_cpu().total_cmp(&b.per_cpu()))
         })
         .map(|(host, _)| host)
 }
@@ -509,8 +560,11 @@ fn choose<'a>(
 /// Worker probes shared by one dispatch pass. Each assignment counts
 /// against its worker until the next pass probes again, as does each
 /// reservation.
-#[derive(Default)]
-pub struct Fleet(HashMap<String, Option<Load>>, HashMap<String, Reservation>);
+pub struct Fleet(
+    HashMap<String, Option<Load>>,
+    HashMap<String, Reservation>,
+    Placement,
+);
 
 /// A worker kept for a job that has waited long.
 struct Reservation {
@@ -532,6 +586,10 @@ impl Reservation {
 }
 
 impl Fleet {
+    pub fn new(placement: Placement) -> Self {
+        Self(HashMap::new(), HashMap::new(), placement)
+    }
+
     // The load that decides whether HOST can start the job now. Beside a
     // reservation, a job must fit both now and once the holder has started,
     // unless it ends before that. Its files stay longer, so it needs disk
@@ -566,7 +624,7 @@ impl Fleet {
         let loads = hosts
             .iter()
             .filter_map(|h| Some((h.as_str(), self.load(h, job, input)?)));
-        choose(loads, job, input).map(str::to_owned)
+        choose(loads, job, input, self.2).map(str::to_owned)
     }
 
     /// JOB's request in the terms that HOST knows.
@@ -962,7 +1020,7 @@ mod tests {
         let spare = worker(2, 2, 4, 0.0);
         // Busy cores outweigh a shorter queue.
         let pick = |workers: &[(&'static str, &Load)]| {
-            choose(workers.iter().copied(), &job, 0).map(str::to_owned)
+            choose(workers.iter().copied(), &job, 0, Placement::Spread).map(str::to_owned)
         };
         let full_or_spare = pick(&[("full", &full), ("spare", &spare)]);
         assert_eq!(full_or_spare.as_deref(), Some("spare"));
@@ -1067,6 +1125,7 @@ mod tests {
                 ("b".to_owned(), None),
             ]),
             HashMap::new(),
+            Placement::Spread,
         );
         assert_eq!(fleet.place(&job, &hosts, 0).as_deref(), Some("a"));
         fleet.commit("a", &job, 0);
@@ -1089,7 +1148,13 @@ mod tests {
                 .into_iter()
                 .filter_map(|(host, load)| Some((host, load?)))
                 .collect();
-            choose(workers.iter().map(|(h, l)| (*h, l)), &job, 0).map(str::to_owned)
+            choose(
+                workers.iter().map(|(h, l)| (*h, l)),
+                &job,
+                0,
+                Placement::Spread,
+            )
+            .map(str::to_owned)
         };
         let open = |queued, cpus, load: f64| {
             let mut worker = worker(queued, 0, cpus, 0.0);
@@ -1114,6 +1179,121 @@ mod tests {
     }
 
     #[test]
+    fn packing_fills_workers_and_leaves_others_free() {
+        let pick = |job: &Submission, workers: &[(&'static str, &Load)], placement| {
+            choose(workers.iter().copied(), job, 0, placement).map(str::to_owned)
+        };
+        let pack = |job: &Submission, workers: &[(&'static str, &Load)]| {
+            pick(job, workers, Placement::Pack).unwrap()
+        };
+        let small = submit(&["--cpus", "1", "--memory", "1M", "--", "true"]);
+        let idle = worker(0, 0, 2, 0.0);
+        let (roomy, tight) = (worker(1, 1, 6, 0.1), worker(3, 3, 3, 0.5));
+        let mut tighter = tight.clone();
+        tighter.free.as_mut().unwrap().memory = 1 << 30;
+        // One with jobs, although less is free on the idle one.
+        let fleet = [("idle", &idle), ("roomy", &roomy)];
+        assert_eq!(pack(&small, &fleet), "roomy");
+        assert_eq!(
+            pick(&small, &fleet, Placement::Spread).as_deref(),
+            Some("idle")
+        );
+        let fleet = [("roomy", &roomy), ("tight", &tight), ("tighter", &tighter)];
+        assert_eq!(pack(&small, &fleet[..2]), "tight");
+        assert_eq!(pack(&small, &fleet), "tighter");
+        // The cores that other programs use do not make a worker look full.
+        let mut used = roomy.clone();
+        used.free.as_mut().unwrap().withheld = 4;
+        assert_eq!(pack(&small, &[("used", &used), ("tight", &tight)]), "tight");
+        // It must still fit.
+        let large = submit(&["--cpus", "4", "--memory", "1M", "--", "true"]);
+        assert_eq!(pack(&large, &fleet), "roomy");
+        // Of idle ones, the smallest that does, and an older one last.
+        let (huge, old) = (worker(0, 0, 32, 0.0), legacy(0));
+        let fleet = [("old", &old), ("huge", &huge), ("idle", &idle)];
+        assert_eq!(pack(&small, &fleet), "idle");
+        assert_eq!(pack(&large, &fleet), "huge");
+        // Of two alike, not the one that someone uses, although less is free.
+        let mut used = worker(0, 0, 2, 0.5);
+        used.free.as_mut().unwrap().memory = 1 << 30;
+        assert_eq!(pack(&small, &[("used", &used), ("idle", &idle)]), "idle");
+        // A busy GPU worker keeps its room for GPU jobs all the same.
+        let mut card = tight.clone();
+        (card.accel, card.vram, card.criu) = ("nvidia".into(), Some(8 << 30), true);
+        assert_eq!(pack(&small, &[("card", &card), ("idle", &idle)]), "idle");
+    }
+
+    #[test]
+    fn packing_leaves_out_jobs_that_it_would_not_suit() {
+        let mut busy = worker(1, 1, 2, 0.0);
+        busy.expects = true;
+        let mut idle = worker(0, 0, 8, 0.0);
+        idle.expects = true;
+        let sized = |args: &[&str]| {
+            let mut job = submit(args);
+            (job.request.expected_cpus, job.request.expected_memory) = (1, 1 << 20);
+            job
+        };
+        let pack = |job: &Submission| {
+            choose([("busy", &busy), ("idle", &idle)], job, 0, Placement::Pack).unwrap()
+        };
+        // It can give its memory back when it outgrows its size.
+        assert_eq!(pack(&sized(&["--", "true"])), "busy");
+        // It cannot, unless it has a limit.
+        assert_eq!(pack(&sized(&["--no-checkpoint", "--", "true"])), "idle");
+        let limited = submit(&[
+            "--no-checkpoint",
+            "--cpus",
+            "1",
+            "--memory",
+            "1M",
+            "--",
+            "true",
+        ]);
+        assert_eq!(pack(&limited), "busy");
+        // Nothing shares a worker with it, so the idlest takes it.
+        let (mut small, mut large) = (worker(0, 0, 2, 0.5), worker(0, 0, 8, 0.0));
+        (small.expects, large.expects) = (true, true);
+        for job in [
+            submit(&["--", "true"]),
+            submit(&["--alone", "--cpus", "1", "--memory", "1M", "--", "true"]),
+        ] {
+            let fleet = [("small", &small), ("large", &large)];
+            assert_eq!(choose(fleet, &job, 0, Placement::Pack), Some("large"));
+        }
+    }
+
+    #[test]
+    fn a_packing_pass_keeps_a_worker_free_for_a_large_job() {
+        let small = submit(&["--cpus", "2", "--memory", "1M", "--", "true"]);
+        let large = submit(&["--cpus", "8", "--memory", "1M", "--", "true"]);
+        let hosts = ["a".to_owned(), "b".to_owned()];
+        let pass = |placement| {
+            let loads = hosts
+                .iter()
+                .map(|h| (h.clone(), Some(worker(0, 0, 8, 0.0))));
+            let mut fleet = Fleet(loads.collect(), HashMap::new(), placement);
+            [&small, &small, &small, &large].map(|job| {
+                let host = fleet.place(job, &hosts, 0)?;
+                fleet.commit(&host, job, 0);
+                Some(host)
+            })
+        };
+        let picks = |hosts: [&str; 4]| hosts.map(|h| (!h.is_empty()).then(|| h.to_owned()));
+        assert_eq!(pass(Placement::Spread), picks(["a", "b", "a", ""]));
+        assert_eq!(pass(Placement::Pack), picks(["a", "a", "a", "b"]));
+    }
+
+    #[test]
+    fn placement_is_spread_or_pack() {
+        assert_eq!("pack".parse::<Placement>().unwrap(), Placement::Pack);
+        assert_eq!("spread".parse::<Placement>().unwrap(), Placement::default());
+        for bad in ["", "Pack", "pack\n"] {
+            assert!(bad.parse::<Placement>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn cpu_jobs_leave_gpu_workers_for_gpu_jobs() {
         let cpu = submit(&["--cpus", "1", "--memory", "1M", "--", "true"]);
         let gpu = submit(&["--gpu", "--cpus", "1", "--memory", "1M", "--", "true"]);
@@ -1122,7 +1302,7 @@ mod tests {
         // The worker without a GPU is busier, but the GPU is scarcer.
         let plain = worker(0, 0, 8, 0.5);
         let pick = |job, workers: &[(&'static str, &Load)]| {
-            choose(workers.iter().copied(), job, 0).map(str::to_owned)
+            choose(workers.iter().copied(), job, 0, Placement::Spread).map(str::to_owned)
         };
         assert_eq!(
             pick(&cpu, &[("card", &card), ("plain", &plain)]),
@@ -1151,6 +1331,7 @@ mod tests {
                 ("near".to_owned(), Some(worker(0, 1, 6, 0.0))),
             ]),
             HashMap::new(),
+            Placement::Spread,
         );
         assert_eq!(fleet.place(&big, &hosts, 0), None);
         assert_eq!(fleet.place(&small, &hosts, 0).as_deref(), Some("near"));
@@ -1187,6 +1368,7 @@ mod tests {
         let mut fleet = Fleet(
             HashMap::from([("card".to_owned(), Some(card))]),
             HashMap::new(),
+            Placement::Spread,
         );
         assert_eq!(fleet.place(&gpu, &hosts, 0), None);
         assert_eq!(
@@ -1211,7 +1393,7 @@ mod tests {
             let free = busy.free.as_mut().unwrap();
             free.ends = ends.iter().map(|end| end.parse().unwrap()).collect();
             let loads = HashMap::from([("a".to_owned(), Some(busy))]);
-            let mut fleet = Fleet(loads, HashMap::new());
+            let mut fleet = Fleet(loads, HashMap::new(), Placement::Spread);
             assert!(fleet.reserve("q-big", &big, &hosts, 0).is_some());
             fleet
         };
@@ -1269,6 +1451,7 @@ mod tests {
                 ("free".to_owned(), Some(worker(0, 0, 8, 0.0))),
             ]),
             HashMap::new(),
+            Placement::Spread,
         );
         let reasons: Vec<_> = fleet
             .explain(&job, &hosts, 0)

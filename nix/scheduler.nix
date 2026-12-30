@@ -42,6 +42,14 @@ in
       example = "mldsa44-ed25519";
       description = "ssh-keygen key type used to generate a missing identityFile.";
     };
+    placement = mkOption {
+      type = types.enum [
+        "spread"
+        "pack"
+      ];
+      default = "spread";
+      description = "Whether to spread jobs over the workers or pack them onto few, which leaves others free for large jobs.";
+    };
     workers = mkOption {
       default = { };
       type = types.attrsOf (
@@ -232,6 +240,7 @@ in
       environment = {
         RSYNC_RSH = "ssh ${ssh}";
         NIX_SSHOPTS = ssh;
+        COMPUTE_PLACEMENT = cfg.placement;
       };
       serviceConfig = {
         Type = "oneshot";

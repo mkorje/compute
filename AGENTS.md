@@ -216,7 +216,11 @@ All client jobs go through one scheduler.
   freezes the job's cgroup until the lock is released.
 - src/resources.rs handles resource requests, admission and reserves.
   src/select.rs compares requests with availability before ranking
-  workers, and the worker checks admission too. It enforces requested RAM
+  workers, and the worker checks admission too. Spreading and packing
+  only rank the workers that can start the job now, so neither makes it
+  wait. Packing leaves out jobs that run alone, and those with
+  --no-checkpoint but no --memory, which cannot give their memory back
+  when they outgrow their sizes. The worker enforces requested RAM
   through a delegated cgroup under the service, with the drain in
   supervisor and the child in workload. Each CPU slot and the optional
   GPU slot has a separate service. The pending lock protects assignment,

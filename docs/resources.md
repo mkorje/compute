@@ -183,7 +183,8 @@ Clients name no workers. The scheduler holds each job, shown as
 RAM, VRAM and disk, a GPU or CRIU if the job needs one, and no pause or
 drain. Among those workers it prefers the shortest queue, then for a job
 without `--gpu` a worker without a GPU, so that CPU work leaves GPU
-workers' CPUs and memory for GPU jobs, then the lowest load per CPU.
+workers' CPUs and memory for GPU jobs, then the lowest load per CPU. It can
+[pack jobs](#spreading-or-packing-jobs) onto few workers instead.
 
 Each pass probes every worker once and counts the jobs it assigns against
 that worker's free capacity. Jobs are placed by priority, then in
@@ -207,6 +208,73 @@ waits until you cancel it or the fleet changes.
 [Wake-on-LAN](workers.md#waking-workers) when no worker can start the
 job. If the end of a worker's hours stopped the job, it also asks to wake that
 worker when they start again.
+
+### Spreading or packing jobs
+
+By default the scheduler spreads jobs over the workers, as described above. To
+pack them instead, set this on the scheduler:
+
+```nix
+services.compute.scheduler.placement = "pack";
+```
+
+Among the workers that could start a job at once, it then prefers one without
+a GPU if the job has no `--gpu`, then one that already has jobs, then the one
+with the fewest CPUs that no job holds. Among workers with jobs, the least free
+RAM comes next, and at last the lowest load per CPU. That leaves other workers
+whole for large jobs. A change applies to jobs that are still waiting, and
+moves none that a worker already has.
+
+Two kinds of jobs go where spreading would put them all the same. One that
+[runs alone](#running-a-job-alone), also because compute has not measured it
+yet, shares its worker with nothing. One submitted with `--no-checkpoint` and
+without `--memory` [can fail](#jobs-without-requests) if it and others like it
+outgrow their expected sizes on the same worker. A program that [cannot be
+saved](checkpoints.md#programs-that-dmtcp-cannot-save) runs the same risk, but
+the scheduler cannot tell, so give it `--memory`.
+
+Which one suits you depends on your jobs. A simulation of these rules, with
+large jobs of 8 to 16 CPUs among many small ones on two or three workers, gave
+packing a small advantage:
+
+- **Large jobs:** they ended up to 5 minutes sooner on average, out of 1 to
+  3 hours, and in some cases no sooner at all. When each had to run alone,
+  they gained 3 to 10 minutes in nearly every case.
+- **Small jobs:** they ended up to 2 minutes sooner on busy fleets. On quiet
+  ones they took up to a minute longer, out of 25, if jobs on one worker slow
+  each other down.
+- **Workers without jobs:** on quiet fleets, workers had no job for about a
+  third of the time, up from a quarter.
+
+The sizes and rates of those jobs were guesses, and none had a GPU or a time
+limit. The rule that a job reserves a worker after five minutes already covers
+part of what packing gains. Some differences did not show in the simulation:
+
+- **Sleep:** a worker that compute woke can [go back to
+  sleep](workers.md#returning-to-sleep) once it has no jobs, and packing leaves
+  more workers without any if all have a GPU or none does. It does not mind
+  which: it goes on filling a worker that has jobs, and starts with the smallest
+  when none has. A job without `--gpu` goes to an idle worker without a GPU even
+  while a GPU worker has jobs, so with one of each, packing keeps the one
+  without a GPU busy. Neither setting wakes a worker while another can start the
+  job.
+- **Bursts:** a worker starts further jobs at least five seconds apart, so many
+  short jobs start more slowly on one worker than on several. What has not
+  started there within two minutes moves to another that has room.
+- **Jobs without `--memory`:** one that outgrows its expected size [waits to run
+  alone](#jobs-without-requests), which is likelier and takes longer with more
+  jobs on its worker.
+- **Interruptions:** when a worker fails, reboots, reaches the end of its
+  [hours](workers.md#hours) or runs [low on
+  battery](workers.md#battery-power), or its
+  [monitor](workers.md#automatic-resource-management) makes way for someone who
+  uses it, packing has put more jobs on it. Both settings ignore how soon a
+  worker's hours end.
+- **Heat:** packing gives one machine most of the load while others idle.
+
+So pack if large jobs often wait, or if you have several workers alike and want
+some to have no jobs more often. Spread if most jobs are small or short, or
+workers come and go.
 
 ## Reading compute nodes
 

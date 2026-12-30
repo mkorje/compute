@@ -901,6 +901,36 @@ pkgs.testers.runNixOSTest {
         worker2.succeed(f"test {queue}/{later}/started -nt {queue}/{big}/started")
         worker1.succeed(f"test ! -e {central}/{big}/held_since")
 
+    with subtest("the scheduler spreads jobs, or packs them if asked to"):
+        # CPU or I/O pressure on a worker would send the jobs to the other one.
+        alice("compute mode unlimited")
+        for worker in [worker1, worker2]:
+            worker.wait_until_succeeds(
+                "grep -q 'action=run mode=unlimited' /run/compute-pressure/state", timeout=30
+            )
+        environment = "systemctl show -P Environment compute-dispatch.service"
+        t.assertIn("COMPUTE_PLACEMENT=spread", worker1.succeed(environment))
+        first = alice(f"compute submit --host worker2 --cpus 1 --memory 32M --no-checkpoint -- {hold}").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/{first}/started", timeout=45)
+        spread = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- true").strip()
+        worker1.wait_until_succeeds(f"grep -qx completed {queue}/{spread}/result", timeout=60)
+        unit = "/run/systemd/system/compute-dispatch.service.d"
+        worker1.succeed(
+            f"mkdir -p {unit}",
+            f"printf '[Service]\\nEnvironment=COMPUTE_PLACEMENT=pack\\n' > {unit}/pack.conf",
+            "systemctl daemon-reload",
+        )
+        packed = alice("compute submit --cpus 1 --memory 32M --no-checkpoint -- true").strip()
+        worker2.wait_until_succeeds(f"grep -qx completed {queue}/{packed}/result", timeout=60)
+        worker2.succeed(f"touch {queue}/{first}/work/finish")
+        alice(f"compute wait {first} {spread} {packed}")
+        worker1.succeed(f"rm -r {unit}", "systemctl daemon-reload")
+        alice("compute mode default")
+        for worker in [worker1, worker2]:
+            worker.wait_until_succeeds(
+                "grep -q mode=background /run/compute-pressure/state", timeout=30
+            )
+
     with subtest("jobs without requests share a worker once one like them has run"):
         alice(
             "mkdir small large && echo 16 | tee small/size && echo 640 > large/size"
