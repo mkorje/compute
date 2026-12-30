@@ -484,6 +484,24 @@ fn vram_short(footprint: u64) -> Option<String> {
     })
 }
 
+/// Try to restore the parked GPU state of PIDS. Returns why it stays in host
+/// memory for now if the driver has no room for all of it on the device, and
+/// an error if it can never return. The job's threads must run meanwhile.
+fn unpark(pids: &[u32], helper: Helper) -> Result<Option<String>> {
+    let Err(err) = cuda("resume", pids, helper) else {
+        return Ok(None);
+    };
+    if !err.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY") {
+        return Err(format!("cannot resume GPU state: {err}").into());
+    }
+    // Some processes can have their state back. Park all of them again, or
+    // they would hold VRAM through a pause, and CRIU could not dump the job.
+    if let Err(err) = cuda("suspend", pids, helper) {
+        eprintln!("compute: cannot park all GPU state again: {err}");
+    }
+    Ok(Some(err.to_string()))
+}
+
 /// Return the parked GPU state of PIDS to the device once there is VRAM for
 /// FOOTPRINT bytes, retrying a driver that runs out of memory with backoff.
 /// Without PIDS, the state never left the device and needs no more room
@@ -530,20 +548,13 @@ pub fn return_gpu(
             }
             None => {
                 run(true);
-                match cuda("resume", pids, helper) {
-                    Ok(_) => {
-                        report(None);
-                        return Ok(true);
-                    }
-                    Err(err) if err.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY") => {
-                        run(false);
-                        format!("the driver could not restore it yet: {err}")
-                    }
-                    Err(err) => {
-                        report(None);
-                        return Err(format!("cannot resume GPU state: {err}").into());
-                    }
-                }
+                let refused = unpark(pids, helper);
+                let Ok(Some(why)) = refused else {
+                    report(None);
+                    return refused.map(|_| true);
+                };
+                run(false);
+                format!("the driver could not restore it yet: {why}")
             }
         };
         report(Some(&why));
@@ -853,20 +864,40 @@ enum Saved {
     No(String),
 }
 
-/// Write a new image generation and point `current` at it. PARKED lists the
-/// processes whose GPU state is in host memory. If it names any, a foreground
-/// app may still own the GPU, so dump them as they are, and leave them parked
-/// if that fails. State that only this dump moved returns at once. An error
-/// means that the job cannot continue, because that failed.
-fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<Saved> {
-    let images = dir.join("images");
-    fs::create_dir_all(&images)?;
-    let number = generations(&images)?.into_iter().max().map_or(0, |n| n + 1);
+/// Make a directory for the job's next image generation in IMAGES, and return
+/// it with the generation's number.
+fn next_generation(images: &Path) -> io::Result<(u64, PathBuf)> {
+    fs::create_dir_all(images)?;
+    let number = generations(images)?.into_iter().max().map_or(0, |n| n + 1);
     let partial = images.join(format!(".{number}"));
     if partial.exists() {
         crate::btrfs::remove(&partial)?;
     }
     fs::create_dir(&partial)?;
+    Ok((number, partial))
+}
+
+/// Remove what a failed dump left in PARTIAL. Nothing takes it for an image,
+/// and the next one that works retires it too.
+fn discard(partial: &Path) {
+    if let Err(err) = crate::btrfs::remove(partial) {
+        eprintln!("compute: cannot remove a failed checkpoint: {err}");
+    }
+}
+
+/// Write a new image generation and point `current` at it. PARKED lists the
+/// processes whose GPU state is in host memory. If it names any, a foreground
+/// app may still own the GPU, so dump them as they are, and leave them parked
+/// if that fails. State that only this dump moved returns at once, unless
+/// someone else has taken its VRAM, and then stays in PARKED too. An error
+/// means that the job cannot continue.
+fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<Saved> {
+    let images = dir.join("images");
+    // The job runs on if there is no room even for this.
+    let (number, partial) = match next_generation(&images) {
+        Ok(next) => next,
+        Err(err) => return Ok(Saved::No(format!("cannot begin a checkpoint: {err}"))),
+    };
     let borrowed = parked.is_empty();
     if borrowed {
         mark_parked(dir, true);
@@ -874,7 +905,7 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<S
             Ok(suspended) => *parked = suspended,
             Err(err) => {
                 mark_parked(dir, false);
-                crate::btrfs::remove(&partial)?;
+                discard(&partial);
                 return Ok(Saved::No(format!("cannot suspend GPU state: {err}")));
             }
         }
@@ -896,16 +927,18 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<S
     .and_then(|(status, stderr)| explain(status, &stderr, &partial, "dump"));
     // A failed dump leaves the job running.
     if borrowed && (keep_running || dumped.is_err()) {
-        if let Err(err) = cuda("resume", parked, Helper::Warden) {
-            return Err(format!("cannot resume GPU state: {err}").into());
+        match unpark(parked, Helper::Warden)? {
+            None => {
+                parked.clear();
+                mark_parked(dir, false);
+            }
+            Some(why) => eprintln!("compute: GPU state stays in host memory for now: {why}"),
         }
-        parked.clear();
-        mark_parked(dir, false);
     }
     if let Err(err) = dumped {
         // Keep the log of the last failed dump for diagnosis.
         let _ = fs::rename(partial.join("dump.log"), dir.join("criu-dump.log"));
-        crate::btrfs::remove(&partial)?;
+        discard(&partial);
         return Ok(Saved::No(err.to_string()));
     }
     if paired && !partial.join("work").is_dir() {

@@ -21,14 +21,15 @@ unsafe extern "C" {
     fn fcntl(fd: i32, command: i32, ...) -> i32;
 }
 
-/// The job's only process.
+/// The job's processes, which all use CUDA.
 const PID: &str = "4242";
+const CHILD: &str = "4243";
 
 /// What the keeper, the driver and the job know.
 #[derive(Default)]
 struct Host {
-    /// The job's GPU state is in host memory.
-    parked: bool,
+    /// The processes whose GPU state is in host memory.
+    parked: Vec<&'static str>,
     /// The job's threads are stopped.
     stopped: bool,
     killed: bool,
@@ -38,7 +39,8 @@ struct Host {
     dumps_hang: bool,
     /// How many dumps began.
     begun: usize,
-    /// Another program takes the job's VRAM as soon as the job leaves it.
+    /// Another program takes part of the job's VRAM as soon as the job leaves
+    /// it. What remains is enough for only one of its processes.
     taken: bool,
     /// How often the job's GPU state was asked to leave the device.
     suspended: usize,
@@ -56,13 +58,13 @@ impl Host {
         let reply = match fields.as_slice() {
             ["launch", ..] => vec!["pid", PID],
             ["restore", ..] => {
-                self.parked = true;
+                self.parked = vec![PID, CHILD];
                 vec!["done", "0", ""]
             }
             // SIGKILL, as a raw status.
             ["wait"] if self.killed => vec!["exited", "9"],
             ["wait"] => vec!["running"],
-            ["tree"] => vec!["pids", PID],
+            ["tree"] => vec!["pids", PID, CHILD],
             ["signal", signal] => {
                 match *signal {
                     "stop" => self.stopped = true,
@@ -71,21 +73,28 @@ impl Host {
                 }
                 vec!["signalled"]
             }
-            ["cuda", "suspend", ..] => {
-                self.parked = true;
-                self.suspended += 1;
-                vec!["ran", "0", PID, ""]
-            }
-            ["cuda", "resume", _, PID] if self.taken => {
-                vec!["ran", failed, "", "CUDA_ERROR_OUT_OF_MEMORY"]
-            }
-            ["cuda", "resume", _, PID] => {
-                self.parked = false;
-                vec!["ran", "0", "", ""]
+            // The driver needs the job's threads to answer.
+            ["cuda", action, _, PID, CHILD] => {
+                assert!(!self.stopped);
+                match (*action, self.taken) {
+                    ("suspend", _) => {
+                        self.parked = vec![PID, CHILD];
+                        self.suspended += 1;
+                        vec!["ran", "0", "4242\n4243", ""]
+                    }
+                    (_, true) => {
+                        self.parked = vec![CHILD];
+                        vec!["ran", failed, "", "CUDA_ERROR_OUT_OF_MEMORY"]
+                    }
+                    (_, false) => {
+                        self.parked.clear();
+                        vec!["ran", "0", "", ""]
+                    }
+                }
             }
             ["dump", ..] if self.dumps_fail => vec!["done", failed, "no room"],
             ["dump", images, keep_running, _] => {
-                assert!(self.parked && !self.stopped);
+                assert!(self.parked.len() == 2 && !self.stopped);
                 fs::write(format!("{images}/pages-1.img"), "pages").unwrap();
                 self.dumps.push(*keep_running == "1");
                 vec!["done", "0", ""]
@@ -167,7 +176,7 @@ impl Job {
                 ("criu", ""),
                 ("interval", "3600"),
                 ("pid", PID),
-                ("images/1/cuda", PID),
+                ("images/1/cuda", "4242\n4243"),
             ] {
                 fs::write(task.join(name), text).unwrap();
             }
@@ -259,7 +268,7 @@ impl Job {
 
     /// The state is in host memory, and compute says so.
     fn is_parked(&self) -> bool {
-        self.host().parked && self.marked()
+        self.host().parked.len() == 2 && self.marked()
     }
 
     fn marked(&self) -> bool {
@@ -284,7 +293,7 @@ impl Job {
     fn wait_until_back(&self) {
         self.wait("the GPU state to return", || {
             let host = self.host();
-            !host.parked && !host.stopped && !self.marked()
+            host.parked.is_empty() && !host.stopped && !self.marked()
         });
         assert!(!self.host().killed);
         assert!(!self.dir.join("gpu_wait").exists());
@@ -502,7 +511,22 @@ fn a_failed_dump_keeps_a_job_whose_vram_is_taken() {
         fs::read_to_string(job.dir.join("gpu_wait"))
             .is_ok_and(|why| why.contains("CUDA_ERROR_OUT_OF_MEMORY"))
     });
-    assert!(job.is_parked() && !job.host().killed);
+    // Nor does it keep the part that the driver could restore.
+    job.wait("all GPU state to park again", || job.is_parked());
+    assert!(!job.host().killed);
+    job.host().taken = false;
+    job.wait_until_back();
+}
+
+#[test]
+fn a_running_job_waits_if_its_vram_is_taken_during_a_dump() {
+    let job = Job::start("parking-taken");
+    job.host().taken = true;
+    fs::write(job.dir.join("checkpoint"), "").unwrap();
+    job.wait("the job's image", || job.host().dumps == [true]);
+    job.wait("the job to wait", || job.host().stopped);
+    job.wait("all GPU state to park again", || job.is_parked());
+    assert!(!job.host().killed);
     job.host().taken = false;
     job.wait_until_back();
 }

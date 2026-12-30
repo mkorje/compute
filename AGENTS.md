@@ -374,7 +374,9 @@ All client jobs go through one scheduler.
   is back on the device. A stop that fails must leave them on that list, or
   nothing would ever return their state. Whoever asked for the stop may want
   the GPU, and others may use it, so the state returns only once no pause
-  holds the job and the device has room.
+  holds the job and the device has room. A dump that moved the state tries
+  at once, and leaves it on the list if its VRAM was taken. If the driver
+  runs out of VRAM halfway, park all of the job's processes again.
 - The supervisor takes a `stop` file away just before it answers that the
   stop failed. The answer goes to everyone who had asked by then, and a file
   that comes later is a new request, which it must not ignore.

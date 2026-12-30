@@ -267,7 +267,8 @@ Parked state returns to the device only when it has free VRAM for the
 job's footprint. Until then the job stays stopped, and status shows
 `GPU state in host memory` with the reason. If the driver runs out of
 memory while restoring, the worker stops the job again and retries with
-backoff, up to every 30 seconds.
+backoff, up to every 30 seconds. A running job waits in the same way if
+another program takes its VRAM during a dump.
 
 ## Disk space
 
