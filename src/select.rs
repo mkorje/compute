@@ -142,7 +142,7 @@ impl Load {
     fn unfit(&self, job: &Submission) -> Option<Reason> {
         use resources::gib;
         let r = &job.request;
-        let budget = crate::storage::budget(job);
+        let budget = crate::storage::budget(job).firm;
         let (text, lasting) = match self.disk {
             Some(n) if n <= budget => (
                 format!("{} of disk space available, needs {}", gib(n), gib(budget)),
@@ -224,7 +224,7 @@ impl Load {
     /// Why the worker cannot start the job now, if it cannot. An older
     /// worker that reports no capacity must be idle.
     fn blocker(&self, job: &Submission, input: u64) -> Option<Reason> {
-        let needed = crate::storage::budget(job).saturating_add(input);
+        let needed = crate::storage::budget(job).plus(input);
         let wait = |text: &str| {
             Some(Reason {
                 text: text.into(),
@@ -242,7 +242,9 @@ impl Load {
                 .shortfall(&self.request(job), needed)
                 .and_then(|t| wait(&t)),
             None if self.queued > 0 => wait("busy"),
-            None if self.disk.is_some_and(|n| n <= needed) => wait("too little disk for the input"),
+            None if self.disk.is_some_and(|n| n <= needed.firm) => {
+                wait("too little disk for the input")
+            }
             None => None,
         }
     }
@@ -252,7 +254,7 @@ impl Load {
         self.queued += 1;
         let request = self.request(job);
         if let Some(free) = &mut self.free {
-            let needed = crate::storage::budget(job).saturating_add(input);
+            let needed = crate::storage::budget(job).plus(input);
             free.commit(&request, needed);
             if job.meta.limit > 0 {
                 free.expect(&request, job.meta.limit);
@@ -269,7 +271,7 @@ impl Load {
         if job.request.gpu && !free.gpu && self.vram.is_none_or(|n| n < job.request.vram) {
             return None;
         }
-        let needed = crate::storage::budget(job).saturating_add(input);
+        let needed = crate::storage::budget(job).plus(input);
         free.opens(&self.request(job), needed)
     }
 }
@@ -455,8 +457,11 @@ impl Fleet {
     // space beside the reservation in any case.
     fn load(&self, host: &str, job: &Submission, input: u64) -> Option<&Load> {
         let load = self.0.get(host)?.as_ref()?;
-        let needed = crate::storage::budget(job).saturating_add(input);
-        let room = load.free.as_ref().is_some_and(|free| free.disk > needed);
+        let needed = crate::storage::budget(job).plus(input);
+        let room = load
+            .free
+            .as_ref()
+            .is_some_and(|free| free.disk > needed.likely);
         match self.1.get(host) {
             Some(kept) if (kept.spares(job) && room) || !kept.open.startable(job, input) => {
                 Some(&kept.open)
@@ -500,8 +505,8 @@ impl Fleet {
                     free: Some(free), ..
                 })) = self.0.get_mut(host)
                 {
-                    let needed = crate::storage::budget(job).saturating_add(input);
-                    free.disk = free.disk.saturating_sub(needed);
+                    let needed = crate::storage::budget(job).plus(input);
+                    free.disk = free.disk.saturating_sub(needed.likely);
                 }
                 return;
             }
@@ -900,6 +905,32 @@ mod tests {
         newer.expects = true;
         assert!(newer.startable(&sized, 0));
         assert!(newer.request(&sized).header().contains(" alone"));
+    }
+
+    #[test]
+    fn expected_images_need_disk_space_only_beside_other_jobs() {
+        let mut job = submit(&["--", "true"]);
+        (job.request.expected_cpus, job.request.expected_memory) = (1, 1 << 30);
+        let small = |queued, running| {
+            let mut small = worker(queued, running, 4, 0.0);
+            (small.disk, small.expects) = (Some(2 << 30), true);
+            small.free.as_mut().unwrap().disk = 2 << 30;
+            small
+        };
+        let mut idle = small(0, 0);
+        assert!(idle.unfit(&job).is_none() && idle.startable(&job, 0));
+        let busy = small(1, 1).blocker(&job, 0).unwrap();
+        assert_eq!(
+            (busy.text.as_str(), busy.lasting),
+            ("2.0 GiB of disk space free, needs 3.0 GiB", false)
+        );
+        // Once it runs there, its images may need the rest.
+        idle.commit(&job, 0);
+        assert_eq!(idle.free.map(|free| free.disk), Some(0));
+        // An older worker without a report runs it alone.
+        let mut older = legacy(0);
+        older.disk = Some(2 << 30);
+        assert!(older.startable(&job, 0) && !older.startable(&job, 2 << 30));
     }
 
     #[test]

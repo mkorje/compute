@@ -86,7 +86,8 @@ ended, and it goes on alone. A checkpointed job stops meanwhile, which frees
 its memory, and any other is suspended in memory. Its log says so and its
 status reads `paused (waiting to run alone)`. The worker starts nothing new
 before it, and the wait does not count towards `--time-limit`. The next runs
-then expect the larger size.
+then expect the larger size. The size also tells how much [disk
+space](#disk-space) to keep for a job's checkpoints beside others.
 
 A job with neither checkpoints nor `--memory` can still fail this way. A
 suspended job keeps the memory it holds, so if several such jobs outgrow
@@ -215,6 +216,15 @@ being written. Checkpoint estimates use requested RAM plus VRAM, and
 before each dump the worker also checks the last image's size. Actual use
 depends on compression, the job's writes and changed snapshot extents.
 `--disk` is an admission request, not an enforced limit.
+
+For a job without `--memory`, the images count as large as the size that
+[earlier runs](#jobs-without-requests) suggest, or as what the job has grown
+to. VRAM that a GPU job was seen to use counts as well. Like the expected
+size, this only decides what runs beside the job. An idle worker takes it
+with less space, and no dump is skipped for it. A stopped job with a
+checkpoint needs only room for another as large to go on, unless writing one
+has failed since. A job that nobody has measured runs alone, with no space
+kept for its images.
 
 `storage.reserveMiB` keeps space free on every filesystem compute writes,
 on workers and the scheduler alike. By default it keeps 5%, between

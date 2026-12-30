@@ -1,5 +1,6 @@
 //! Probe the destination, not the process's current directory. Available blocks
 //! already exclude filesystem reservations inaccessible to the queue user.
+use crate::{queue::Submission, resources::Request};
 use std::{io, path::Path, process::Command};
 
 fn headroom(stats: &str, policy: &str) -> io::Result<u64> {
@@ -59,21 +60,68 @@ pub fn available(path: &Path) -> io::Result<u64> {
     )?))
 }
 
-// Disk is additional output/scratch space. For checkpointable jobs keep room
-// for a published generation and its replacement. Unspecified sizes are unknown.
-pub fn image(job: &crate::queue::Submission) -> u64 {
+/// The disk space a job needs, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Space {
+    /// What it cannot start without, as far as its submitter told.
+    pub firm: u64,
+    /// What to keep for it beside other jobs. This counts images as large as
+    /// its earlier runs suggest.
+    pub likely: u64,
+}
+
+impl Space {
+    /// The same with BYTES more, such as for inputs.
+    pub fn plus(self, bytes: u64) -> Self {
+        Self {
+            firm: self.firm.saturating_add(bytes),
+            likely: self.likely.saturating_add(bytes),
+        }
+    }
+}
+
+impl From<u64> for Space {
+    fn from(bytes: u64) -> Self {
+        Self {
+            firm: bytes,
+            likely: bytes,
+        }
+    }
+}
+
+/// The largest image of the job if it holds no more than REQUEST keeps for
+/// it, or 0 if that is unknown or the job has no checkpoints.
+fn image(job: &Submission, request: &Request) -> u64 {
     if job.interval == 0 {
         0
     } else {
-        job.request.memory.saturating_add(job.request.vram)
+        request.host_memory()
     }
 }
+
 /// The space a job may need: its request, the image it is writing and the
 /// two complete ones kept to restore from.
-pub fn budget(job: &crate::queue::Submission) -> u64 {
-    job.request
-        .disk
-        .saturating_add(image(job).saturating_mul(3))
+pub fn budget(job: &Submission) -> Space {
+    space(job, &job.request, 0)
+}
+
+/// The same for a job for which its worker keeps what KEPT says. If its last
+/// good image takes PREVIOUS bytes, that already occupies blocks, so only its
+/// replacement counts.
+pub fn space(job: &Submission, kept: &Request, previous: u64) -> Space {
+    let needed = |request: &Request| {
+        let image = image(job, request);
+        let images = if previous > 0 && job.interval != 0 {
+            previous.max(image)
+        } else {
+            image.saturating_mul(3)
+        };
+        job.request.disk.saturating_add(images)
+    };
+    Space {
+        firm: needed(&job.request.requested()),
+        likely: needed(kept),
+    }
 }
 pub fn check(path: &Path, bytes: u64) -> io::Result<()> {
     if available(path)? <= bytes {
@@ -163,7 +211,9 @@ pub fn checkpoint(images: &Path) -> io::Result<()> {
     let command = crate::queue::read_job_file(&job.join("command"))?;
     let job_data = crate::queue::decode(&command).map_err(|e| io::Error::other(e.to_string()))?;
     let (previous, _) = crate::jobs::checkpoint(job);
-    check(&actual, image(&job_data).max(previous))
+    // What earlier runs suggest is no reason to go without a checkpoint.
+    let image = image(&job_data, &job_data.request.requested());
+    check(&actual, image.max(previous))
 }
 
 #[cfg(test)]
@@ -179,5 +229,22 @@ mod tests {
         assert_eq!(headroom("4096 1000 300", "1").unwrap(), 44 * 4096);
         assert!(headroom("0 x", "0").is_err());
         available(Path::new(".")).unwrap();
+    }
+
+    #[test]
+    fn only_a_request_can_stop_a_checkpoint() {
+        let job = std::env::temp_dir().join(format!("compute-room-{}", std::process::id()));
+        let task = job.join("compute/jobs/task");
+        let _ = std::fs::remove_dir_all(&job);
+        std::fs::create_dir_all(&task).unwrap();
+        let dump = |request: &str| {
+            std::fs::write(job.join("command"), format!("3600 {request}\0true\0")).unwrap();
+            checkpoint(&task)
+        };
+        let guess = dump("expected-cpus=1 expected-memory=8191T");
+        let asked = dump("memory=8191T");
+        std::fs::remove_dir_all(&job).unwrap();
+        guess.unwrap();
+        assert!(asked.is_err());
     }
 }

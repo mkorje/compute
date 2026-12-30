@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::supervise;
+use crate::{storage::Space, supervise};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -1860,6 +1860,18 @@ fn watch(
 /// Consecutive failed dumps, with the time of the image the job resumed from.
 const DUMP_FAILURES: &str = "dump_failures";
 
+fn nanos(time: SystemTime) -> u128 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos())
+}
+
+// How many dumps have failed since the image of WRITTEN.
+fn failed_dumps(dir: &Path, written: SystemTime) -> u32 {
+    match crate::jobs::read(dir, DUMP_FAILURES).split_once(' ') {
+        Some((count, image)) if image == nanos(written).to_string() => count.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 // DMTCP ends a job when it cannot finish writing an image, for example on a
 // full disk. Its last complete image survives, so resume from that once the
 // disk has room again, unless dumps keep failing without a newer image.
@@ -1869,15 +1881,7 @@ fn failed_dump(dir: &Path, status: ExitStatus) -> Outcome {
             "failed (its first checkpoint could not be written, {status})"
         ));
     };
-    let written = written
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |t| t.as_nanos())
-        .to_string();
-    let previous = crate::jobs::read(dir, DUMP_FAILURES);
-    let failures = match previous.split_once(' ') {
-        Some((count, image)) if image == written => count.parse::<u32>().unwrap_or(0) + 1,
-        _ => 1,
-    };
+    let failures = failed_dumps(dir, written) + 1;
     if failures >= 3 {
         return Outcome::Finished(format!(
             "failed (no checkpoint could be written in {failures} attempts, {status})"
@@ -1889,7 +1893,7 @@ fn failed_dump(dir: &Path, status: ExitStatus) -> Outcome {
         Ok(publish(
             dir,
             DUMP_FAILURES,
-            format!("{failures} {written}").as_bytes(),
+            format!("{failures} {}", nanos(written)).as_bytes(),
         )?)
     });
     note(
@@ -2332,18 +2336,22 @@ impl Capacity {
         }
     }
 
-    /// Whether a job with this request, needing NEEDED bytes of disk, can
-    /// start now. A job of unknown size runs alone.
-    pub fn admits(&self, r: &crate::resources::Request, needed: u64) -> bool {
+    /// Whether a job with this request, needing NEEDED disk space, can start
+    /// now. A job of unknown size runs alone.
+    pub fn admits(&self, r: &crate::resources::Request, needed: Space) -> bool {
         self.shortfall(r, needed).is_none()
     }
 
     /// Why a job with this request cannot start now, if it cannot.
-    pub fn shortfall(&self, r: &crate::resources::Request, needed: u64) -> Option<String> {
+    pub fn shortfall(&self, r: &crate::resources::Request, needed: Space) -> Option<String> {
         use crate::resources::gib;
         // What a job is expected to use only decides what may run beside it,
         // so an idle worker takes it in any case.
-        let r = &if self.running == 0 { r.requested() } else { *r };
+        let (r, needed) = if self.running == 0 {
+            (&r.requested(), needed.firm)
+        } else {
+            (r, needed.likely)
+        };
         let room = self.room(r.gpu);
         let memory = if r.may_outgrow() {
             self.memory.saturating_sub(self.slowed)
@@ -2388,9 +2396,9 @@ impl Capacity {
     /// Count an admitted job as started. Workers count the jobs waiting
     /// to start, and the scheduler each job it assigns before the next
     /// probe.
-    pub fn commit(&mut self, r: &crate::resources::Request, needed: u64) {
+    pub fn commit(&mut self, r: &crate::resources::Request, needed: Space) {
         self.running += 1;
-        self.disk = self.disk.saturating_sub(needed);
+        self.disk = self.disk.saturating_sub(needed.likely);
         if r.gpu {
             self.gpu = true;
         } else {
@@ -2419,7 +2427,7 @@ impl Capacity {
 
     /// In how many seconds jobs reach the time limits that free enough for a
     /// job with this request, or None if that alone is not sure to.
-    pub fn opens(&self, r: &crate::resources::Request, needed: u64) -> Option<u64> {
+    pub fn opens(&self, r: &crate::resources::Request, needed: Space) -> Option<u64> {
         let mut later = self.clone();
         let mut ends = std::mem::take(&mut later.ends);
         ends.sort_by_key(|end| end.seconds);
@@ -2455,19 +2463,26 @@ pub fn rank(dir: &Path) -> u8 {
     }
 }
 
-// A queued job's disk budget. The last good image of a checkpointed job
-// that has run already occupies blocks, so reserve only its replacement.
-fn disk_needed(dir: &Path, job: &Submission) -> u64 {
-    if begun(dir) && job.interval != 0 {
-        let previous = crate::jobs::checkpoint(dir).0;
-        if previous > 0 {
-            return job
-                .request
-                .disk
-                .saturating_add(previous.max(crate::storage::image(job)));
-        }
+// The disk budget of the job in DIR, whose images can hold all that the
+// worker keeps for it in memory.
+fn disk_needed(dir: &Path, job: &Submission) -> Space {
+    let previous = if begun(dir) {
+        crate::jobs::checkpoint(dir).0
+    } else {
+        0
+    };
+    crate::storage::space(job, &expected(dir, &job.request), previous)
+}
+
+// The disk space that must be free for the stopped job in DIR to start, out of
+// the NEEDED that it then counts with. One with a good image comes back with
+// room for another as large, or later jobs could keep taking the place of a
+// guess. A dump that has failed since shows that this is too little.
+fn disk_to_start(dir: &Path, needed: Space) -> Space {
+    match crate::jobs::checkpoint(dir).1 {
+        Some(written) if begun(dir) && failed_dumps(dir, written) == 0 => needed.firm.into(),
+        _ => needed,
     }
-    crate::storage::budget(job)
 }
 
 // A job in the queue. The survey holds the lock of one that no drain runs.
@@ -2514,7 +2529,9 @@ struct Idle {
     id: String,
     lock: File,
     job: Submission,
-    needed: u64,
+    needed: Space,
+    /// What must be free for it to start.
+    starts: Space,
     /// It ran and outgrew its expected size, so it is next and needs the
     /// worker to itself.
     outgrown: bool,
@@ -2543,7 +2560,7 @@ impl Survey {
             !j.outgrown
                 && begun(&dir)
                 && ready(&dir, &j.job, None, draining)
-                && self.capacity.admits(&j.job.request, j.needed)
+                && self.capacity.admits(&j.job.request, j.starts)
         })
     }
 }
@@ -2573,6 +2590,7 @@ fn survey(root: &Path) -> Result<Survey> {
         }
         match lock {
             Some(lock) => idle.push(Idle {
+                starts: disk_to_start(&dir, needed),
                 id,
                 lock,
                 job,
@@ -2591,7 +2609,7 @@ fn survey(root: &Path) -> Result<Survey> {
                 if let Some(seconds) = time_left(&dir, &job).filter(|_| !suspended) {
                     timed.expect(r, seconds);
                 }
-                disk = disk.saturating_sub(needed);
+                disk = disk.saturating_sub(needed.likely);
                 for cpu in
                     String::from_utf8_lossy(&read_job_file(&dir.join("cores"))?).split_whitespace()
                 {
@@ -2674,7 +2692,7 @@ pub fn capacity(root: &Path) -> Result<Capacity> {
     idle.sort_by_cached_key(|j| (!j.outgrown, rank(&root.join(&j.id))));
     for job in idle {
         // Nothing starts ahead of a job that waits to run alone.
-        if job.outgrown || capacity.admits(&job.job.request, job.needed) {
+        if job.outgrown || capacity.admits(&job.job.request, job.starts) {
             capacity.commit(&job.job.request, job.needed);
             if let Some(seconds) = time_left(&root.join(&job.id), &job.job) {
                 capacity.expect(&job.job.request, seconds);
@@ -2705,8 +2723,9 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         id,
         lock,
         job,
-        needed,
+        starts,
         outgrown,
+        ..
     } in idle
     {
         let dir = root.join(&id);
@@ -2719,7 +2738,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
                 outgrown == alone
             }
         {
-            waiting.push((id, job.request, needed));
+            waiting.push((id, job.request, starts));
         }
         drop(lock);
     }
@@ -2736,8 +2755,8 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         return Ok(None);
     }
     waiting.sort_by_cached_key(|(id, _, _)| rank(&root.join(id)));
-    for (id, r, needed) in waiting {
-        if !capacity.admits(&r, needed) {
+    for (id, r, starts) in waiting {
+        if !capacity.admits(&r, starts) {
             continue;
         }
         let dir = root.join(&id);
@@ -3110,7 +3129,7 @@ mod tests {
             "--disk", "1G", "--memory", "2G", "--vram", "3G", "--", "true",
         ])
         .unwrap();
-        assert_eq!(crate::storage::budget(&job), 16 << 30);
+        assert_eq!(crate::storage::budget(&job), (16 << 30).into());
         let plain = submission(&[
             "--disk",
             "1G",
@@ -3121,8 +3140,102 @@ mod tests {
             "true",
         ])
         .unwrap();
-        assert_eq!(crate::storage::budget(&plain), 1 << 30);
+        assert_eq!(crate::storage::budget(&plain), (1 << 30).into());
         assert!(submission(&["--disk", "0", "--", "true"]).is_err());
+    }
+
+    #[test]
+    fn images_of_expected_size_take_disk_space_from_other_jobs_only() {
+        let sized = |args: &[&str]| {
+            let mut job = submission(&[args, &["--disk", "1G", "--", "true"]].concat()).unwrap();
+            (job.request.expected_cpus, job.request.expected_memory) = (1, 2 << 30);
+            job
+        };
+        let space = |firm: u64, likely: u64| Space {
+            firm: firm << 30,
+            likely: likely << 30,
+        };
+        let job = sized(&[]);
+        assert_eq!(crate::storage::budget(&job), space(1, 7));
+        let plain = sized(&["--no-checkpoint"]);
+        assert_eq!(crate::storage::budget(&plain), space(1, 1));
+        let asked = sized(&["--memory", "1G"]);
+        assert_eq!(crate::storage::budget(&asked), space(4, 4));
+        // A guess never keeps a job off an idle worker, but its images may
+        // then need all that is left.
+        let mut worker = Capacity {
+            cpus: 6,
+            memory: 16 << 30,
+            disk: 6 << 30,
+            ..Capacity::default()
+        };
+        let needed = crate::storage::budget(&job);
+        assert!(worker.admits(&job.request, needed));
+        let mut busy = worker.clone();
+        busy.commit(&plain.request, crate::storage::budget(&plain));
+        assert_eq!(
+            busy.shortfall(&job.request, needed).as_deref(),
+            Some("5.0 GiB of disk space free, needs 7.0 GiB")
+        );
+        worker.commit(&job.request, needed);
+        assert_eq!(worker.disk, 0);
+        assert!(!worker.admits(&plain.request, 0.into()));
+    }
+
+    #[test]
+    fn a_job_that_has_run_needs_disk_space_for_what_it_holds() {
+        let dir = std::env::temp_dir().join(format!("compute-images-{}", std::process::id()));
+        let task = dir.join("compute/jobs/task");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&task).unwrap();
+        let mut job = submission(&["--gpu", "--", "true"]).unwrap();
+        (job.request.expected_cpus, job.request.expected_memory) = (1, 100);
+        let space = |firm, likely| Space { firm, likely };
+        assert_eq!(disk_needed(&dir, &job), space(0, 300));
+        // It grew, and its images hold what it keeps on the device too.
+        publish(&dir, KEPT, b"200").unwrap();
+        publish(&dir, VRAM_BYTES, b"50").unwrap();
+        assert_eq!(disk_needed(&dir, &job), space(0, 750));
+        // The last image already takes up space.
+        publish(&dir, "started", b"").unwrap();
+        fs::write(task.join("pages-1.img"), [0; 30]).unwrap();
+        let image = crate::jobs::checkpoint(&dir).0;
+        assert!((30..250).contains(&image));
+        assert_eq!(disk_needed(&dir, &job), space(image, 250));
+        // Once stopped, it returns with room to replace that one, unless a
+        // dump has failed since for lack of more.
+        let needed = disk_needed(&dir, &job);
+        assert_eq!(disk_to_start(&dir, needed), space(image, image));
+        publish(&dir, DUMP_FAILURES, b"2 1").unwrap();
+        assert_eq!(disk_to_start(&dir, needed), space(image, image));
+        failed_dump(&dir, ExitStatus::default());
+        assert_eq!(disk_to_start(&dir, needed), space(image, 250));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_job_keeps_the_disk_space_that_it_will_need() {
+        let root = std::env::temp_dir().join(format!("compute-stopped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("pending")).unwrap();
+        let free = capacity(&root).unwrap().disk;
+        let mut job = submission(&["--", "true"]).unwrap();
+        (job.request.expected_cpus, job.request.expected_memory) = (1, 4 << 30);
+        let id = format!("q-{:020}", 1);
+        let dir = root.join(&id);
+        let task = dir.join("compute/jobs/task");
+        fs::create_dir_all(&task).unwrap();
+        fs::write(root.join("pending").join(&id), b"").unwrap();
+        publish(&dir, "command", &job.encode()).unwrap();
+        publish(&dir, "started", b"").unwrap();
+        fs::write(task.join("pages-1.img"), [0; 30]).unwrap();
+        // Its small image lets it start in little space, but other jobs are
+        // offered only what its next ones leave.
+        let idle = survey(&root).unwrap().idle;
+        assert!(idle[0].starts.likely < 1 << 20);
+        drop(idle);
+        assert!(capacity(&root).unwrap().disk <= free.saturating_sub(4 << 30));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -3142,14 +3255,14 @@ mod tests {
             ends: Vec::new(),
         };
         // A running GPU job does not hold back the first CPU job.
-        assert!(busy.admits(&cpu.request, 0));
-        assert!(!busy.admits(&gpu.request, 0));
+        assert!(busy.admits(&cpu.request, 0.into()));
+        assert!(!busy.admits(&gpu.request, 0.into()));
         let busy = Capacity { gpu: false, ..busy };
-        assert!(!busy.admits(&cpu.request, 0));
-        assert!(busy.admits(&gpu.request, 0));
+        assert!(!busy.admits(&cpu.request, 0.into()));
+        assert!(busy.admits(&gpu.request, 0.into()));
         assert_eq!((busy.room(false), busy.room(true)), (1, 3));
         assert_eq!(
-            busy.shortfall(&cpu.request, 0).as_deref(),
+            busy.shortfall(&cpu.request, 0.into()).as_deref(),
             Some("1 CPUs free, needs 2")
         );
         // Its monitor withholds every core, so say why rather than "0 CPUs free".
@@ -3159,7 +3272,7 @@ mod tests {
             ..busy.clone()
         };
         assert_eq!(
-            limited.shortfall(&cpu.request, 0).as_deref(),
+            limited.shortfall(&cpu.request, 0.into()).as_deref(),
             Some("its monitor is limiting CPU use")
         );
     }
@@ -3183,7 +3296,7 @@ mod tests {
         };
         let opens = |args: &[&str]| {
             let job = submission(&[args, &["--memory", "1G", "--", "true"]].concat()).unwrap();
-            busy.opens(&job.request, 10)
+            busy.opens(&job.request, 10.into())
         };
         assert_eq!(opens(&["--cpus", "2"]), Some(60));
         assert_eq!(opens(&["--cpus", "4"]), Some(900));
@@ -3208,18 +3321,18 @@ mod tests {
             slots: 1,
             ..Capacity::default()
         };
-        assert!(free.admits(&cpu.request, 10));
-        free.commit(&cpu.request, 10);
+        assert!(free.admits(&cpu.request, 10.into()));
+        free.commit(&cpu.request, 10.into());
         assert_eq!(
             (free.cpus, free.memory, free.disk, free.running, free.slots),
             (4, 3 << 30, 90, 1, 0)
         );
         // maxJobs is reached for CPU jobs, but the GPU has its own service.
-        let full = free.shortfall(&cpu.request, 10);
+        let full = free.shortfall(&cpu.request, 10.into());
         assert_eq!(full.as_deref(), Some("running maxJobs jobs"));
-        assert!(free.admits(&gpu.request, 10));
-        free.commit(&gpu.request, 10);
-        let taken = free.shortfall(&gpu.request, 10);
+        assert!(free.admits(&gpu.request, 10.into()));
+        free.commit(&gpu.request, 10.into());
+        let taken = free.shortfall(&gpu.request, 10.into());
         assert_eq!(taken.as_deref(), Some("GPU in use"));
         // A GPU job keeps host memory to park the VRAM it requested.
         let parked = submission(&["--vram", "2G", "--cpus", "1", "--memory", "1G", "--", "x"]);
@@ -3229,7 +3342,7 @@ mod tests {
             disk: 100,
             ..Capacity::default()
         };
-        let short = idle.shortfall(&parked.unwrap().request, 10);
+        let short = idle.shortfall(&parked.unwrap().request, 10.into());
         assert_eq!(
             short.as_deref(),
             Some("2.0 GiB RAM free, needs 3.0 GiB, 2.0 GiB of it to park its VRAM")
@@ -3239,17 +3352,17 @@ mod tests {
             &submission(&["--cpus", "1", "--memory", "4G", "--", "true"])
                 .unwrap()
                 .request,
-            10,
+            10.into(),
         );
         assert_eq!(ram.as_deref(), Some("2.0 GiB RAM free, needs 4.0 GiB"));
         let cpus = free.shortfall(
             &submission(&["--cpus", "4", "--memory", "1G", "--", "true"])
                 .unwrap()
                 .request,
-            10,
+            10.into(),
         );
         assert_eq!(cpus.as_deref(), Some("3 CPUs free, needs 4"));
-        let disk = free.shortfall(&cpu.request, 80);
+        let disk = free.shortfall(&cpu.request, 80.into());
         assert_eq!(
             disk.as_deref(),
             Some("0.0 GiB of disk space free, needs 0.0 GiB")
@@ -3262,7 +3375,7 @@ mod tests {
             disk: 100,
             ..Capacity::default()
         };
-        idle.commit(&alone.request, 0);
+        idle.commit(&alone.request, 0.into());
         assert_eq!((idle.cpus, idle.memory), (0, 0));
     }
 
@@ -3283,16 +3396,16 @@ mod tests {
             ..Capacity::default()
         };
         let mut free = idle.clone();
-        free.commit(&small, 0);
-        assert!(free.admits(&small, 0));
+        free.commit(&small, 0.into());
+        assert!(free.admits(&small, 0.into()));
         free.expect(&small, 60);
         assert_eq!(free.ends, ["60:2:1073741824:0".parse().unwrap()]);
-        free.commit(&small, 0);
+        free.commit(&small, 0.into());
         assert_eq!((free.cpus, free.memory), (2, 2 << 30));
         // Whatever it is expected to use, it can have an idle worker.
         let large = expecting(&[], 64, 1 << 40);
-        assert!(idle.admits(&large, 0));
-        let reason = free.shortfall(&large, 0);
+        assert!(idle.admits(&large, 0.into()));
+        let reason = free.shortfall(&large, 0.into());
         assert_eq!(
             reason.as_deref(),
             Some("2.0 GiB RAM free, needs 1024.0 GiB")
@@ -3304,8 +3417,8 @@ mod tests {
             ..free.clone()
         };
         let asked = expecting(&["--cpus", "1", "--memory", "1G"], 0, 0);
-        assert!(!tight.admits(&small, 0) && tight.admits(&asked, 0));
-        let reason = tight.shortfall(&small, 0);
+        assert!(!tight.admits(&small, 0.into()) && tight.admits(&asked, 0.into()));
+        let reason = tight.shortfall(&small, 0.into());
         assert_eq!(reason.as_deref(), Some("0.0 GiB RAM free, needs 1.0 GiB"));
         // Requests win over what earlier runs used, and one that nobody can
         // tell still leaves the job alone.
@@ -3321,15 +3434,15 @@ mod tests {
         ] {
             let alone = expecting(args, 1, 1 << 30);
             assert!(alone.exclusive && !alone.may_outgrow());
-            let reason = free.shortfall(&alone, 0);
+            let reason = free.shortfall(&alone, 0.into());
             assert_eq!(
                 reason.as_deref(),
                 Some("busy, and the job asked to run alone")
             );
             let mut idle = idle.clone();
-            assert!(idle.admits(&alone, 0));
-            idle.commit(&alone, 0);
-            assert!(!idle.admits(&small, 0) && !idle.admits(&both, 0));
+            assert!(idle.admits(&alone, 0.into()));
+            idle.commit(&alone, 0.into());
+            assert!(!idle.admits(&small, 0.into()) && !idle.admits(&both, 0.into()));
         }
     }
 

@@ -106,8 +106,9 @@ compute nodes
   that. The SSH VM test runs a pair side by side, makes a plain and a
   checkpointed job outgrow theirs, and then two at once.
 - [x] Let a job ask to run alone with `--alone`, such as a benchmark.
-- [ ] Budget disk for the first checkpoint of a job sized from earlier runs
-  by its expected memory. `storage::image` only knows `--memory`.
+- [x] Budget disk for the first checkpoint of a job sized from earlier runs
+  by its expected memory. The guess only holds back other jobs: an idle
+  worker with less space still takes the job, and still saves it.
 - [ ] Learn VRAM apart from host memory. A dump moves it into host memory,
   so `peak_held_bytes` can count it, and a later run then keeps it twice.
 - [ ] Expect a size for commands that differ only in their arguments, as in
