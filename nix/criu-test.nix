@@ -32,6 +32,19 @@ let
             image.seek(middle)
             image.write(bytes([byte ^ 0xFF]))
   '';
+  # Counts until its working directory holds a file named stop. One named grow
+  # makes it take more memory than any limit here.
+  growing = pkgs.writeText "growing.py" ''
+    import os, time
+    i = 0
+    while not os.path.exists("stop"):
+        with open("numbers", "a") as output:
+            print(i, file=output)
+        i += 1
+        if os.path.exists("grow"):
+            hoard = bytearray(b"x") * (512 << 20)
+        time.sleep(0.1)
+  '';
   # Marks a stored submission as a CRIU job, as the job itself could.
   flip = pkgs.writeText "flip.py" ''
     import sys
@@ -49,12 +62,15 @@ pkgs.testers.runNixOSTest {
       additionalPaths = [
         counting
         flip
+        growing
       ];
       memorySize = 2048;
       cores = 2;
     };
     # As on the desktop: without CAP_SYS_PTRACE, trace only descendants.
     boot.kernel.sysctl."kernel.yama.ptrace_scope" = 1;
+    # Test VMs panic even on an out-of-memory kill inside a job's limit.
+    boot.kernel.sysctl."vm.panic_on_oom" = 1;
     services.journald.settings.Journal.Storage = "persistent";
     users.users.tester.isNormalUser = true;
     services.compute = {
@@ -564,5 +580,49 @@ pkgs.testers.runNixOSTest {
         counted = [int(n) for n in worker.succeed(f"cat {queue}/{lost}/work/numbers").split()]
         t.assertEqual(counted, list(range(len(counted))))
         only_keepers_hold_capabilities()
+
+    # Everything the first job leaves behind is gone before the next one runs.
+    for engine, flag in [("DMTCP", ""), ("CRIU", "--criu")]:
+        with subtest(f"a {engine} job runs in the slot of one that failed to save and ran out of memory"):
+            submit = f"compute worker submit {flag} --memory 64M --interval 5 -- ${python} ${growing}"
+            doomed, after = [f"{queue}/{as_tester(submit).strip()}" for _ in range(2)]
+            job, task = doomed, f"{doomed}/compute/jobs/task"
+            wait(f"test -L {task}/current")
+            drain = worker.succeed("systemctl show -P MainPID compute-queue.service").strip()
+            # The queue's user cannot read this file, so copying the job's
+            # files fails, and with it the dump.
+            worker.succeed(f"install -m 000 /dev/null {doomed}/work/blocker")
+            wait(f"test -e {doomed}/fault")
+            if engine == "CRIU":
+                as_tester(f"compute worker pause {doomed.removeprefix(f'{queue}/')}")
+                wait(f"grep -q 'cannot checkpoint for pause' {doomed}/log")
+                wait(f"grep -q 'suspended in memory' {doomed}/log")
+                as_tester(f"compute worker resume {doomed.removeprefix(f'{queue}/')}")
+                wait(f"grep -q 'compute: resumed' {doomed}/log")
+            # Grow between two dumps, since a DMTCP job that is killed during
+            # one goes on from its last checkpoint.
+            failed = "could not save snapshot|checkpoint failed"
+            seen = int(worker.succeed(f"grep -cE '{failed}' {doomed}/log"))
+            wait(f"test $(grep -cE '{failed}' {doomed}/log) -gt {seen}")
+            worker.succeed(f"test ! -e {after}/started", f"touch {doomed}/work/grow")
+            wait(f"test -e {doomed}/result")
+            t.assertEqual(
+                worker.succeed(f"cat {doomed}/result"),
+                "failed (out of memory at the 64 MiB limit)",
+                worker.succeed(f"cat {doomed}/log"),
+            )
+            job, task = after, f"{after}/compute/jobs/task"
+            wait(f"test -L {task}/current")
+            t.assertEqual(worker.succeed("systemctl show -P MainPID compute-queue.service").strip(), drain)
+            as_tester(f"compute worker pause {after.removeprefix(f'{queue}/')}")
+            wait(f"grep -q 'paused after a checkpoint' {after}/log", timeout=90)
+            saved = int(worker.succeed(f"wc -l < {after}/work/numbers"))
+            as_tester(f"compute worker resume {after.removeprefix(f'{queue}/')}")
+            wait(f"test $(wc -l < {after}/work/numbers) -ge {saved + 10}")
+            worker.succeed(f"touch {after}/work/stop")
+            wait(f"grep -qx completed {after}/result")
+            counted = [int(n) for n in worker.succeed(f"cat {after}/work/numbers").split()]
+            t.assertEqual(counted, list(range(len(counted))))
+            only_keepers_hold_capabilities()
   '';
 }

@@ -584,8 +584,10 @@ including when both roles share a filesystem.
   manual holds. Admissions resume only after the cooldown.
 - [x] Suspend jobs that cannot checkpoint only when checkpoints cannot
   cover the shortfall. A failed dump suspends the job and counts nothing.
-- [ ] Test a failed dump and an OOM kill followed by successful work in
-  the same slot.
+- [x] Test a failed dump and an OOM kill followed by successful work in
+  the same slot. The CRIU VM test does so for both engines, and the VM test
+  kills a DMTCP job for memory during a dump, after which it goes on from its
+  last checkpoint. Its record then no longer says that it ran out of memory.
 
 ### 8.4. CPU responsiveness
 
