@@ -1,4 +1,4 @@
-use crate::queue;
+use crate::{queue, room::Claim};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -21,7 +21,8 @@ fn location(root: &str, host: Option<&OsStr>, path: &str) -> Result<OsString> {
 
 // On the receiving host, stop rsync if another writer consumes the
 // margin during a long transfer. A failed copy never acknowledges a job.
-pub fn receive(cmd: &mut Command, dir: &Path) -> Result<()> {
+// CLAIM learns how much has arrived.
+pub fn receive(cmd: &mut Command, dir: &Path, claim: Option<&Claim>) -> Result<()> {
     use std::time::{Duration, Instant};
     crate::storage::check(dir, 0)?;
     let mut child = cmd.spawn()?;
@@ -39,10 +40,34 @@ pub fn receive(cmd: &mut Command, dir: &Path) -> Result<()> {
                 child.wait()?;
                 return Err(err.into());
             }
+            if let Some(claim) = claim {
+                claim.received(written(child.id()));
+            }
             due = Instant::now() + Duration::from_secs(1);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+// What the rsync process ROOT has written so far. It forks a process that
+// writes all files, and the others write only a little to that one. An SSH
+// client among them does not count. Some filesystems take what was written
+// from their free space only with the next sync, which rsync does after each
+// file.
+fn written(root: u32) -> u64 {
+    crate::supervise::tree(root)
+        .unwrap_or_default()
+        .iter()
+        .map(|pid| Path::new("/proc").join(pid.to_string()))
+        .filter(|dir| fs::read_to_string(dir.join("comm")).is_ok_and(|name| name.contains("rsync")))
+        .filter_map(|dir| {
+            fs::read_to_string(dir.join("io"))
+                .ok()?
+                .lines()
+                .find_map(|line| line.strip_prefix("wchar: ")?.parse().ok())
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// A directory whose files the receiver uses instead of receiving them, once
@@ -68,9 +93,9 @@ fn rsync(source: &OsStr, destination: &OsStr, basis: Option<Basis>) -> Command {
     cmd
 }
 
-fn run(cmd: &mut Command, local: Option<&Path>) -> Result<()> {
+fn run(cmd: &mut Command, local: Option<&Path>, claim: Option<&Claim>) -> Result<()> {
     if let Some(dir) = local {
-        return receive(cmd, dir);
+        return receive(cmd, dir, claim);
     }
     let status = cmd.status()?;
     if !status.success() {
@@ -109,19 +134,19 @@ pub fn stage_as(
     }
     let dest = location(root, host, &format!(".upload-{token}"))?;
     let bytes = crate::jobs::size(&input);
-    if let Some(host) = host {
+    let (mut _held, mut claim) = (None, None);
+    match host {
         // An offered copy already has its space.
-        if !offered
-            && crate::storage::remote(
+        Some(_) if offered => {}
+        Some(host) => {
+            _held = Some(crate::storage::hold(
                 host.to_str().ok_or("invalid alias")?,
                 root == queue::DEFAULT_ROOT,
-                "queue",
-            )? <= bytes
-        {
-            return Err("insufficient disk space for input".into());
+                token,
+                bytes,
+            )?);
         }
-    } else {
-        crate::storage::check(&queue::root(), bytes)?;
+        None => claim = crate::storage::admit(&queue::root(), token, bytes)?,
     }
     let mut source = input.into_os_string();
     source.push("/");
@@ -138,7 +163,11 @@ pub fn stage_as(
         &dest,
         basis.as_deref().map(|dir| Basis::Link(dir.as_ref())),
     );
-    if let Err(err) = run(&mut cmd, host.is_none().then(queue::root).as_deref()) {
+    if let Err(err) = run(
+        &mut cmd,
+        host.is_none().then(queue::root).as_deref(),
+        claim.as_ref(),
+    ) {
         // A remote host reclaims an abandoned upload after a day.
         if host.is_none() && Path::new(&dest).symlink_metadata().is_ok() {
             crate::btrfs::remove(Path::new(&dest))?;
@@ -292,7 +321,8 @@ pub fn discard(target: &Path) -> io::Result<()> {
 /// own copy of its inputs instead of crossing the network again. Client
 /// sessions pull outside the dispatch service, so name the scheduler's SSH
 /// settings.
-pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path) -> Result<()> {
+/// CLAIM learns how much has arrived.
+pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path, claim: Option<&Claim>) -> Result<()> {
     let source = location(queue::DEFAULT_ROOT, Some(host.as_ref()), part)?;
     if !dest.exists() {
         fs::create_dir(dest)?;
@@ -303,7 +333,7 @@ pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path) -> Result<()> {
         if Path::new(config).is_file() {
             cmd.env("RSYNC_RSH", format!("ssh -F {config}"));
         }
-        receive(&mut cmd, dir)
+        receive(&mut cmd, dir, claim)
     };
     if let Some(inputs) = crate::scheduler::inputs(dir) {
         match copy(Some(Basis::Link(inputs.canonicalize()?.as_os_str()))) {
@@ -402,12 +432,10 @@ fn copy_out(
         let bytes = match host {
             // A snapshot is checked while it arrives.
             Some(_) if !relative.ends_with("/work/") => 0,
-            Some(alias) => {
-                crate::storage::remote(alias.to_str().ok_or("invalid alias")?, false, id)?
-            }
+            Some(alias) => crate::storage::collected(alias.to_str().ok_or("invalid alias")?, id)?,
             None => crate::jobs::size(Path::new(&source)),
         };
-        crate::storage::check(&dest, bytes)?;
+        crate::storage::check_beside(&dest, bytes)?;
         // If the job ran on this host, only what differs from its worker's
         // copy has to cross the network.
         let near = host
@@ -420,7 +448,7 @@ fn copy_out(
             (None, Some(holds)) if host.is_some() => Some(Basis::Copy(holds.as_os_str())),
             _ => None,
         };
-        receive(&mut rsync(&source, dest.as_os_str(), basis), &dest)?;
+        receive(&mut rsync(&source, dest.as_os_str(), basis), &dest, None)?;
         if let Some(near) = &near {
             fs::remove_dir_all(near)?;
         }
@@ -440,7 +468,8 @@ fn copy_out(
 pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
     // Should the worker refuse to link after all, receive stops at the reserve.
     let linked = crate::scheduler::inputs(dir).is_some();
-    crate::storage::check(dir, crate::storage::result(host, id, linked)?)?;
+    let bytes = crate::storage::result(host, id, linked)?;
+    let claim = crate::storage::admit(dir, &upload_token()?, bytes)?;
     let source = location(queue::DEFAULT_ROOT, Some(host.as_ref()), &format!("{id}/"))?;
     let mut metadata = Command::new("rsync");
     metadata
@@ -473,7 +502,7 @@ pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
         ])
         .arg(&source)
         .arg(dir.join("received"));
-    receive(&mut metadata, dir)?;
+    receive(&mut metadata, dir, None)?;
     for item in fs::read_dir(dir.join("received"))? {
         let item = item?;
         if item.file_name() != "result" {
@@ -489,7 +518,13 @@ pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
         "received-result",
         &fs::read(dir.join("received/result"))?,
     )?;
-    pull(host, &format!("{id}/work/"), &dir.join("returned"), dir)
+    pull(
+        host,
+        &format!("{id}/work/"),
+        &dir.join("returned"),
+        dir,
+        claim.as_ref(),
+    )
 }
 
 #[cfg(test)]
@@ -520,7 +555,7 @@ mod tests {
             dest.as_os_str(),
             Some(Basis::Link(inputs.as_os_str())),
         );
-        run(&mut cmd, None).unwrap();
+        run(&mut cmd, None, None).unwrap();
         let inode = |path: PathBuf| path.metadata().unwrap().ino();
         assert_eq!(inode(dest.join("kept")), inode(inputs.join("kept")));
         assert_eq!(fs::read_to_string(dest.join("changed")).unwrap(), "fake");
@@ -529,7 +564,7 @@ mod tests {
         let copy = dir.join("copy");
         let basis = Basis::Copy(inputs.as_os_str());
         let mut cmd = rsync(&source, copy.as_os_str(), Some(basis));
-        run(&mut cmd, None).unwrap();
+        run(&mut cmd, None, None).unwrap();
         assert_eq!(fs::read_to_string(copy.join("kept")).unwrap(), "data");
         assert_ne!(inode(copy.join("kept")), inode(inputs.join("kept")));
         assert_eq!(fs::read_to_string(copy.join("changed")).unwrap(), "fake");
@@ -543,7 +578,7 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", r#"rmdir "$1" && exec sleep 15"#, "sh"])
             .arg(&dir);
-        let err = receive(&mut cmd, &dir).unwrap_err();
+        let err = receive(&mut cmd, &dir, None).unwrap_err();
         assert!(err.to_string().contains("cannot measure"), "{err}");
         assert!(!dir.exists());
     }

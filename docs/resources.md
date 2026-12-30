@@ -312,6 +312,14 @@ leaves out inputs that the job did not touch, since the scheduler links its
 own copy. A Nix copy needs room only for the store paths that the destination
 lacks. Input staging and fetches count the whole tree.
 
+While an upload, a collection or a Nix copy is on its way, its destination
+keeps free what has yet to arrive. Other transfers and new jobs then count
+with the rest only, also if the scheduler, the worker's queue and the store
+share a filesystem. The numbers in `compute nodes` leave it out too. A store
+path counts in full until it is complete. Fetches heed this on their own host,
+but claim nothing. Btrfs subvolumes count as one filesystem, but ZFS datasets
+as one each.
+
 The worker checks free space about once a second. At the reserve it stops
 the job in RAM, without starting a dump, and resumes it when space
 returns. These checks cannot prevent bursts, other writers or a transfer

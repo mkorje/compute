@@ -133,6 +133,8 @@ in
     systemd.tmpfiles.rules = [
       "d ${state} 0700 ${user} - -"
       "d ${state}/pending 0700 ${user} - -"
+      "d /run/compute-transfers 0755 root root -"
+      "d /run/compute-transfers/scheduler 0755 ${user} - -"
     ];
     environment.etc = {
       "compute/workers".text = lib.concatStringsSep " " names;
@@ -241,7 +243,10 @@ in
         UMask = "0077";
         # Dispatch needs its state, SSH, rsync and the Nix daemon socket.
         ProtectSystem = "strict";
-        ReadWritePaths = [ state ];
+        ReadWritePaths = [
+          state
+          "-/run/compute-transfers"
+        ];
         ProtectHome = true;
         PrivateTmp = true;
         PrivateDevices = true;

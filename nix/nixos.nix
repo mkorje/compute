@@ -57,6 +57,8 @@ let
   pressureDir = "/run/compute-pressure";
   # Worker services' root directories, where systemd creates mount points.
   rootDir = "/run/compute-root";
+  # Each role claims disk space for its transfers in a directory below this.
+  transfersDir = "/run/compute-transfers";
   workerConfig = {
     Slice = "compute.slice";
     RuntimeDirectory = "compute/%N";
@@ -438,6 +440,8 @@ in
         "d ${queueDir} 0700 ${queueUser} - -"
         "d ${queueDir}/pending 0700 ${queueUser} - -"
         "d ${rootDir} 0755 root root -"
+        "d ${transfersDir} 0755 root root -"
+        "d ${transfersDir}/worker 0755 ${queueUser} - -"
       ]
       ++ map (name: "d ${rootDir}/${name} 0755 root root -") slots
       ++ lib.optional returning "d ${powerDir} 0755 root root -"
@@ -697,6 +701,7 @@ in
                     "-/bin"
                     "-/usr/bin"
                     "-${pressureDir}"
+                    "-${transfersDir}"
                   ]
                   ++ lib.optional gpu "-/run/opengl-driver"
                   ++ lib.optional cfg.worker.network.enable "-/run/systemd/resolve"

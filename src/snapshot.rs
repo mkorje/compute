@@ -29,7 +29,7 @@ fn clone_tree(source: &Path, target: &Path, readonly: bool) -> io::Result<()> {
     if crate::btrfs::native(source)? {
         return crate::btrfs::snapshot(source, target, readonly);
     }
-    crate::btrfs::copy_tree(source, target)
+    crate::btrfs::copy_running(source, target)
 }
 
 pub fn save_work(source: &Path, target: &Path) -> io::Result<()> {

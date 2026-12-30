@@ -182,25 +182,13 @@ fn destroy(parent: &File, name: &CStr, subvolume_dir: File) -> io::Result<()> {
 
 // Check the exact mount before creating anything we may be unable to remove.
 fn deletable(root: &Path) -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
-    let fd = fs::File::open(root)?;
-    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
-    let id = info
-        .lines()
-        .find_map(|line| line.strip_prefix("mnt_id:"))
-        .ok_or_else(|| io::Error::other("unknown mount"))?
-        .trim();
-    Ok(fs::read_to_string("/proc/self/mountinfo")?
-        .lines()
-        .any(|line| {
-            line.split_whitespace().next() == Some(id)
-                && line.split_once(" - btrfs ").is_some_and(|(_, tail)| {
-                    tail.split_whitespace().nth(1).is_some_and(|options| {
-                        options
-                            .split(',')
-                            .any(|option| option == "user_subvol_rm_allowed")
-                    })
-                })
+    Ok(crate::storage::mount(root)?
+        .split_once(" - btrfs ")
+        .and_then(|(_, tail)| tail.split_whitespace().nth(1))
+        .is_some_and(|options| {
+            options
+                .split(',')
+                .any(|option| option == "user_subvol_rm_allowed")
         }))
 }
 
@@ -236,11 +224,23 @@ pub fn use_native(root: &Path) -> io::Result<bool> {
 }
 
 pub fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
-    copy_tree_in(None, source, target)
+    copy_tree_in(None, source, target, crate::storage::check_beside)
 }
 
-// Copy SOURCE, relative to the directory INSIDE if given, to TARGET.
-fn copy_tree_in(inside: Option<&str>, source: &Path, target: &Path) -> io::Result<()> {
+/// The same for the tree of a running job, which need not leave alone what
+/// transfers under way have claimed.
+pub fn copy_running(source: &Path, target: &Path) -> io::Result<()> {
+    copy_tree_in(None, source, target, crate::storage::check)
+}
+
+// Copy SOURCE, relative to the directory INSIDE if given, to TARGET, if CHECK
+// finds room there for a full copy.
+fn copy_tree_in(
+    inside: Option<&str>,
+    source: &Path,
+    target: &Path,
+    check: fn(&Path, u64) -> io::Result<()>,
+) -> io::Result<()> {
     let policy = if crate::queue::scheduling() {
         None
     } else {
@@ -268,7 +268,7 @@ fn copy_tree_in(inside: Option<&str>, source: &Path, target: &Path) -> io::Resul
         Some(dir) => crate::jobs::size(&Path::new(dir).join(source)),
         None => crate::jobs::size(source),
     };
-    crate::storage::check(target.parent().unwrap(), size)?;
+    check(target.parent().unwrap(), size)?;
     copy("--reflink=never")
 }
 
@@ -299,7 +299,8 @@ pub fn freeze(source: &File, target: &Path) -> io::Result<()> {
         cmd.current_dir(inside(source)).args(["snapshot", "-r"]);
         return run(inherit(&mut cmd).arg(".").arg(target));
     }
-    copy_tree_in(Some(&inside(source)), Path::new("./."), target)
+    let check = crate::storage::check_beside;
+    copy_tree_in(Some(&inside(source)), Path::new("./."), target, check)
 }
 
 #[cfg(test)]

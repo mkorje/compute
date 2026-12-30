@@ -119,6 +119,9 @@ read it. The client compares the files with the scheduler's copy.
 
 Set `systemd.sockets.compute-offer.enable = false` to turn both off.
 
+Local users can also read how many bytes each transfer to the host has yet
+to receive, in `/run/compute-transfers`.
+
 ## Data on disk
 
 Job directories have mode 0700 and belong to the worker account. The

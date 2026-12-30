@@ -53,9 +53,9 @@ All client jobs go through one scheduler.
   src/params.rs turns a sweep's parameters into each element's command and
   description there, so that workers need to know nothing of them.
 - src/scheduler.rs handles durable dispatch. The scheduler owns
-  /var/lib/compute-scheduler, the only directory that its sandboxed
-  compute-dispatch.service can write. Workers on the same host also use
-  receipt-checked SSH under a separate account.
+  /var/lib/compute-scheduler, which its sandboxed compute-dispatch.service
+  can write besides only its claims in /run/compute-transfers. Workers on the
+  same host also use receipt-checked SSH under a separate account.
 - src/history.rs keeps what the last completed runs of each command used, in
   files that outlive the jobs, and fills in what a job without --cpus or
   --memory is expected to use when it is placed. Workers from before this
@@ -218,7 +218,14 @@ All client jobs go through one scheduler.
   through a bind mount in a root of its own. Images that only earlier runs
   suggest count against other jobs, but never keep a job off an idle worker
   or stop a dump.
-  src/reclaim.rs removes abandoned uploads, kept inputs and unused offers,
+- src/room.rs lets each transfer claim the space that it still needs. A claim
+  is an empty file in /run/compute-transfers whose length says how much, and
+  counts only while its process holds a lock on it, so that a crash frees it.
+  A sender keeps its probe's connection open for that. Only what asks for
+  space counts claims. A transfer or job that already runs must not make way
+  for them, so it checks the free space alone. An offer claims nothing, since
+  any local user could then keep all of it.
+- src/reclaim.rs removes abandoned uploads, kept inputs and unused offers,
   and under pressure the copies of jobs whose results are collected.
   src/btrfs.rs snapshots, copies and removes trees.
 - src/roots.rs registers indirect GC roots in job directories through

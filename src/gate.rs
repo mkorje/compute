@@ -150,9 +150,18 @@ pub fn serve(role: &str) -> Result<()> {
             let mut command = Command::new("rsync");
             command.arg("--server").args(rest);
             if rest.first() != Some(&"--sender") {
-                let lock = crate::reclaim::upload_lock(Path::new(root))?;
+                if role == "scheduler" {
+                    queue::enter_scheduler();
+                }
+                let root = Path::new(root);
+                let lock = crate::reclaim::upload_lock(root)?;
                 lock.lock_shared()?;
-                return crate::transfer::receive(&mut command, Path::new(root));
+                // The sender claimed its space over another connection.
+                let claim = rest
+                    .last()
+                    .and_then(|path| path.rsplit_once(".upload-"))
+                    .and_then(|(_, key)| crate::room::Claim::of(root, key));
+                return crate::transfer::receive(&mut command, root, claim.as_ref());
             }
             command
         }

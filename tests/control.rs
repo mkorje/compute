@@ -1272,6 +1272,81 @@ fn disk_pressure_blocks_admission_and_suspends_without_dumping() {
 }
 
 #[test]
+fn a_transfer_keeps_the_space_that_it_still_needs() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    let q = Queue::new("transfers");
+    let ledger = q.0.join("transfers");
+    fs::create_dir_all(ledger.join("worker")).unwrap();
+    // 400 MB are free on every filesystem.
+    let stat = q.0.join("stat");
+    let sh = Command::new("sh")
+        .args(["-c", "command -v sh"])
+        .output()
+        .unwrap();
+    let sh = String::from_utf8(sh.stdout).unwrap();
+    fs::write(&stat, format!("#!{}\necho 1000 999999 400000\n", sh.trim())).unwrap();
+    fs::set_permissions(&stat, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", q.0.display(), std::env::var("PATH").unwrap());
+    let probe = |args: &[&str]| {
+        let mut cmd = q.compute(&[&["queue-space", "queue"], args].concat());
+        cmd.env("COMPUTE_TRANSFERS", &ledger)
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        cmd.spawn().unwrap()
+    };
+    let answer = |child: &mut Child| -> u64 {
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        line.trim().parse().unwrap()
+    };
+    let free = || {
+        let mut child = probe(&[]);
+        let free = answer(&mut child);
+        exits(child);
+        free
+    };
+    assert_eq!(free(), 400_000_000);
+    let key = |c: &str| c.repeat(32);
+    let mut first = probe(&["hold", &key("a"), "300000000"]);
+    assert_eq!(answer(&mut first), 400_000_000);
+    assert_eq!(free(), 100_000_000);
+    // One that does not fit beside it holds nothing and ends at once.
+    let mut second = probe(&["hold", &key("b"), "200000000"]);
+    assert_eq!(answer(&mut second), 100_000_000);
+    exits(second);
+    let mut third = probe(&["hold", &key("c"), "60000000"]);
+    assert_eq!(answer(&mut third), 100_000_000);
+    assert_eq!(free(), 40_000_000);
+    // A job waits for the space too.
+    let submit = |disk: &str| {
+        q.compute(&["submit", "--no-checkpoint", "--disk", disk, "--", "true"])
+            .env("COMPUTE_TRANSFERS", &ledger)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+    assert!(!submit("50000000").status.success());
+    assert!(submit("30000000").status.success());
+    // Nor does a transfer take what a queued job asked for, although that job
+    // could not start beside it.
+    let mut fourth = probe(&["hold", &key("d"), "20000000"]);
+    assert_eq!(answer(&mut fourth), 10_000_000);
+    exits(fourth);
+    // A claim outlives neither its sender nor its own process. The queued job
+    // keeps what it asked for.
+    first.stdin.take().unwrap().write_all(b"\n").unwrap();
+    exits(first);
+    assert_eq!(free(), 310_000_000);
+    third.kill().unwrap();
+    third.wait().unwrap();
+    assert_eq!(free(), 370_000_000);
+}
+
+#[test]
 fn only_collected_redundant_data_is_reclaimed_under_pressure() {
     let q = Queue::new("reclaim");
     let (id, job) = q.submit(&["--no-checkpoint", "--", "true"]);

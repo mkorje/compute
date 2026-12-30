@@ -1285,6 +1285,38 @@ pkgs.testers.runNixOSTest {
         )
         worker1.succeed("systemctl start compute-dispatch.timer")
 
+    with subtest("an upload keeps the space that it still needs"):
+        # Passes on 20 MiB, then waits. rsync keeps the pipe open until SSH
+        # ends, so nothing may wait for the end of that pipe.
+        slow = [
+            "#!/run/current-system/sw/bin/bash",
+            'exec ssh "$@" < <(stdbuf -o0 head -c 20971520; until test -e /tmp/go-on; do sleep 0.2; done; exec cat)',
+        ]
+        client.succeed(f"printf '%s\\n' {shlex.join(slow)} > /tmp/slow", "chmod +x /tmp/slow")
+        alice("mkdir heavy && head -c 60M /dev/urandom > heavy/data")
+        client.succeed(shlex.join([
+            "systemd-run", "--unit=upload", "--collect", "--uid=alice",
+            "--working-directory=/home/alice", "--setenv=HOME=/home/alice",
+            "--setenv=PATH=/run/current-system/sw/bin", "--setenv=COMPUTE_SCHEDULER=worker1",
+            "--setenv=RSYNC_RSH=/tmp/slow",
+            "sh", "-c", "compute submit --host worker1 --input heavy --no-checkpoint -- true > heavy-job",
+        ]))
+        claims = "/run/compute-transfers/scheduler"
+        # Some 40 MiB have yet to come.
+        worker1.wait_until_succeeds(
+            f"left=$(stat -c %s {claims}/*) && test $left -gt 30000000 && test $left -lt 50000000",
+            timeout=30,
+        )
+        left = int(worker1.succeed(f"stat -c %s {claims}/*"))
+        room = int(alice("ssh -T worker1 compute scheduler-space queue < /dev/null"))
+        rest = int(worker1.succeed(f"echo {free}")) - (64 << 20) - left
+        t.assertLess(abs(room - rest), 4 << 20)
+        client.succeed("touch /tmp/go-on")
+        client.wait_until_succeeds("test -s /home/alice/heavy-job", timeout=30)
+        worker1.wait_until_succeeds(f"test -z \"$(ls {claims})\"", timeout=60)
+        alice("compute wait $(cat heavy-job)")
+        worker1.fail("journalctl -o cat -u compute-dispatch.service | grep 'cannot claim space'")
+
     with subtest("a job between retries stays with the worker that ran it"):
         alice("compute pause --host worker1")
         # With one drain, worker2 runs one job at a time.

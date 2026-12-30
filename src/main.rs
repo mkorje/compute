@@ -26,6 +26,7 @@ mod queue;
 mod reclaim;
 mod resources;
 mod rollback;
+mod room;
 mod roots;
 mod scheduler;
 mod select;
@@ -185,13 +186,14 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     if first == "scheduler-space" || first == "queue-space" {
         let target = word(&mut args)?;
-        let option = args.next();
-        let asked = |name: &str| option.as_ref().is_some_and(|arg| arg == name);
-        if target == "store" && asked(storage::CLOSURE) {
-            println!("{}", storage::probe_closure(std::io::stdin().lock())?);
-        } else {
-            println!("{}", storage::probe(&target, asked(storage::CHANGED))?);
-        }
+        let options = args
+            .map(|arg| arg.into_string())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| "invalid disk probe")?;
+        storage::answer(
+            &target,
+            &options.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "dispatch" {

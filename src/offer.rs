@@ -172,7 +172,7 @@ fn take(root: &Path, socket: &UnixStream, key: &str, size: u64) -> Result<()> {
     lock.lock_shared()?;
     // Someone who paused or drains the worker wants no more of its work.
     let paused = queue::draining(root) || queue::pause_cause(root).as_deref() == Some("manual");
-    let (stored, available) = (stored(root)?, crate::storage::available(root)?);
+    let (stored, available) = (stored(root)?, crate::storage::vacant(root)?);
     if paused || !fits(size, stored, available) {
         eprintln!(
             "compute: declined an input of {size} bytes, {}",

@@ -420,7 +420,7 @@ pub fn snapshot(id: &str) -> Result<&'static str> {
     if partial.symlink_metadata().is_ok() {
         crate::btrfs::remove(&partial)?;
     }
-    let copied = transfer::pull(host, &format!(".snapshot-{id}/"), &partial, &dir);
+    let copied = transfer::pull(host, &format!(".snapshot-{id}/"), &partial, &dir, None);
     let _ = control(&["snapshot", id, "--remove"]);
     if let Err(err) = copied {
         if partial.symlink_metadata().is_ok() {

@@ -164,7 +164,7 @@ pub fn copy(host: &str, path: &Path, worker: bool) -> Result<()> {
         return Err("could not estimate Nix closure size".into());
     }
     let closure = sizes(std::str::from_utf8(&info.stdout)?).ok_or("unexpected Nix path sizes")?;
-    let (free, missing) = crate::storage::store(host, worker, &closure)?;
+    let (free, missing, _held) = crate::storage::store(host, worker, &closure)?;
     if missing > 0 && free <= missing {
         return Err(format!(
             "insufficient disk space for the Nix closure on {host}, which has {} free and lacks {} of it",

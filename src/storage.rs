@@ -1,9 +1,10 @@
 //! Probe the destination, not the process's current directory. Available blocks
 //! already exclude filesystem reservations inaccessible to the queue user.
+use crate::room::{self, Claim, Remote};
 use crate::{queue::Submission, resources::Request};
 use std::{
     collections::HashMap,
-    io::{self, BufRead, Write},
+    io::{self, BufRead},
     path::Path,
     process::{Command, Stdio},
 };
@@ -30,6 +31,13 @@ fn headroom(stats: &str, policy: &str) -> io::Result<u64> {
 }
 
 pub fn available(path: &Path) -> io::Result<u64> {
+    let (quota, disk) = limits(path)?;
+    Ok(quota.min(disk))
+}
+
+// What the queue's quota leaves at PATH, if that lies in the queue, and what
+// its filesystem does.
+fn limits(path: &Path) -> io::Result<(u64, u64)> {
     let on_queue = path.starts_with(crate::queue::DEFAULT_ROOT);
     let quota = if on_queue && crate::resources::policy("qgroup").is_some_and(|s| !s.is_empty()) {
         let counter = |name: &str| -> io::Result<u64> {
@@ -59,13 +67,32 @@ pub fn available(path: &Path) -> io::Result<u64> {
     }
     // Symlinks must not lead past a margin.
     let actual = path.canonicalize()?;
-    Ok(quota.min(headroom(
+    let disk = headroom(
         &String::from_utf8_lossy(&result.stdout),
         margin(&actual, &crate::resources::policies(MARGIN))
             .or(crate::resources::policy("diskReserve"))
             .as_deref()
             .unwrap_or("0"),
-    )?))
+    )?;
+    Ok((quota, disk))
+}
+
+/// The mount table's line for the mount that holds PATH.
+pub fn mount(path: &Path) -> io::Result<String> {
+    use std::os::fd::AsRawFd;
+    let dir = std::fs::File::open(path)?;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))?;
+    let unknown = || io::Error::other("unknown mount");
+    let id = info
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .ok_or_else(unknown)?
+        .trim();
+    std::fs::read_to_string("/proc/self/mountinfo")?
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(id))
+        .map(str::to_owned)
+        .ok_or_else(unknown)
 }
 
 /// The setting for a directory with a margin of its own: that margin, then
@@ -149,8 +176,22 @@ pub fn space(job: &Submission, kept: &Request, previous: u64) -> Space {
         likely: needed(kept),
     }
 }
+
+/// Fail unless PATH has more than BYTES free now. What goes on writing there
+/// asks this with 0, whatever transfers have claimed: they were let in beside
+/// it, and it must not make way for them.
 pub fn check(path: &Path, bytes: u64) -> io::Result<()> {
-    if available(path)? <= bytes {
+    enough(path, available(path)?, bytes)
+}
+
+/// Fail unless the filesystem of PATH has room for BYTES beside the transfers
+/// under way.
+pub fn check_beside(path: &Path, bytes: u64) -> io::Result<()> {
+    enough(path, vacant(path)?, bytes)
+}
+
+fn enough(path: &Path, free: u64, bytes: u64) -> io::Result<()> {
+    if free <= bytes {
         return Err(io::Error::other(format!(
             "insufficient disk space at {} (need {bytes} bytes plus reserve)",
             path.display()
@@ -159,10 +200,73 @@ pub fn check(path: &Path, bytes: u64) -> io::Result<()> {
     Ok(())
 }
 
-// Called by the client and dispatcher. Only the peer knows its configured
-// reserve and which filesystem backs the destination.
-pub fn remote(host: &str, worker: bool, target: &str) -> Result<u64, Box<dyn std::error::Error>> {
-    ask(host, worker, &[target])
+/// The space at PATH that no transfer under way still needs.
+pub fn vacant(path: &Path) -> io::Result<u64> {
+    let (quota, disk) = limits(path)?;
+    let rest = disk.saturating_sub(room::claimed(path, false));
+    Ok(match quota {
+        u64::MAX => rest,
+        quota => rest.min(quota.saturating_sub(room::claimed(path, true))),
+    })
+}
+
+/// Claim BYTES at PATH for the transfer KEY to this host, or fail.
+pub fn admit(path: &Path, key: &str, bytes: u64) -> io::Result<Option<Claim>> {
+    let (free, claim) = claim(path, key, bytes, || vacant(path))?;
+    enough(path, free, bytes)?;
+    Ok(claim)
+}
+
+// The space at PATH that FREE finds, and a claim to BYTES of it for the
+// transfer KEY if it has as much.
+fn claim(
+    path: &Path,
+    key: &str,
+    bytes: u64,
+    free: impl FnOnce() -> io::Result<u64>,
+) -> io::Result<(u64, Option<Claim>)> {
+    crate::scheduler::token(key).map_err(|err| io::Error::other(err.to_string()))?;
+    let others = room::claimed(path, false);
+    let free = free()?;
+    if bytes == 0 || free <= bytes {
+        return Ok((free, None));
+    }
+    let Some(claim) = Claim::new(path, key, bytes) else {
+        return Ok((free, None));
+    };
+    // Another transfer can have claimed space since. Of two at the same
+    // moment at least one sees the other, and in the worst case both do.
+    let since = room::claimed(path, false)
+        .saturating_sub(bytes)
+        .saturating_sub(others);
+    let free = free.saturating_sub(since);
+    Ok((free, (free > bytes).then_some(claim)))
+}
+
+/// Asks for space for a transfer and to keep it free meanwhile. The
+/// transfer's key and size in bytes follow.
+pub const HOLD: &str = "hold";
+
+/// Claim BYTES in the queue of HOST for the upload KEY, or fail. Only the
+/// peer knows its configured reserve and which filesystem backs the
+/// destination. A host from before claims only says how much it has.
+pub fn hold(
+    host: &str,
+    worker: bool,
+    key: &str,
+    bytes: u64,
+) -> Result<Remote, Box<dyn std::error::Error>> {
+    let mut cmd = prober(host, worker);
+    cmd.args(["queue", HOLD, key, &bytes.to_string()]);
+    let (answer, remote) = Remote::ask(&mut cmd, "")?;
+    let free: u64 = answer
+        .trim()
+        .parse()
+        .map_err(|_| "remote disk probe failed")?;
+    if free <= bytes {
+        return Err("insufficient disk space for input".into());
+    }
+    Ok(remote)
 }
 
 /// How much space the result of job ID on worker HOST needs, without the
@@ -172,56 +276,82 @@ pub fn result(host: &str, id: &str, linked: bool) -> Result<u64, Box<dyn std::er
     ask(host, true, &[id, CHANGED][..1 + usize::from(linked)])
 }
 
+/// How much space the collected result of job ID on the scheduler HOST needs.
+pub fn collected(host: &str, id: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    ask(host, false, &[id])
+}
+
 /// Asks a worker's disk probe to leave out unchanged inputs.
 pub const CHANGED: &str = "changed";
 
-/// Asks for the space in the store and how much of it a closure needs. The
-/// closure's paths follow on standard input, one to a line after its size in
-/// bytes, up to an empty line.
+/// Asks for the space in the store and how much of it a closure needs, and
+/// to keep that free for the transfer whose key follows. The closure's paths
+/// come on standard input, one to a line after its size in bytes, up to an
+/// empty line.
 pub const CLOSURE: &str = "closure";
 
 /// The free space in HOST's Nix store, and the bytes of CLOSURE, store paths
-/// with their sizes, that it lacks. A host from before this leaves out the
-/// second number, and then needs everything.
+/// with their sizes, that it lacks and now keeps free. A host from before
+/// this leaves out the second number, and then needs everything.
 pub fn store(
     host: &str,
     worker: bool,
     closure: &[(u64, String)],
-) -> Result<(u64, u64), Box<dyn std::error::Error>> {
-    let mut child = prober(host, worker)
-        .args(["store", CLOSURE])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
+) -> Result<(u64, u64, Remote), Box<dyn std::error::Error>> {
     let mut list: String = closure
         .iter()
         .map(|(size, path)| format!("{size} {path}\n"))
         .collect();
     list.push('\n');
-    // Such a host does not read the list either.
-    let _ = child
-        .stdin
-        .take()
-        .ok_or("missing input")?
-        .write_all(list.as_bytes());
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err("remote disk probe failed".into());
-    }
-    let mut numbers = std::str::from_utf8(&out.stdout)?
-        .split_whitespace()
-        .map(str::parse);
+    let mut cmd = prober(host, worker);
+    cmd.args(["store", CLOSURE, &crate::transfer::upload_token()?]);
+    let (answer, remote) = Remote::ask(&mut cmd, &list)?;
+    let mut numbers = answer.split_whitespace().map(str::parse);
     let free = numbers.next().ok_or("remote disk probe failed")??;
     let missing = match numbers.next() {
         Some(missing) => missing?,
         None => closure.iter().map(|(size, _)| size).sum(),
     };
-    Ok((free, missing))
+    Ok((free, missing, remote))
 }
 
-/// Answer a peer that asked with CLOSURE and sends it as LIST.
-pub fn probe_closure(list: impl BufRead) -> io::Result<String> {
-    let closure = read_closure(list)?;
+/// Answer a peer's disk probe for TARGET with the OPTIONS it gave.
+pub fn answer(target: &str, options: &[&str]) -> io::Result<()> {
+    match (target, options) {
+        ("queue", [HOLD, key, bytes]) => {
+            let bytes = bytes.parse().map_err(io::Error::other)?;
+            let root = crate::queue::root();
+            let (free, claim) = claim(&root, key, bytes, || probe(target, false))?;
+            println!("{free}");
+            if let Some(claim) = claim {
+                // The process that receives the upload notes what arrives.
+                room::hold(&claim, || None);
+            }
+        }
+        ("store", [CLOSURE, key @ ..]) => {
+            let closure = read_closure(io::stdin().lock())?;
+            let bytes = missing(&closure)?;
+            let store = Path::new(STORE);
+            let (free, claim) = match key {
+                [key] => claim(store, key, bytes, || vacant(store))?,
+                _ => (vacant(store)?, None),
+            };
+            println!("{free} {bytes}");
+            if let Some(claim) = claim {
+                room::hold(&claim, || {
+                    Some(bytes.saturating_sub(missing(&closure).ok()?))
+                });
+            }
+        }
+        _ => println!("{}", probe(target, options == [CHANGED])?),
+    }
+    Ok(())
+}
+
+const STORE: &str = "/nix/store";
+
+// The size of the paths of CLOSURE that this host's store lacks.
+fn missing(closure: &HashMap<String, u64>) -> io::Result<u64> {
     let paths: Vec<_> = closure.keys().collect();
     let mut missing = 0u64;
     for some in paths.chunks(1000) {
@@ -239,7 +369,7 @@ pub fn probe_closure(list: impl BufRead) -> io::Result<String> {
             .filter_map(|path| closure.get(path))
             .fold(missing, |sum, size| sum.saturating_add(*size));
     }
-    Ok(format!("{} {missing}", probe("store", false)?))
+    Ok(missing)
 }
 
 fn read_closure(list: impl BufRead) -> io::Result<HashMap<String, u64>> {
@@ -288,9 +418,9 @@ fn ask(host: &str, worker: bool, target: &[&str]) -> Result<u64, Box<dyn std::er
     Ok(std::str::from_utf8(&out.stdout)?.trim().parse()?)
 }
 
-/// Answer a peer about TARGET. CHANGED leaves out the inputs that a result
-/// still holds as they came.
-pub fn probe(target: &str, changed: bool) -> io::Result<u64> {
+// The answer to a probe for TARGET. CHANGED leaves out the inputs that a
+// result still holds as they came.
+fn probe(target: &str, changed: bool) -> io::Result<u64> {
     let root = crate::queue::root();
     match target {
         // The same commitments as a claim. A running job may still write
@@ -298,8 +428,8 @@ pub fn probe(target: &str, changed: bool) -> io::Result<u64> {
         "queue" if !crate::queue::scheduling() => crate::queue::capacity(&root)
             .map(|capacity| capacity.disk)
             .map_err(|err| io::Error::other(err.to_string())),
-        "queue" => available(&root),
-        "store" => available(Path::new("/nix/store")),
+        "queue" => vacant(&root),
+        "store" => vacant(Path::new(STORE)),
         id if crate::queue::is_id(id) => {
             let dir = root.join(id);
             if !dir.join("result").exists() {

@@ -2634,7 +2634,7 @@ fn survey(root: &Path) -> Result<Survey> {
     let mut cores = crate::resources::cores()?;
     let total = cores.len();
     let mut requested = 0;
-    let mut disk = crate::storage::available(root)?;
+    let mut disk = crate::storage::vacant(root)?;
     let mut running = 0;
     let mut gpu = false;
     let (mut exclusive, mut waiting, mut active) = (false, false, false);

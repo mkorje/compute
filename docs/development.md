@@ -60,6 +60,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/stats.rs` | What finished jobs used, added up |
 | `src/faults.rs` | What went wrong with a job's checkpoints |
 | `src/queue.rs`, `src/supervise.rs`, `src/jobs.rs` | The worker's queue, its processes, job records and controls |
+| `src/room.rs` | The disk space that transfers under way still need |
 | `src/resources.rs`, `src/storage.rs`, `src/reclaim.rs`, `src/btrfs.rs` | Admission, disk budgets, cleanup and job trees |
 | `src/snapshot.rs`, `src/hook.c`, `src/shutdown.rs` | DMTCP checkpoints, their paired files and planned stops |
 | `src/rollback.rs` | Going back to a checkpoint that the user chose |
@@ -126,7 +127,7 @@ NixOS virtual machines with KVM. Run one alone with
 | `criu` | CRIU jobs without a GPU, with Yama's `ptrace_scope` at 1: capabilities, stops, crashes, reboots, pause, cancel, tampered images and records, falling back to an older checkpoint when a restore fails or hangs, going back to a chosen one, and under both engines a job in the slot of one that could not be saved and then ran out of memory |
 | `gpu` | The GPU queue with real CRIU and a test double for the CUDA driver, including automatic parking, a stop without disk space for the parked state and recovery after a fresh boot |
 | `pressure` | A worker beside other work: load inside compute, a desktop and a system service together, a cgroup that appears at runtime, and CPU, I/O and memory pressure at once |
-| `ssh` | A client and two workers, one of them also the scheduler, over real OpenSSH and rsync: staging, shared and offered inputs, results fetched from the local worker, unchanged inputs in results and the space they save, snapshots, arrays, dependencies, placement, jobs sized from earlier runs or kept alone, draining, lost connections, a full disk, events, checkpoint errors, key restrictions and a signed Nix package |
+| `ssh` | A client and two workers, one of them also the scheduler, over real OpenSSH and rsync: staging, shared and offered inputs, results fetched from the local worker, unchanged inputs in results and the space they save, the space kept for an upload, snapshots, arrays, dependencies, placement, jobs sized from earlier runs or kept alone, draining, lost connections, a full disk, events, checkpoint errors, key restrictions and a signed Nix package |
 | `power` | Returning a worker that compute woke to power-off or suspension, with a job, a login, an inhibitor, a desktop session's hints and an RTC alarm |
 | `local` | The Python tests as an ordinary user, with a queue that takes the reflink backend and the pinned nixpkgs offline |
 | `notify` | Desktop notifications from the Home Manager module's service, shown by mako under a headless compositor, also for jobs that finished after a logout |

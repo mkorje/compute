@@ -531,8 +531,9 @@ including when both roles share a filesystem.
   real kernel quota error in `nix/vm-test.nix`.
 - [x] Support separate margins per mount. `storage.reserveMiBAt` sets them by
   directory, since a mount can appear elsewhere in a service's own root.
-- [ ] Track simultaneous transfers across roles on a shared filesystem.
-  Current checks probe each destination independently.
+- [x] Track simultaneous transfers across roles on a shared filesystem. Each
+  claims what it still needs, and other transfers and new jobs leave that
+  alone. See `src/room.rs`. The SSH VM holds an upload halfway.
 - [x] Estimate only missing Nix paths instead of the full closure. The
   receiving host says how much of a closure its store lacks.
 - [ ] Refine estimates for unspecified requests, changed reflink extents and
