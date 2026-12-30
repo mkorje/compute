@@ -609,14 +609,19 @@ including when both roles share a filesystem.
   job runs, `nvidia-smi --loop-ms` reports the free VRAM four times a second.
   Only a test double for it has run so far. If a real one held its readings
   back, the samples would decide alone, as before.
-- [ ] Handle missing or misleading per-process readings. Test a decoder
+- [x] Handle missing or misleading per-process readings. Test a decoder
   busy at the device level while individual process counters report zero.
-  Avoid pausing a job solely because of its own utilization. On one desktop,
+  Avoid pausing a job solely because of its own utilization. Video that no
+  process claims parks a job that cannot use the decoder itself. A single
+  failed reading parks nothing. On one desktop,
   104 of 138 external-GPU parks in one day logged a device utilization
   below the summed SM of desktop processes, for example 2% against 46%.
   The external estimate is now capped at the device's utilization. Such
   parks took 7% of that day, and between 0.2% and 2.1% of each of the five
   days after the cap was in use.
+- [ ] Decide what to do with a job that takes so much VRAM by itself that
+  less than the reserve is left, as TensorFlow does by default. It is parked,
+  and never finds room to return.
 - [ ] Validate CUDA parking and video workloads separately. Measure
   service latency before adding optional health signals or coordinating
   with a model server's loading. Start with a model that stays resident.

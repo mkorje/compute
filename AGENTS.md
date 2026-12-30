@@ -413,8 +413,12 @@ All client jobs go through one scheduler.
   quicker readings than the monitor's.
 - src/pressure/gpu.rs reads device zero and uses the workload cgroup to
   exclude our own tasks from pmon. It was sampled on a real desktop GPU.
-  nix/gpu-test.nix tests the full control loop with simulated encoder
-  pressure.
+  nix/gpu-test.nix tests the full control loop with simulated video
+  pressure. Counters can be empty for a process that keeps the device busy.
+  Never park a job for use that may be its own. Video that no process claims
+  counts as external only if the job is parked, or if none of its processes
+  has had a video library loaded for several samples. The device's load
+  outlasts a process, and is older than the list of them in the same sample.
 - One sample of the processes' GPU use takes about a second. Between two of
   them the monitor follows only the free VRAM, and parks a job at once if
   other programs took it below the reserve. Never park early for what the job

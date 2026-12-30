@@ -224,6 +224,11 @@ compute and sum their compute and video engine use. Device-wide
 utilization alone never parks a job, since a busy compute job contributes
 to it.
 
+For some processes, such as a browser that decodes video, the driver can
+count nothing although the encoder or decoder is busy. Such use counts as
+external, unless a process claims some of it or the GPU job itself has
+loaded one of the driver's video libraries.
+
 Other processes' use is averaged over five samples and has to reach the
 threshold in at least two of them, so a brief spike does not park a job
 whatever else the desktop does, while a game does within seconds. The sum

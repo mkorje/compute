@@ -22,6 +22,9 @@ const SUSTAINED: usize = 2;
 const GLANCE: Duration = Duration::from_millis(50);
 /// Readings of one process's VRAM can differ this much, in MiB.
 const SLACK: f64 = 64.;
+/// For how many samples a process that may use the encoder or decoder accounts
+/// for their load. The driver averages, so the load outlasts the process.
+const RECENT: usize = 3;
 /// What a sample that failed counts as, in percent. The desktop may be busy.
 const UNKNOWN: (f64, f64) = (100., 100.);
 
@@ -30,6 +33,7 @@ struct Processes {
     external: usize,
     sm: f64,
     video: f64,
+    own_video: f64,
     own_mib: f64,
 }
 
@@ -63,6 +67,7 @@ fn processes(text: &str, ours: &str) -> Option<Processes> {
                 .unwrap_or(0.)
         };
         if ours.split_whitespace().any(|v| v == id) {
+            p.own_video += value(enc) + value(dec);
             p.own_mib += value(fb);
         } else {
             p.external += 1;
@@ -84,6 +89,14 @@ fn held_in(apps: &str, ours: &str) -> Option<f64> {
         .peekable();
     listed.peek()?;
     listed.sum()
+}
+
+/// Whether the process with these MAPS has loaded one of the driver's video
+/// libraries. A CUDA program cannot reach the encoder or decoder without.
+fn uses_video(maps: &str) -> bool {
+    ["/libnvcuvid.so", "/libnvidia-encode.so"]
+        .iter()
+        .any(|library| maps.contains(library))
 }
 
 fn smi(program: &str, args: &[&str]) -> Option<String> {
@@ -235,14 +248,18 @@ impl Demand {
 }
 
 pub(super) struct Monitor {
-    // nvidia-smi, and the cgroup that holds the job's processes.
+    // nvidia-smi, the cgroup that holds the job's processes, and /proc.
     program: String,
     workload: PathBuf,
+    proc: PathBuf,
     // Once a job is parked its memory looks free. Retain the pre-park
     // footprint until resume or the end of the service workload.
     parked_mib: f64,
     // What the job held in the last sample that could tell.
     own_mib: f64,
+    // For how many more samples the encoder's and decoder's load can be the
+    // job's own.
+    plays: usize,
     // Recent external SM and video engine percentages.
     recent: VecDeque<(f64, f64)>,
     // The last sample.
@@ -265,8 +282,10 @@ impl Default for Monitor {
         Self {
             program: "/run/current-system/sw/bin/nvidia-smi".into(),
             workload: Path::new(crate::resources::SLICE).join("compute-gpu.service/workload"),
+            proc: "/proc".into(),
             parked_mib: 0.,
             own_mib: 0.,
+            plays: 0,
             recent: VecDeque::new(),
             device: Device::default(),
             processes: None,
@@ -320,6 +339,7 @@ impl Monitor {
         if let Some(free) = self.loss.take() {
             return self.yield_vram(free, mode, limits(self.device.total));
         }
+        self.begin();
         let before = self.held();
         let args = ["--id=0", QUERY, "--format=csv,noheader,nounits"];
         let device = Device::parse(&smi(&self.program, &args).unwrap_or_default());
@@ -438,6 +458,7 @@ impl Monitor {
     ) -> Reading {
         self.device = device;
         let Device { load, enc, dec, .. } = device;
+        let processes = processes.map(|p| self.attribute(p));
         let used = processes.as_ref().map_or(UNKNOWN, |p| {
             // Each process's sample can cover a different moment, so
             // their sum can exceed what the whole device did. The
@@ -455,6 +476,41 @@ impl Monitor {
         self.recent.push_back(used);
         self.processes = processes;
         self.respond(running, mode, limits)
+    }
+
+    /// Look at the job before the device. A process can end while a sample is
+    /// taken, and its load would then seem to be someone else's.
+    fn begin(&mut self) {
+        self.plays = self.plays.saturating_sub(1);
+        self.look_for_video();
+    }
+
+    /// Find out who keeps the encoder or decoder busy that no process in P
+    /// claims to use. The driver can count nothing for some that play video.
+    /// It is not the job if that cannot use those engines, or is parked.
+    fn attribute(&mut self, mut p: Processes) -> Processes {
+        let video = self.device.enc.unwrap_or(0.) + self.device.dec.unwrap_or(0.);
+        if video > 0. && p.video + p.own_video == 0. {
+            self.look_for_video();
+            let parked = self.parked_mib > 0. && p.own_mib == 0.;
+            if parked || self.plays == 0 {
+                p.video = video;
+            }
+        }
+        p
+    }
+
+    /// Note whether one of the job's processes may use the encoder or decoder.
+    /// That of compute-keeper in the same cgroup holds capabilities, so only
+    /// its maps are out of reach.
+    fn look_for_video(&mut self) {
+        let found = self.ours().split_whitespace().any(|pid| {
+            fs::read(self.proc.join(pid).join("maps"))
+                .is_ok_and(|maps| uses_video(&String::from_utf8_lossy(&maps)))
+        });
+        if found {
+            self.plays = RECENT;
+        }
     }
 
     /// Decide by the last sample.
@@ -700,6 +756,95 @@ mod tests {
             sample("6500,0,24,50,25,10"),
             Response(Level::Park, "external-video")
         );
+    }
+    #[test]
+    fn video_that_nobody_claims_parks_a_job_that_uses_none() {
+        const BROWSER: &str = "0 22 C+G 0 0 0 0 - - 90 0 web";
+        const JOB: &str = "0 11 C - - - - - - 1000 0 train";
+        let dir = std::env::temp_dir().join(format!("compute-decoder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("11")).unwrap();
+        let run = |pids: &str| fs::write(dir.join("cgroup.procs"), pids).unwrap();
+        let load = |library: &str| {
+            let maps = format!("7f00-7f01 r-xp 0 0:1 5 /lib/{library}.so.1\n");
+            fs::write(dir.join("11/maps"), maps).unwrap();
+        };
+        let video = Response(Level::Park, "external-video");
+        // The device decodes, and pmon counts nothing for the browser.
+        let (busy, idle) = ("6000,60,90,50,0,40", "6000,60,90,50,0,0");
+        let mut monitor = Monitor {
+            workload: dir.clone(),
+            proc: dir.clone(),
+            ..Default::default()
+        };
+        // The job's processes as a sample begins and as it ends.
+        let mut sample = |before, after, csv, rows: &[&str]| {
+            let table = format!(
+                "# gpu pid type sm mem enc dec jpg ofa fb ccpm command\n{}",
+                rows.join("\n")
+            );
+            run(before);
+            monitor.begin();
+            run(after);
+            let ours = monitor.ours();
+            let limits = Limits {
+                sm: Some(30.),
+                video: Some(20.),
+                ..Default::default()
+            };
+            let p = processes(&table, &ours);
+            let running = !ours.is_empty();
+            let r = monitor.evaluate(Device::parse(csv), p, running, "background", limits);
+            (r.response, r.summary)
+        };
+        // A job that has nothing to do with video. The maps of a process that
+        // has just ended are gone.
+        let own = "11\n12\n";
+        load("libcuda");
+        assert_eq!(
+            sample(own, own, busy, &[JOB, BROWSER]).0,
+            Response::default()
+        );
+        let (response, summary) = sample(own, own, busy, &[JOB, BROWSER]);
+        assert_eq!(response, video);
+        assert!(summary.contains("external_video_pct=40.0"), "{summary}");
+        // The video goes on once the job is off the device.
+        for _ in 0..WINDOW {
+            assert_eq!(sample(own, own, busy, &[BROWSER]).0, video);
+        }
+        for _ in 0..WINDOW {
+            sample(own, own, idle, &[BROWSER]);
+        }
+        // The job returns and completes.
+        assert_eq!(
+            sample(own, own, idle, &[JOB, BROWSER]).0,
+            Response::default()
+        );
+        // Jobs that decode by themselves never park for that, also not if they
+        // begin or end while the monitor takes a sample, or between two.
+        load("libnvcuvid");
+        for (before, after) in [
+            ("11", "11"),
+            ("11", ""),
+            ("", ""),
+            ("", "11"),
+            ("11", ""),
+            ("", ""),
+            ("", ""),
+            ("11", ""),
+        ] {
+            assert_eq!(
+                sample(before, after, busy, &[BROWSER]).0,
+                Response::default()
+            );
+        }
+        // A job without a library that follows them uses none.
+        load("libcuda");
+        for _ in 0..WINDOW {
+            sample("11", "11", busy, &[BROWSER]);
+        }
+        assert_eq!(sample("11", "11", busy, &[BROWSER]).0, video);
+        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn a_job_survives_one_sample_without_processes() {

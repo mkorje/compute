@@ -96,13 +96,20 @@ pkgs.testers.runNixOSTest {
             echo "# gpu pid type sm mem enc dec jpg ofa fb ccpm command"
             if test -e /run/video; then
               echo "0 4242 C 1 - 85 - - - 400 0 camera"
+            elif test -e /run/decoder; then
+              # The driver counts nothing for this process.
+              echo "0 4242 C+G 0 - 0 0 - - 400 0 browser"
             fi
             ;;
           # Follows the free VRAM, which only this reports as lost.
           *--loop-ms*) while cat /etc/compute-test-loss 2>/dev/null || echo 8192; do sleep 0.2; done;;
           *compute-apps*) cat /etc/compute-test-apps 2>/dev/null || true;;
           *uuid*) echo "GPU-test, $(cat /etc/compute-test-free 2>/dev/null || echo 8192)";;
-          *) echo "8192, 98, 90.25, 61.5, 85, 0";;
+          *)
+            enc=0 dec=0
+            if test -e /run/video; then enc=85; elif test -e /run/decoder; then dec=40; fi
+            echo "8192, 98, 90.25, 61.5, $enc, $dec"
+            ;;
         esac
       ''
     );
@@ -150,11 +157,14 @@ pkgs.testers.runNixOSTest {
       with subtest("external video activity parks GPU jobs without blocking CPU workers"):
           # High device-wide activity alone must not suspend our own work.
           t.assertIn("gpu_pct=98.0", user("mode"))
-          worker.succeed("touch /run/video")
-          wait("grep -q 'reason=external-video' /run/compute-pressure/state")
+          # Nor does the monitor need a process to claim what others do. It
+          # can see that the job has no video library.
+          worker.succeed(f"runuser -u tester -- grep -q r-xp /proc/{pid}/maps", "touch /run/decoder")
+          wait("grep -q 'reason=external-video .* external_video_pct=40.0' /run/compute-pressure/state")
           wait(f"test -e {job}/home/parked-pid")
           before = progress()
-          t.assertIn("external_video_pct=85.0", user("mode"))
+          worker.succeed("mv /run/decoder /run/video")
+          wait("grep -q 'reason=external-video .* external_video_pct=85.0' /run/compute-pressure/state")
           t.assertIn("paused", user(f"inspect {job_id}"))
           t.assertIn("vram=-", user("load"))
           cpu = user("submit --cpus 1 --memory 32M --no-checkpoint -- true")
