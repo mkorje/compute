@@ -66,8 +66,8 @@ struct Event {
     text: String,
     /// What else a command may want to know, one line each.
     fields: Vec<(&'static str, String)>,
-    /// The same for programs, as the name and value of a JSON member.
-    detail: (&'static str, String),
+    /// The same for programs, as the names and values of JSON members.
+    details: Vec<(&'static str, String)>,
 }
 
 impl Event {
@@ -98,15 +98,15 @@ impl Event {
         {
             out += &format!("{name}={}\n", line(value));
         }
+        let details = self.details.iter();
+        let details: String = details.map(|(k, v)| format!(",\"{k}\":{v}")).collect();
         out += &format!(
-            "json={{\"event\":{},\"cursor\":{},\"time\":{time},\"notify\":{},\"title\":{},\"text\":{},\"{}\":{}}}\n",
+            "json={{\"event\":{},\"cursor\":{},\"time\":{time},\"notify\":{},\"title\":{},\"text\":{}{details}}}\n",
             quote(self.kind),
             quote(&cursor),
             self.notify,
             quote(&title),
             quote(&text),
-            self.detail.0,
-            self.detail.1,
         );
         Ok(publish(&dir, &cursor, out.as_bytes())?)
     }
@@ -135,6 +135,21 @@ fn label(job: &Submission) -> String {
     label
 }
 
+/// The same, with the index of an array's element.
+fn title(job: &Submission) -> String {
+    match job.meta.index {
+        Some(index) => format!("{}[{index}]", label(job)),
+        None => label(job),
+    }
+}
+
+/// The IDs of the elements of JOB's array.
+fn elements(job: &Submission) -> Result<impl Iterator<Item = String> + Clone> {
+    let first = job.meta.group.strip_prefix("q-").ok_or("invalid array")?;
+    let first: u128 = first.parse()?;
+    Ok((0..u128::from(job.meta.count)).map(move |i| format!("q-{:020}", first + i)))
+}
+
 fn span(ms: u64) -> String {
     match ms / 1000 {
         s @ 0..60 => format!("{s}s"),
@@ -160,10 +175,6 @@ pub fn finished(root: &Path, id: &str) -> Result<()> {
     let result = read(&dir, "result");
     let host = jobs::host(&dir);
     let element = !job.meta.group.is_empty();
-    let name = match job.meta.index {
-        Some(index) => format!("{}[{index}]", label(&job)),
-        None => label(&job),
-    };
     let outcome = match state {
         "completed" => "completed",
         "failed_to_start" => "could not start",
@@ -188,7 +199,7 @@ pub fn finished(root: &Path, id: &str) -> Result<()> {
         kind: "finished",
         // Whoever cancelled the job knows.
         notify: job.meta.notify && !element && state != "cancelled",
-        title: format!("{name} {outcome}"),
+        title: format!("{} {outcome}", title(&job)),
         text: text.join(", "),
         fields: vec![
             ("job", id.to_owned()),
@@ -197,7 +208,7 @@ pub fn finished(root: &Path, id: &str) -> Result<()> {
             ("state", state.to_owned()),
             ("result", result),
         ],
-        detail: ("job", jobs::record(&dir, id)?),
+        details: vec![("job", jobs::record(&dir, id)?)],
     }
     .record(root)?;
     // Announce the array first. A crash can then repeat an event, but not
@@ -212,19 +223,16 @@ pub fn finished(root: &Path, id: &str) -> Result<()> {
 /// LAST is still to be announced.
 fn array(root: &Path, last: &str, job: &Submission) -> Result<()> {
     let group = &job.meta.group;
-    let first: u128 = group.strip_prefix("q-").ok_or("invalid array")?.parse()?;
-    let elements = || {
-        (0..u128::from(job.meta.count)).map(move |i| {
-            let id = format!("q-{:020}", first + i);
-            (root.join(&id), id == last)
-        })
-    };
+    let elements = elements(job)?.map(|id| (root.join(&id), id == last));
     // Only a finished job can have been removed.
-    if elements().any(|(dir, last)| !last && dir.exists() && !dir.join(ANNOUNCED).exists()) {
+    if elements
+        .clone()
+        .any(|(dir, last)| !last && dir.exists() && !dir.join(ANNOUNCED).exists())
+    {
         return Ok(());
     }
     let (mut completed, mut cancelled, mut failed, mut removed) = (0, 0, 0, 0);
-    for (dir, _) in elements() {
+    for (dir, _) in elements {
         let number = if !dir.exists() {
             &mut removed
         } else {
@@ -267,7 +275,7 @@ fn array(root: &Path, last: &str, job: &Submission) -> Result<()> {
             ("name", job.meta.name.clone()),
             ("state", state.to_owned()),
         ],
-        detail: (
+        details: vec![(
             "array",
             format!(
                 "{{\"id\":{},\"name\":{},\"count\":{count},\"completed\":{completed},\
@@ -275,7 +283,7 @@ fn array(root: &Path, last: &str, job: &Submission) -> Result<()> {
                 quote(group),
                 quote(&job.meta.name),
             ),
-        ),
+        )],
     }
     .record(root)
 }
@@ -364,10 +372,10 @@ impl Contact {
             },
             text,
             fields: vec![("host", host.to_owned())],
-            detail: (
+            details: vec![(
                 "worker",
                 format!("{{\"host\":{},\"jobs\":[{}]}}", quote(host), ids.join(",")),
-            ),
+            )],
         }
         .record(root)
     }
@@ -874,7 +882,7 @@ mod tests {
             title: String::new(),
             text: String::new(),
             fields: vec![("host", host.into())],
-            detail: ("worker", "{}".into()),
+            details: vec![("worker", "{}".into())],
         }
     }
 
