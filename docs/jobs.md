@@ -446,6 +446,56 @@ Dependencies only order execution. Each job starts in its own working
 directory. To use another job's outputs, fetch them and submit them with
 `--input`, or share original inputs with `--input-from`.
 
+## Encoding video
+
+FFmpeg cannot go on with a file that it left unfinished. `ffmpeg-segments`,
+a separate package in this flake, encodes a video a minute at a time and
+keeps each complete segment:
+
+```sh
+compute submit --no-checkpoint --retries 2 --cpus 8 --input . \
+  --flake github:mkorje/compute#ffmpeg-segments -- \
+  talk.mp4 talk.mkv -c:v libx265 -crf 22 -- -c:a libopus -b:a 128k
+```
+
+It takes the input, the output and FFmpeg's options for the video. Those
+after a second `--` are for joining the segments with everything else, which
+is copied without them. Not every format can hold what another one did: add
+`-c:s srt` there for an MP4 file with subtitles, for instance, or
+`-map -1:a:1` to leave out the second sound track.
+
+The result has every frame of the input at its time, which the program
+checks. The options can therefore not change the frame rate, and a filter
+sees each segment as a video of its own. It refuses inputs that do not say
+when each frame is shown, such as some AVI files, recordings whose times
+jump, and pictures that change their size, unless `-vf scale=W:H` sets one.
+VP9 keeps its colours and HDR data only in Matroska and WebM outputs.
+
+Until the end, `talk.mkv.parts` holds the segments, and for some formats such as
+MPEG-TS a copy of the video. The same command goes on after the last complete
+segment, which a retry does by itself. If a stop interrupted the job, submit
+its results again:
+
+```sh
+compute fetch "$id" ./rest
+compute submit ... --input ./rest --flake ... # and the same command
+```
+
+An array can share the work between workers. With `--of`, each element
+encodes every so many segments, and without it the command joins them all:
+
+```sh
+ids=$(compute submit --array 0-3 ... -- --of 4 talk.mp4 talk.mkv -c:v libx265)
+compute wait $ids
+for id in $ids; do compute fetch "$id" "part-$id"; done
+mkdir talk.mkv.parts && cp -n part-*/talk.mkv.parts/* talk.mkv.parts/
+nix run github:mkorje/compute#ffmpeg-segments -- talk.mp4 talk.mkv -c:v libx265
+```
+
+This pays off for a long video and a slow encoder, since each element needs
+the whole input. On one worker, a single job with more CPUs does as well.
+`ffmpeg-segments --help` lists the options.
+
 ## Delivery guarantees
 
 The scheduler records the worker and a delivery identifier before it

@@ -153,6 +153,9 @@ All client jobs go through one scheduler.
   that stay open. Its lines have named fields, so add to them and never change
   one's meaning. The scheduler lets go of a worker that would otherwise return
   to sleep. Clean whatever a job wrote before it reaches the terminal.
+- extensions/ holds programs for one kind of job, each a package of its own.
+  They get by with what every job has, such as its array index and
+  `COMPUTE_PROGRESS`, so compute's own code must not know of any.
 - compute-dispatch-keygen.service creates a missing dispatch key as root
   and keeps it owned by compute-scheduler with mode 0400. Its chown
   follows symlinks, so it refuses directories that anyone but root can

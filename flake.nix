@@ -88,6 +88,10 @@
           inherit pkgs nixpkgs;
           package = self.packages.${system}.default;
         };
+        ffmpeg = import ./nix/ffmpeg-test.nix {
+          inherit pkgs;
+          package = self.packages.${system}.ffmpeg-segments;
+        };
       };
       packages.${system} = {
         default = pkgs.rustPlatform.buildRustPackage {
@@ -126,6 +130,17 @@
               --prefix PATH : ${criu}/bin
           '';
           meta.license = pkgs.lib.licenses.mit;
+        };
+        # Encodes a video in segments. An extension that no other part needs.
+        ffmpeg-segments = pkgs.writeShellApplication {
+          name = "ffmpeg-segments";
+          runtimeInputs = [
+            pkgs.coreutils
+            pkgs.ffmpeg-headless
+            pkgs.gawk
+            pkgs.gnugrep
+          ];
+          text = builtins.readFile ./extensions/ffmpeg-segments.sh;
         };
         gpu-vm = import ./nix/gpu-vm.nix {
           inherit system nixpkgs binaries;

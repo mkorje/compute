@@ -70,6 +70,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/pressure.rs`, `src/pressure/gpu.rs` | The resource monitor |
 | `src/energy.rs` | The energy that a job uses |
 | `src/wake.rs`, `src/power.rs` | Waking workers and returning them to sleep |
+| `extensions/` | Programs for one kind of job, which only use what every job can |
 | `nix/nixos.nix`, `nix/scheduler.nix`, `nix/home-manager.nix` | Modules |
 | `nix/*-test.nix`, `nix/check.nix` | NixOS virtual machine tests and the module check |
 | `tests/control.rs`, `tests/queue.rs`, `tests/keeper.rs`, `tests/parking.rs`, `tests/events.rs`, `tests/counts.rs`, `tests/top.rs` | Local scheduling, queue, keeper, GPU parking, event, count and live view tests |
@@ -130,6 +131,7 @@ NixOS virtual machines with KVM. Run one alone with
 | `power` | Returning a worker that compute woke to power-off or suspension, with a job, a login, an inhibitor, a desktop session's hints and an RTC alarm |
 | `local` | The Python tests as an ordinary user, with a queue that takes the reflink backend and the pinned nixpkgs offline |
 | `notify` | Desktop notifications from the Home Manager module's service, shown by mako under a headless compositor, also for jobs that finished after a logout |
+| `ffmpeg` | `ffmpeg-segments`, without a virtual machine: a video encoded with an interruption and in shares, compared with its source frame by frame |
 | `module` | Module evaluation and generated configuration |
 
 `nix flake check --max-jobs 3 --keep-going -L` runs several at once and

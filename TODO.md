@@ -682,7 +682,12 @@ to one bar or notification daemon.
 
 Keep special cases in small extensions where possible.
 
-- [ ] FFmpeg segmentation, recovery from the last complete segment, distributed encoding when appropriate, concatenation and validation.
+- [x] FFmpeg segmentation, recovery from the last complete segment,
+  distributed encoding when appropriate, concatenation and validation.
+  `ffmpeg-segments` is a script and a package of its own, which compute's
+  own code knows nothing about. The elements of an array can each encode a
+  share, but someone has to bring the segments together, since jobs do not
+  receive each other's results.
 - [ ] Discover native model checkpoints, resume training and report metrics with GPU memory admission.
 - [x] Generate 300 independent jobs with `compute sweep --param n=1,2,3 --param seed=1-100 -- ./simulation`.
   The scheduler expands it like an array, so older workers run its jobs
