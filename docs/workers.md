@@ -255,8 +255,18 @@ in memory until the next window. That wait does not count towards
 another time, set `compute mode --host WORKER unlimited`, and `default` to
 return to its hours.
 
-The scheduler places jobs on other workers meanwhile. A worker that compute
-woke stays up while it holds unfinished jobs, also outside its hours.
+The scheduler places jobs on other workers meanwhile. While a job with
+`--wake` waits for a worker, it does not wake one that sleeps outside its
+hours, but does once they start. It goes by what the worker reported when the
+scheduler last tried to place a job on it, which covers at least the next
+week. A worker that went to sleep before it ever reported its hours is woken
+once, and then waits. If you change its hours or mode just before it sleeps,
+the scheduler may still go by the old ones, so use `compute wake`, which wakes
+a worker at any time.
+
+Nothing wakes a worker for jobs that it has already, such as one that stopped
+in the morning, so a worker with hours should be up when they start. One that
+compute woke stays up while it holds unfinished jobs, also outside its hours.
 
 ### Yielding the GPU
 

@@ -1,5 +1,6 @@
 //! Wake workers with magic packets, and tell each that answers when
 //! compute woke it, so that it can return to the state it left.
+use crate::hours::{Closed, render, stretches};
 use std::error::Error;
 use std::fs;
 use std::net::{Ipv4Addr, UdpSocket};
@@ -53,6 +54,36 @@ fn now() -> u64 {
 
 fn woken_dir() -> PathBuf {
     crate::queue::root().join("woken")
+}
+
+fn hours_dir() -> PathBuf {
+    crate::queue::root().join("hours")
+}
+
+fn hours(dir: &Path, name: &str) -> Vec<Closed> {
+    fs::read_to_string(dir.join(name)).map_or_else(|_| Vec::new(), |text| stretches(&text))
+}
+
+/// Remember when the hours of worker NAME keep it from running jobs, which it
+/// can no longer tell once it sleeps.
+pub fn remember(name: &str, closed: &[Closed]) -> std::io::Result<()> {
+    let dir = hours_dir();
+    if hours(&dir, name) == closed {
+        return Ok(());
+    }
+    if closed.is_empty() {
+        return fs::remove_file(dir.join(name));
+    }
+    fs::create_dir_all(&dir)?;
+    crate::queue::publish(&dir, name, (render(closed) + "\n").as_bytes())
+}
+
+/// Whether worker NAME was to run no jobs now, when it last answered.
+pub fn closed(name: &str) -> bool {
+    let now = now();
+    hours(&hours_dir(), name)
+        .iter()
+        .any(|(from, until)| (*from..*until).contains(&now))
 }
 
 fn read(dir: &Path, name: &str) -> Option<(u64, u64)> {

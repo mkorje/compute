@@ -1,5 +1,6 @@
 //! Choose a worker for a submission from the scheduler inventory.
 use crate::{
+    hours::Closed,
     queue::{Capacity, Submission},
     resources,
 };
@@ -27,6 +28,8 @@ pub struct Load {
     /// Why, from workers that report it, as from queue::pause_cause.
     pause: Option<String>,
     draining: bool,
+    /// When its hours keep it from running jobs, as from Hours::closed.
+    closed: Vec<Closed>,
     cpus: usize,
     load: f64,
     memory: u64,
@@ -61,6 +64,7 @@ impl Load {
         let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
             (None, None, None, false);
         let (mut withheld, mut slots, mut limited, mut slowed) = (0, usize::MAX, false, 0);
+        let mut closed = Vec::new();
         let mut ends = Vec::new();
         let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
         for field in line.split_whitespace() {
@@ -79,6 +83,7 @@ impl Load {
                 ("examines", value) => examines = value == "1",
                 ("draining", value) => draining = value == "1",
                 ("pause", value) => pause = Some(value.to_owned()),
+                ("closed", value) => closed = crate::hours::stretches(value),
                 ("running", value) => running = value.parse().ok(),
                 ("free_cpus", value) => free_cpus = value.parse().ok(),
                 ("withheld_cpus", value) => withheld = value.parse().ok()?,
@@ -105,6 +110,7 @@ impl Load {
             paused: paused?,
             pause,
             draining,
+            closed,
             cpus: cpus?,
             load: load?,
             memory,
@@ -333,6 +339,7 @@ fn local(probe_gpu: bool) -> Result<Load> {
         paused,
         pause: crate::queue::pause_cause(&root),
         draining,
+        closed: crate::pressure::hours().map_or_else(Vec::new, |hours| hours.closed()),
         cpus,
         load,
         arch: env::consts::ARCH.into(),
@@ -382,6 +389,7 @@ pub fn report() -> Result<()> {
         paused,
         pause,
         draining,
+        closed,
         cpus,
         load,
         memory,
@@ -414,6 +422,9 @@ pub fn report() -> Result<()> {
     }
     if let Some(pause) = pause.filter(|_| paused) {
         extra += &format!(" pause={pause}");
+    }
+    if !closed.is_empty() {
+        extra += &format!(" closed={}", crate::hours::render(&closed));
     }
     if !free.ends.is_empty() {
         let ends: Vec<_> = free.ends.iter().map(ToString::to_string).collect();
@@ -634,6 +645,14 @@ impl Fleet {
         Some(host)
     }
 
+    /// When the hours of each worker that answered a probe keep it from
+    /// running jobs.
+    pub fn hours(&self) -> impl Iterator<Item = (&str, &[Closed])> {
+        self.0
+            .iter()
+            .filter_map(|(host, load)| Some((host.as_str(), load.as_ref()?.closed.as_slice())))
+    }
+
     /// The HOSTS that did not answer a probe.
     pub fn unreachable(&mut self, hosts: &[String]) -> Vec<String> {
         self.probe(hosts);
@@ -785,6 +804,7 @@ mod tests {
             paused,
             pause: None,
             draining: false,
+            closed: Vec::new(),
             cpus,
             load,
             arch: "-".into(),

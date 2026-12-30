@@ -729,6 +729,14 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
             publish(dir, HELD_SINCE, b"")?;
         }
         let mut reasons = fleet.explain(&job, &hosts, input);
+        // A worker that sleeps outside its hours would only wake to wait.
+        let (closed, asleep): (Vec<_>, Vec<_>) = fleet
+            .unreachable(&hosts)
+            .into_iter()
+            .partition(|h| crate::wake::closed(h));
+        for (_, reason) in reasons.iter_mut().filter(|(h, _)| closed.contains(h)) {
+            reason.text += ", outside its hours";
+        }
         let held = dir.join(HELD_SINCE).metadata()?.modified()?.elapsed();
         if held.is_ok_and(|t| t >= STARVING)
             && let Some(host) = fleet.reserve(id, &job, &hosts, input)
@@ -745,6 +753,7 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
             publish(dir, WAITING, reasons.as_bytes())?;
         }
         if wake == "1"
+            && !asleep.is_empty()
             && dir
                 .join("wake")
                 .metadata()
@@ -753,7 +762,7 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
                 .and_then(|m| m.elapsed().ok())
                 .is_none_or(|t| t >= Duration::from_secs(300))
         {
-            for h in fleet.unreachable(&hosts) {
+            for h in asleep {
                 if Path::new("/etc/compute/wake").join(&h).exists() {
                     crate::wake::send(&h)?;
                 }
@@ -838,6 +847,11 @@ pub fn tick() -> Result<()> {
     }
     if let Err(e) = contact.settle(&root) {
         eprintln!("cannot record which workers answer: {e}");
+    }
+    for (host, closed) in fleet.hours() {
+        if let Err(e) = crate::wake::remember(host, closed) {
+            eprintln!("cannot record the hours of {host}: {e}");
+        }
     }
     crate::wake::confirm();
     Ok(())

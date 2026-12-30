@@ -6,6 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const DAY: u32 = 24 * 60;
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+/// How far ahead to look, in minutes. A closed stretch starts within a week
+/// and lasts less than another, and clock changes add an hour or so.
+const HORIZON: u64 = 15 * DAY as u64;
+
 #[repr(C)]
 struct Tm {
     tm_sec: c_int,
@@ -127,6 +131,28 @@ fn week(text: &str) -> Option<[bool; 7]> {
     Some(days)
 }
 
+/// A stretch in which a worker runs no jobs, in seconds since the epoch.
+pub type Closed = (u64, u64);
+
+/// Stretches as `FROM-UNTIL`, separated by commas.
+pub fn render(closed: &[Closed]) -> String {
+    let closed: Vec<_> = closed
+        .iter()
+        .map(|(from, until)| format!("{from}-{until}"))
+        .collect();
+    closed.join(",")
+}
+
+/// What render printed, or nothing if it makes no sense.
+pub fn stretches(text: &str) -> Vec<Closed> {
+    let stretch = |text: &str| {
+        let (from, until) = text.split_once('-')?;
+        Some((from.parse().ok()?, until.parse().ok()?))
+    };
+    let closed: Option<_> = text.trim().split(',').map(stretch).collect();
+    closed.unwrap_or_default()
+}
+
 /// The windows in which a worker runs jobs.
 #[derive(Debug, PartialEq)]
 pub struct Hours(Vec<Window>);
@@ -154,6 +180,36 @@ impl Hours {
     pub fn open(&self) -> bool {
         refresh_zone();
         self.covers(local(now()))
+    }
+
+    /// The stretches of at least the next week in which the worker runs no
+    /// jobs, in seconds since the epoch. One that has begun starts at zero.
+    pub fn closed(&self) -> Vec<Closed> {
+        refresh_zone();
+        self.closed_after(now(), local)
+    }
+
+    fn closed_after(&self, now: u64, local: impl Fn(u64) -> Option<Local>) -> Vec<Closed> {
+        // Windows start and end on the minute, as do time zones.
+        let first = now / 60;
+        let mut closed = Vec::new();
+        let mut from = None;
+        for minute in first..first + HORIZON {
+            let open = self.covers(local(minute * 60));
+            match from {
+                None if !open => from = Some(if minute == first { 0 } else { minute * 60 }),
+                Some(start) if open => {
+                    closed.push((start, minute * 60));
+                    from = None;
+                }
+                _ => {}
+            }
+        }
+        // The last one goes on past the horizon, unless it never ends.
+        if from == Some(0) {
+            closed.push((0, u64::MAX));
+        }
+        closed
     }
 }
 
@@ -232,6 +288,57 @@ mod tests {
             assert_eq!(Hours::parse(text), Some(Hours(Vec::new())), "{text}");
         }
         assert!(!hours("22:00").covers(at("Mon", "23:00")));
+    }
+
+    // The epoch was a Thursday.
+    fn utc(time: u64) -> Option<Local> {
+        Some(Local {
+            day: (time / 86400 + 4) as usize % 7,
+            minute: (time / 60) as u32 % DAY,
+        })
+    }
+
+    #[test]
+    fn a_worker_knows_when_it_is_closed_next() {
+        let hour = 3600;
+        let nights = hours("22:00-07:00");
+        let closed = |now| nights.closed_after(now, utc);
+        let first = |now| closed(now)[0];
+        assert_eq!(first(12 * hour + 5), (0, 22 * hour));
+        assert_eq!(first(23 * hour), (31 * hour, 46 * hour));
+        assert_eq!(first(22 * hour - 1), (0, 22 * hour));
+        assert_eq!(first(22 * hour), (31 * hour, 46 * hour));
+        // Two weeks of days, which stay the same until one is over.
+        let days = closed(12 * hour);
+        assert_eq!(days.len(), 15);
+        assert_eq!(days[14], ((14 * 24 + 7) * hour, (14 * 24 + 22) * hour));
+        assert_eq!(closed(13 * hour), days);
+        assert_eq!(stretches(&render(&days)), days);
+        // Closed for nearly a week.
+        assert_eq!(
+            hours("Thu 00:00-01:00").closed_after(0, utc),
+            [(hour, 7 * 24 * hour), ((7 * 24 + 1) * hour, 14 * 24 * hour)]
+        );
+        assert!(hours("00:00-24:00").closed_after(0, utc).is_empty());
+        assert_eq!(hours("nonsense").closed_after(0, utc), [(0, u64::MAX)]);
+        assert!(stretches("").is_empty() && stretches("0-1,2").is_empty());
+    }
+
+    #[test]
+    fn windows_follow_the_wall_clock_when_it_changes() {
+        let hour = 3600;
+        let nights = hours("22:00-07:00");
+        // The clock skips from 02:00 to 03:00 on Friday, so that night is short.
+        let spring = |time| utc(time + if time >= 26 * hour { hour } else { 0 });
+        let first = nights.closed_after(23 * hour, spring)[0];
+        assert_eq!(first, (30 * hour, 45 * hour));
+        // It goes back from 03:00 to 02:00, so that night is long.
+        let autumn = |time| utc(time - if time >= 27 * hour { hour } else { 0 });
+        let first = nights.closed_after(23 * hour, autumn)[0];
+        assert_eq!(first, (32 * hour, 47 * hour));
+        // A window in the skipped hour does not open that day.
+        let first = hours("02:00-03:00").closed_after(20 * hour, spring)[0];
+        assert_eq!(first, (0, 49 * hour));
     }
 
     #[test]

@@ -380,7 +380,12 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [x] Offer idle-only execution based on the local seat's logind idle hint.
 - [x] Add overnight scheduling windows. `worker.automatic.hours` limits a
   worker to times of the week by its own clock. Outside them it pauses its
-  jobs. The `limits` VM test runs jobs across both ends of a window.
+  jobs, and the scheduler does not wake it. The `limits` VM test runs jobs
+  across both ends of a window.
+- [ ] Wake a sleeping worker for the unfinished jobs it holds, once its hours
+  start or in any case. The scheduler wakes workers only for jobs that wait
+  for one, so a job that stopped in the morning goes on only once the worker
+  is up again.
 
 ## 7. Checkpointing and recovery · medium–high
 

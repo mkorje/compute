@@ -80,6 +80,18 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"sed -i 's/^hours=.*/hours={windows}/' /etc/compute/capacity")
 
 
+    def epoch(time):
+        return int(machine.succeed(f"date -d '{time}' +%s"))
+
+
+    def closed():
+        fields = dict(field.split("=", 1) for field in compute("load").split())
+        return [
+            [int(time) for time in stretch.split("-")]
+            for stretch in fields["closed"].split(",")
+        ]
+
+
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("compute-pressure.service")
 
@@ -89,6 +101,7 @@ pkgs.testers.runNixOSTest {
         # after a jump, and that pauses them too.
         machine.succeed("date -s '2026-12-30 21:59'", "rm -f /run/compute-pressure/state")
         monitored("action=hold mode=background reason=outside-hours ")
+        t.assertEqual([0, epoch("2026-12-30 22:00")], closed()[0])
         saved = compute("submit --cpus 1 --memory 256M --interval 3600 -- ${count}")
         t.assertIn("paused (monitor: outside hours)", compute(f"status {saved}"))
         machine.sleep(5)
@@ -98,6 +111,7 @@ pkgs.testers.runNixOSTest {
         monitored("action=run ")
         t.assertEqual("22:00", machine.succeed("date +%H:%M").strip())
         counts_on(saved)
+        t.assertEqual([epoch("2026-12-31 07:00"), epoch("2026-12-31 22:00")], closed()[0])
         held = compute("submit --cpus 1 --memory 256M --no-checkpoint -- ${count}")
         counts_on(held)
 
@@ -110,6 +124,7 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(end, machine.succeed("date +%H:%M").strip())
         said(saved, "paused after a checkpoint")
         said(held, "suspended in memory")
+        t.assertEqual([0, epoch("2026-12-31 22:00")], closed()[0])
         before = steps(held)
         ran = runtime(held)
         machine.sleep(30)
@@ -122,6 +137,7 @@ pkgs.testers.runNixOSTest {
         # A time limit counts none of the wait.
         t.assertLess(runtime(held) - ran, 25000)
         counts_on(saved)
+        t.assertNotIn("closed=", compute("load"))
         compute("mode default")
         monitored("reason=outside-hours ")
 

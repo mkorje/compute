@@ -1436,6 +1436,32 @@ pkgs.testers.runNixOSTest {
         client.fail("su -l alice -c 'compute wake nowhere'")
         worker1.fail(f"test -e {central}/woken/nowhere")
 
+    with subtest("a worker that sleeps outside its hours is not woken"):
+        # Open only on the day after tomorrow.
+        day = worker2.succeed("LC_ALL=C date -d '2 days' +%a").strip()
+        capacity = "/etc/compute/capacity"
+        worker2.succeed(f"sed -i 's/^hours=.*/hours={day} 12:00-13:00/' {capacity}")
+        worker2.wait_until_succeeds("grep -q 'reason=outside-hours ' /run/compute-pressure/state")
+        t.assertIn("worker2 paused (monitor: outside hours)", nodes())
+        worker1.succeed("systemctl reset-failed compute-dispatch.service")
+        nightly = alice("compute submit --host worker2 --wake --no-checkpoint -- true").strip()
+        worker1.succeed(tick, f"test ! -e {central}/{nightly}/assigned")
+        worker2.succeed("systemctl stop sshd.service")
+        worker1.succeed(tick, f"test ! -e {central}/{nightly}/wake")
+        t.assertIn("worker2: unreachable, outside its hours", alice(f"compute status {nightly}"))
+        # Its hours have come once this time has passed.
+        worker1.succeed(
+            f"echo 0-1 > {central}/hours/worker2", tick, f"test -e {central}/{nightly}/wake"
+        )
+        worker2.succeed("systemctl start sshd.service", f"sed -i 's/^hours=.*/hours=/' {capacity}")
+        worker2.wait_until_succeeds("grep -q 'action=run ' /run/compute-pressure/state")
+        worker1.succeed(
+            tick,
+            f"test -e {central}/{nightly}/assigned",
+            f"test ! -e {central}/hours/worker2",
+        )
+        worker2.wait_until_succeeds(f"grep -qx completed {queue}/{nightly}/result", timeout=30)
+
     with subtest("unreachable workers are skipped and reported"):
         worker1.succeed("systemctl start compute-dispatch.timer")
         worker2.succeed("systemctl stop sshd.service")
