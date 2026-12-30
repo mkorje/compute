@@ -1,3 +1,4 @@
+use crate::rollback::{self, NUMBER};
 use crate::stall::{Stall, bytes_read};
 use std::cell::Cell;
 use std::fs::{self, File};
@@ -64,6 +65,12 @@ const PREVIOUS: &str = "previous";
 /// Marks a slot whose pair is complete and durable, unlike one that an
 /// interrupted save left behind.
 const WHOLE: &str = "whole";
+/// In a checkpoint set aside, the generation that DMTCP knows it by. A job
+/// restored from it saves the next one under the generation after that.
+const ORIGIN: &str = "generation";
+/// Exists once a restore needs another attempt, whose clocks continue from
+/// the checkpoint that this one settled on.
+const AGAIN: &str = "again";
 /// A checkpoint on its way out. Removal can be interrupted, so it happens
 /// only under this name.
 const RETIRED: &str = ".retired";
@@ -111,7 +118,7 @@ pub fn take_rejected(dir: &Path) -> io::Result<Option<String>> {
 }
 
 // DMTCP writes one image per process and renames each from a .temp file when complete.
-fn images(dir: &Path) -> io::Result<Vec<PathBuf>> {
+pub fn images(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut images = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -219,10 +226,11 @@ fn usable(name: &str, images: &[PathBuf], rejected: Option<&str>) -> Result<(), 
 /// an exited child's image looks like a live one, so only a single image
 /// counts there.
 pub fn restore_point(dir: &Path, rejected: Option<&str>) -> io::Result<Vec<PathBuf>> {
-    if !generational(dir)? {
+    if !generational(dir)? && rollback::aside(dir)?.is_empty() {
         return Ok(vec![single_image(dir)?]);
     }
     let mut unusable = None;
+    let mut failed = Vec::new();
     for (number, generation) in generations(dir)?.into_iter().rev() {
         if !complete(&generation)? {
             continue;
@@ -238,8 +246,22 @@ pub fn restore_point(dir: &Path, rejected: Option<&str>) -> io::Result<Vec<PathB
             Err(why) => {
                 eprintln!("compute: checkpoint generation {number} {why}");
                 unusable.get_or_insert(format!("generation {number} {why}"));
+                failed.push(generation);
             }
         }
+    }
+    // The job went back past a newer one, which beats losing the job.
+    for (number, aside) in rollback::aside(dir)?.into_iter().rev() {
+        if intact(&images(&aside)?).is_err() {
+            continue;
+        }
+        eprintln!("compute: the job returns to checkpoint {number} instead");
+        // Bring it back first, so that a crash never finds none.
+        let generation = reinstate(dir, number, &aside)?;
+        for failed in failed.iter().filter(|failed| **failed != generation) {
+            discard(dir, failed)?;
+        }
+        return images(&generation);
     }
     Err(io::Error::other(match unusable {
         Some(why) => format!("no usable checkpoint ({why})"),
@@ -247,9 +269,25 @@ pub fn restore_point(dir: &Path, rejected: Option<&str>) -> io::Result<Vec<PathB
     }))
 }
 
+/// Make checkpoint NUMBER in ASIDE, which the unpaired job in DIR went back
+/// past, the generation again that it was.
+fn reinstate(dir: &Path, number: u64, aside: &Path) -> io::Result<PathBuf> {
+    let origin = crate::jobs::read(aside, ORIGIN);
+    let origin = origin.parse::<u32>().map_or(number, u64::from);
+    let generation = dir.join(format!("{GENERATION}{origin}"));
+    // Only a later dump that never finished, or that cannot be restored,
+    // can have taken its place.
+    if generation.symlink_metadata().is_ok() {
+        discard(dir, &generation)?;
+    }
+    fs::rename(aside, &generation)?;
+    File::open(dir)?.sync_all()?;
+    Ok(generation)
+}
+
 /// Remove the checkpoint in PATH within the job's directory DIR. A partly
 /// removed one could look complete with fewer processes, so rename it first.
-fn discard(dir: &Path, path: &Path) -> io::Result<()> {
+pub fn discard(dir: &Path, path: &Path) -> io::Result<()> {
     let retired = dir.join(RETIRED);
     if retired.try_exists()? {
         crate::btrfs::remove(&retired)?;
@@ -258,9 +296,88 @@ fn discard(dir: &Path, path: &Path) -> io::Result<()> {
     crate::btrfs::remove(&retired)
 }
 
+/// The checkpoints that a DMTCP job in DIR could be restored from, by
+/// number, not counting those it went back past.
+pub fn kept(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    if dir.join("paired").exists() {
+        return pairs(dir);
+    }
+    if !generational(dir)? {
+        // An older hook keeps a single checkpoint, in place, and one of
+        // several processes cannot be restored.
+        let found = images(dir)?.len() == 1;
+        return Ok(found.then(|| (1, dir.to_owned())).into_iter().collect());
+    }
+    let mut kept = Vec::new();
+    for (natural, generation) in generations(dir)? {
+        if complete(&generation)? {
+            let number = rollback::number_of(dir, &generation, natural.into());
+            kept.push((number, generation));
+        }
+    }
+    Ok(kept)
+}
+
+/// Make checkpoint NUMBER of the stopped DMTCP job in DIR its last one, and
+/// set newer ones aside. Returns false if there is no such checkpoint.
+/// Repeating this after an interruption completes it.
+pub fn go_back(dir: &Path, number: u64) -> io::Result<bool> {
+    if dir.join("paired").exists() {
+        return go_back_pair(dir, number);
+    }
+    let live = kept(dir)?;
+    let aside = rollback::find_aside(dir, number)?;
+    let found = live.iter().any(|(n, _)| *n == number);
+    if !found && aside.is_none() {
+        return Ok(false);
+    }
+    for (n, generation) in live.into_iter().filter(|(n, _)| *n > number) {
+        let name = generation.file_name().and_then(|name| name.to_str());
+        if let Some(origin) = name.and_then(|name| name.strip_prefix(GENERATION)) {
+            crate::queue::publish(&generation, ORIGIN, origin.as_bytes())?;
+        }
+        rollback::set_aside(dir, n, &generation)?;
+    }
+    if let Some(aside) = aside.filter(|_| !found) {
+        reinstate(dir, number, &aside)?;
+    }
+    Ok(true)
+}
+
 /// The free slot of a paired job, beside the one that `current` names.
 fn free_slot(current: &Path) -> &'static str {
     if current == Path::new("a") { "b" } else { "a" }
+}
+
+/// The pairs of the job in DIR by number, the current one last. Pairs from
+/// before they recorded their numbers count from their neighbour, or from 1.
+fn pairs(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    let current = match dir.join("current").read_link() {
+        Ok(current) if current == Path::new("a") || current == Path::new("b") => current,
+        Ok(_) => return Err(io::Error::other("invalid checkpoint pointer")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    // The supervisor may have been stopped, or be about, to rename it.
+    let free = dir.join(free_slot(&current));
+    let before = if free.join(WHOLE).is_file() {
+        free
+    } else {
+        dir.join(PREVIOUS)
+    };
+    let current = dir.join(current);
+    let before = before
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir())
+        .then_some(before);
+    let recorded = |slot: &Path| crate::jobs::read(slot, NUMBER).trim().parse::<u64>().ok();
+    let earlier = before.as_deref().and_then(recorded);
+    let natural = earlier.map_or(1 + u64::from(before.is_some()), |n| n.saturating_add(1));
+    let newest = rollback::number_of(dir, &current, natural);
+    let earlier = earlier.unwrap_or(newest.saturating_sub(1));
+    let mut pairs: Vec<_> = before.map(|slot| (earlier, slot)).into_iter().collect();
+    pairs.push((newest, current));
+    Ok(pairs)
 }
 
 /// A stop ends the supervisor as soon as its new pair is current, perhaps
@@ -285,6 +402,39 @@ fn point_to(dir: &Path, path: &Path) -> io::Result<PathBuf> {
     fs::rename(path, &target)?;
     crate::queue::repoint(dir, "current", Path::new(free))?;
     Ok(dir.join(slot))
+}
+
+fn go_back_pair(dir: &Path, number: u64) -> io::Result<bool> {
+    if pairs(dir)?.is_empty() {
+        return Ok(false);
+    }
+    // Slots are about to change neighbours, so record what those imply.
+    rollback::settle(dir)?;
+    adopt(dir)?;
+    let kept = pairs(dir)?;
+    let (newest, _) = kept[kept.len() - 1];
+    if newest != number {
+        let chosen = match kept.into_iter().find(|(n, _)| *n == number) {
+            Some((_, slot)) => slot,
+            None => match rollback::find_aside(dir, number)? {
+                Some(aside) => aside,
+                None => return Ok(false),
+            },
+        };
+        let old = point_to(dir, &chosen)?;
+        if newest > number {
+            rollback::set_aside(dir, newest, &old)?;
+        } else {
+            Snapshots::keep_previous(dir, &old)?;
+        }
+    }
+    // An interruption can leave a newer pair as the previous one.
+    for (n, slot) in pairs(dir)? {
+        if n > number {
+            rollback::set_aside(dir, n, &slot)?;
+        }
+    }
+    Ok(true)
 }
 
 /// Prepare to count the processes that a restore of the job in DIR brings
@@ -377,7 +527,7 @@ fn loaders() -> Vec<u32> {
 }
 
 /// Once a restore of IMAGES in DIR has ended in failure, reject their
-/// checkpoint if DMTCP never brought back every process and an older one
+/// checkpoint if DMTCP never brought back every process and another one
 /// remains to try. A job that ran again failed on its own.
 pub fn judge(dir: &Path, images: &[PathBuf]) -> io::Result<()> {
     match dir.join(RESUMED).symlink_metadata() {
@@ -391,7 +541,7 @@ pub fn judge(dir: &Path, images: &[PathBuf]) -> io::Result<()> {
         return Ok(());
     };
     let current = dir.join("current");
-    let (name, older) = if checkpoint == current {
+    let (name, mut others) = if checkpoint == current {
         (current.read_link()?, !previous_pair(dir)?.is_empty())
     } else {
         let mut older = false;
@@ -403,7 +553,8 @@ pub fn judge(dir: &Path, images: &[PathBuf]) -> io::Result<()> {
         }
         (checkpoint.file_name().unwrap_or_default().into(), older)
     };
-    if older {
+    others |= !rollback::aside(dir)?.is_empty();
+    if others {
         reject(dir, &name.to_string_lossy())?;
     }
     Ok(())
@@ -468,8 +619,69 @@ pub fn sync_images(dir: &Path, images: &[PathBuf]) -> io::Result<()> {
     crate::queue::sync_job_dir(dir)
 }
 
-/// Record the host in the newest complete generation in DIR, unless it was
-/// RECORDED already.
+/// The clock record in DIR, which the job can write, so bound its size.
+fn clocks(dir: &Path) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut record = Vec::new();
+    let path = dir.join(crate::clock::RECORD);
+    match crate::queue::open_job_file(&path, fs::OpenOptions::new().read(true)) {
+        Ok(file) => file.take(256).read_to_end(&mut record)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(record))
+}
+
+/// Keep the clocks that the job in DIR recorded for its last checkpoint
+/// with that CHECKPOINT.
+pub fn keep_clocks(dir: &Path, checkpoint: &Path) -> io::Result<()> {
+    match clocks(dir)? {
+        Some(record) => crate::queue::publish(checkpoint, crate::clock::RECORD, &record),
+        None => Ok(()),
+    }
+}
+
+/// Where the images are that a restore of the job in DIR tries first.
+pub fn first_choice(dir: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(kept(dir)?.pop().map(|(_, path)| path))
+}
+
+/// The drain had to continue the clocks in the record of the job in DIR
+/// before anything chose CHECKPOINT. If that one holds others, put them in
+/// place and return true: only another attempt can continue those.
+/// Otherwise the job's sleeps would end early, or last too long.
+pub fn change_clocks(dir: &Path, checkpoint: &Path) -> io::Result<bool> {
+    // An older hook writes its image beside the job's only record.
+    if checkpoint == dir {
+        return Ok(false);
+    }
+    let Some(record) = clocks(checkpoint)? else {
+        return Ok(false);
+    };
+    if clocks(dir)?.as_ref() == Some(&record) {
+        return Ok(false);
+    }
+    crate::queue::publish(dir, crate::clock::RECORD, &record)?;
+    crate::queue::publish(dir, AGAIN, b"")?;
+    Ok(true)
+}
+
+/// Whether the last attempt at the job in DIR asked for another.
+pub fn again(dir: &Path) -> bool {
+    let record = dir.join(AGAIN).symlink_metadata();
+    record.is_ok_and(|record| record.is_file())
+}
+
+/// Forget that an earlier attempt asked for this one.
+pub fn begin_attempt(dir: &Path) -> io::Result<()> {
+    match fs::remove_file(dir.join(AGAIN)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Record the host, clocks and number of the newest complete generation in
+/// DIR, unless it was RECORDED already.
 fn record_host(dir: &Path, recorded: &mut Option<u32>) -> io::Result<()> {
     for (number, generation) in generations(dir)?.into_iter().rev() {
         if Some(number) == *recorded {
@@ -478,6 +690,14 @@ fn record_host(dir: &Path, recorded: &mut Option<u32>) -> io::Result<()> {
         if complete(&generation)? {
             if !generation.join(crate::compat::RECORD).exists() {
                 crate::compat::record(&generation)?;
+            }
+            // The next dump replaces the job's clock record.
+            if !generation.join(crate::clock::RECORD).exists() {
+                keep_clocks(dir, &generation)?;
+            }
+            if !generation.join(NUMBER).exists() {
+                let number = rollback::assign(dir, number.into())?;
+                crate::queue::publish(&generation, NUMBER, number.to_string().as_bytes())?;
             }
             *recorded = Some(number);
             return Ok(());
@@ -488,8 +708,10 @@ fn record_host(dir: &Path, recorded: &mut Option<u32>) -> io::Result<()> {
 
 /// Once a newer checkpoint is complete, make it durable and remove the
 /// generations before it, including any images of exited processes, but
-/// keep the last complete one to fall back on if the newest is damaged.
-fn retire(dir: &Path) -> io::Result<()> {
+/// keep the last complete one to fall back on if the newest is damaged. A
+/// generation after RESUMED, the newest that the job in DIR started with,
+/// also supersedes those that the job went back past.
+fn retire(dir: &Path, resumed: Option<u32>) -> io::Result<()> {
     let generations = generations(dir)?;
     if generations.len() < 2 {
         return Ok(());
@@ -510,12 +732,16 @@ fn retire(dir: &Path) -> io::Result<()> {
         .filter(|(index, _)| Some(*index) != previous)
         .map(|(_, (_, generation))| generation)
         .collect();
-    if stale.is_empty() {
+    let returned = Some(generations[newest].0) > resumed && !rollback::aside(dir)?.is_empty();
+    if stale.is_empty() && !returned {
         return Ok(());
     }
     sync_images(dir, &images(&generations[newest].1)?)?;
     for old in stale {
         discard(dir, old)?;
+    }
+    if returned {
+        rollback::forget_aside(dir)?;
     }
     Ok(())
 }
@@ -672,6 +898,11 @@ impl Snapshots {
     fn save(dir: &Path, work: &Path, images: &[PathBuf]) -> io::Result<()> {
         let next = free_slot(&dir.join("current").read_link().unwrap_or_default());
         let slot = dir.join(next);
+        let generation = images[0].parent().and_then(|parent| parent.file_name());
+        let natural = generation
+            .and_then(|name| name.to_str()?.strip_prefix(GENERATION)?.parse().ok())
+            .unwrap_or_else(|| pairs(dir).map_or(1, |p| p.last().map_or(1, |(n, _)| n + 1)));
+        let number = rollback::assign(dir, natural)?;
         if slot.try_exists()? {
             crate::btrfs::remove(&slot)?;
         }
@@ -683,8 +914,13 @@ impl Snapshots {
         if let Err(err) = crate::compat::record(&slot) {
             eprintln!("compute: cannot record where the checkpoint was written: {err}");
         }
+        // Every process is stopped, and has recorded its clocks.
+        if let Err(err) = keep_clocks(dir, &slot) {
+            eprintln!("compute: cannot keep the checkpoint's clocks: {err}");
+        }
         if let Err(err) = clone_tree(work, &slot.join("work"), true)
             .and_then(|_| sync_tree(&slot))
+            .and_then(|_| crate::queue::publish(&slot, NUMBER, number.to_string().as_bytes()))
             .and_then(|_| crate::queue::publish(&slot, WHOLE, b""))
         {
             let _ = crate::btrfs::remove(&slot);
@@ -698,6 +934,9 @@ impl Snapshots {
             && let Err(err) = Self::keep_previous(dir, &old)
         {
             eprintln!("compute: could not retire old checkpoint: {err}");
+        }
+        if let Err(err) = rollback::forget_aside(dir) {
+            eprintln!("compute: could not remove a checkpoint that was set aside: {err}");
         }
         Ok(())
     }
@@ -721,9 +960,11 @@ impl Snapshots {
         Ok(())
     }
 
-    /// Put back the working tree of the current pair, and return its images.
-    /// If they are damaged or REJECTED, fall back to the pair before.
-    pub fn restore(&self, rejected: Option<&str>) -> io::Result<Vec<PathBuf>> {
+    /// The images of the current pair. If they are damaged or REJECTED, fall
+    /// back to the pair before, or to one that the job went back past. The
+    /// caller puts the working tree back, once this attempt goes ahead: each
+    /// time, the tree it displaces replaces the one kept from the time before.
+    pub fn choose(&self, rejected: Option<&str>) -> io::Result<Vec<PathBuf>> {
         let current = self.dir.join("current");
         let newest = images(&current)?;
         if newest.is_empty() {
@@ -732,20 +973,37 @@ impl Snapshots {
         let slot = current.read_link()?;
         adopt(&self.dir)?;
         if let Err(why) = usable(&slot.to_string_lossy(), &newest, rejected) {
-            let older = previous_pair(&self.dir)?;
-            if older.is_empty() || intact(&older).is_err() {
-                return Err(io::Error::other(format!(
-                    "no usable checkpoint (the newest {why})"
-                )));
-            }
-            eprintln!(
-                "compute: the newest checkpoint {why}, \
-                 so the job resumes from the one before it"
-            );
-            crate::btrfs::remove(&point_to(&self.dir, &self.dir.join(PREVIOUS))?)?;
+            let whole = |images: &[PathBuf]| !images.is_empty() && intact(images).is_ok();
+            let other = if whole(&previous_pair(&self.dir)?) {
+                eprintln!(
+                    "compute: the newest checkpoint {why}, \
+                     so the job resumes from the one before it"
+                );
+                self.dir.join(PREVIOUS)
+            } else {
+                let mut aside = rollback::aside(&self.dir)?.into_iter().rev();
+                let usable = aside.find(|(_, slot)| images(slot).is_ok_and(|i| whole(&i)));
+                let Some((number, slot)) = usable else {
+                    return Err(io::Error::other(format!(
+                        "no usable checkpoint (the newest {why})"
+                    )));
+                };
+                eprintln!(
+                    "compute: the chosen checkpoint {why}, \
+                     so the job returns to checkpoint {number}"
+                );
+                slot
+            };
+            crate::btrfs::remove(&point_to(&self.dir, &other)?)?;
         }
-        restore_work(&self.dir, &self.work)?;
         images(&current)
+    }
+
+    #[cfg(test)]
+    fn restore(&self, rejected: Option<&str>) -> io::Result<Vec<PathBuf>> {
+        let images = self.choose(rejected)?;
+        restore_work(&self.dir, &self.work)?;
+        Ok(images)
     }
 }
 
@@ -760,6 +1018,11 @@ pub fn run(
     command: &mut Command,
 ) -> io::Result<ExitStatus> {
     let mut restore = restored.and_then(|images| Restore::follow(dir, images));
+    let resumed = match snapshots {
+        // Only a new pair supersedes others, and `save` sees to that.
+        Some(_) => Some(u32::MAX),
+        None => generations(dir)?.last().map(|(number, _)| *number),
+    };
     let mut child = command.spawn()?;
     let mut several = false;
     let mut retiring = true;
@@ -823,7 +1086,7 @@ pub fn run(
             eprintln!("compute: cannot record where the checkpoint was written: {error}");
             recording = false;
         }
-        if retiring && let Err(error) = retire(dir) {
+        if retiring && let Err(error) = retire(dir, resumed) {
             // Older images only cost space, so say so once.
             eprintln!("compute: could not remove superseded checkpoints: {error}");
             retiring = false;
@@ -888,7 +1151,7 @@ mod tests {
             partial_images(&dir).unwrap(),
             [generation(2).join("ckpt_sleep_3.dmtcp.temp")]
         );
-        retire(&dir).unwrap();
+        retire(&dir, None).unwrap();
         assert!(generation(1).exists());
         fs::rename(
             generation(2).join("ckpt_sleep_3.dmtcp.temp"),
@@ -903,12 +1166,12 @@ mod tests {
                 generation(2).join("ckpt_sleep_3.dmtcp")
             ]
         );
-        retire(&dir).unwrap();
+        retire(&dir, None).unwrap();
         // The checkpoint before the newest remains to fall back on.
         assert!(generation(1).exists());
         fs::create_dir(generation(3)).unwrap();
         fs::write(generation(3).join("ckpt_sh_1.dmtcp"), "image").unwrap();
-        retire(&dir).unwrap();
+        retire(&dir, None).unwrap();
         assert!(!generation(1).exists() && generation(2).exists());
         fs::remove_dir_all(generation(3)).unwrap();
         assert!(!several_processes(&dir));
@@ -1130,6 +1393,194 @@ mod tests {
         gzipped(&free.join("ckpt_python3_1.dmtcp"), "partial");
         snapshots.restore(current.to_str()).unwrap();
         assert_eq!(fs::read_to_string(dir.join("work/out")).unwrap(), "second");
+        drop(snapshots);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // The numbers of the checkpoints kept in DIR, then of those set aside.
+    fn numbers(dir: &Path) -> (Vec<u64>, Vec<u64>) {
+        let (aside, kept): (Vec<_>, Vec<_>) =
+            rollback::kept(dir).into_iter().partition(|c| c.aside);
+        let numbers = |list: Vec<rollback::Checkpoint>| list.iter().map(|c| c.number).collect();
+        (numbers(kept), numbers(aside))
+    }
+
+    #[test]
+    fn going_back_keeps_the_newer_generation_until_the_next() {
+        let dir = std::env::temp_dir().join(format!("compute-back-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let image = |n: u32| dir.join(format!("generation-{n}/ckpt_python3_1.dmtcp"));
+        let write = |n: u32, text: &str| {
+            fs::create_dir_all(image(n).parent().unwrap()).unwrap();
+            gzipped(&image(n), text);
+        };
+        write(4, "fourth");
+        write(5, "fifth");
+        assert!(!go_back(&dir, 3).unwrap() && !go_back(&dir, 6).unwrap());
+        assert_eq!(numbers(&dir), (vec![4, 5], vec![]));
+        // Repeating a request, as after a crash, changes nothing more.
+        for _ in 0..2 {
+            assert!(go_back(&dir, 4).unwrap());
+            assert_eq!(numbers(&dir), (vec![4], vec![5]));
+        }
+        assert_eq!(restore_point(&dir, None).unwrap(), [image(4)]);
+        tidy(&dir, &image(4)).unwrap();
+        retire(&dir, Some(4)).unwrap();
+        // The user can return to the newer one.
+        assert!(go_back(&dir, 5).unwrap());
+        assert_eq!(numbers(&dir), (vec![4, 5], vec![]));
+        assert!(go_back(&dir, 4).unwrap());
+        // So does a restore that cannot use the chosen one, for either reason.
+        expect_reports(&dir).unwrap();
+        judge(&dir, &[image(4)]).unwrap();
+        let name = take_rejected(&dir).unwrap();
+        assert_eq!(name.as_deref(), Some("generation-4"));
+        assert_eq!(restore_point(&dir, name.as_deref()).unwrap(), [image(5)],);
+        assert_eq!(numbers(&dir), (vec![5], vec![]));
+        write(4, "fourth");
+        assert!(go_back(&dir, 4).unwrap());
+        damage(&image(4));
+        assert_eq!(restore_point(&dir, None).unwrap(), [image(5)]);
+        assert_eq!(numbers(&dir), (vec![5], vec![]));
+        // The job's next checkpoint supersedes it. DMTCP counts on from the
+        // generation that it restored.
+        write(4, "fourth");
+        assert!(go_back(&dir, 4).unwrap());
+        fs::create_dir(dir.join("generation-5")).unwrap();
+        fs::write(image(5).with_extension("dmtcp.temp"), "partial").unwrap();
+        retire(&dir, Some(4)).unwrap();
+        assert_eq!(numbers(&dir), (vec![4], vec![5]));
+        fs::remove_dir_all(dir.join("generation-5")).unwrap();
+        write(5, "another");
+        rollback::settle(&dir).unwrap();
+        retire(&dir, Some(4)).unwrap();
+        assert_eq!(numbers(&dir), (vec![4, 5], vec![]));
+        assert!(rollback::aside(&dir).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_crash_while_a_restore_returns_to_a_newer_generation_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("compute-back-crash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let image = |n: u32| dir.join(format!("generation-{n}/ckpt_python3_1.dmtcp"));
+        for n in [4, 5] {
+            fs::create_dir_all(image(n).parent().unwrap()).unwrap();
+            gzipped(&image(n), &n.to_string());
+        }
+        assert!(go_back(&dir, 4).unwrap());
+        damage(&image(4));
+        // Stopped once the newer one is back, before the damaged one is gone.
+        let (number, aside) = rollback::aside(&dir).unwrap().remove(0);
+        reinstate(&dir, number, &aside).unwrap();
+        assert_eq!(restore_point(&dir, None).unwrap(), [image(5)]);
+        // Even without any generation left, the one set aside counts.
+        rollback::set_aside(&dir, 5, image(5).parent().unwrap()).unwrap();
+        fs::remove_dir_all(image(4).parent().unwrap()).unwrap();
+        assert_eq!(restore_point(&dir, None).unwrap(), [image(5)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_restore_starts_over_only_to_change_the_clocks() {
+        let dir = std::env::temp_dir().join(format!("compute-clocks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("work")).unwrap();
+        fs::write(dir.join("paired"), "").unwrap();
+        let clock = |path: &Path| fs::read_to_string(path.join(crate::clock::RECORD)).ok();
+        for n in [1, 2] {
+            let image = dir.join(format!("generation-{n}/ckpt_python3_1.dmtcp"));
+            fs::create_dir_all(image.parent().unwrap()).unwrap();
+            fs::write(&image, "image").unwrap();
+            // The hook records the clocks before it writes the image.
+            fs::write(dir.join(crate::clock::RECORD), format!("clocks {n}")).unwrap();
+            Snapshots::save(&dir, &dir.join("work"), &[image]).unwrap();
+        }
+        let first = || first_choice(&dir).unwrap().unwrap();
+        assert_eq!(clock(&first()).as_deref(), Some("clocks 2"));
+        assert!(!change_clocks(&dir, &first()).unwrap() && !again(&dir));
+        for (number, clocks) in [(1, "clocks 1"), (2, "clocks 2")] {
+            assert!(go_back(&dir, number).unwrap());
+            assert!(change_clocks(&dir, &first()).unwrap() && again(&dir));
+            assert_eq!(clock(&dir).as_deref(), Some(clocks));
+            begin_attempt(&dir).unwrap();
+            assert!(!change_clocks(&dir, &first()).unwrap() && !again(&dir));
+        }
+        // One without a record keeps the clocks that the job has. Before a
+        // restore, the last one takes them over.
+        fs::remove_file(first().join(crate::clock::RECORD)).unwrap();
+        assert!(!change_clocks(&dir, &first()).unwrap());
+        rollback::settle(&dir).unwrap();
+        assert_eq!(clock(&first()).as_deref(), Some("clocks 2"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn going_back_to_a_pair_takes_its_files_along() {
+        let dir = std::env::temp_dir().join(format!("compute-pair-back-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("work")).unwrap();
+        fs::write(dir.join("paired"), "").unwrap();
+        let save = |n: u32| {
+            let image = dir.join(format!("generation-{n}/ckpt_python3_1.dmtcp"));
+            fs::create_dir_all(image.parent().unwrap()).unwrap();
+            fs::remove_file(&image).ok();
+            gzipped(&image, &n.to_string());
+            fs::write(dir.join("work/out"), n.to_string()).unwrap();
+            Snapshots::save(&dir, &dir.join("work"), &[image]).unwrap();
+        };
+        let snapshots = Snapshots::open(&dir, dir.join("work")).unwrap();
+        let restored = |rejected: Option<&str>| {
+            fs::write(dir.join("work/out"), "later").unwrap();
+            snapshots.restore(rejected).unwrap();
+            fs::read_to_string(dir.join("work/out")).unwrap()
+        };
+        assert!(!go_back(&dir, 1).unwrap());
+        for n in [1, 2, 3] {
+            save(n);
+        }
+        assert_eq!(numbers(&dir), (vec![2, 3], vec![]));
+        assert!(!go_back(&dir, 1).unwrap());
+        for _ in 0..2 {
+            assert!(go_back(&dir, 2).unwrap());
+            assert_eq!(numbers(&dir), (vec![2], vec![3]));
+            assert_eq!(restored(None), "2");
+        }
+        // And on again, also from where a crash left the move half done.
+        assert!(go_back(&dir, 3).unwrap());
+        assert_eq!(numbers(&dir), (vec![2, 3], vec![]));
+        assert_eq!(restored(None), "3");
+        let current = fs::read_link(dir.join("current")).unwrap();
+        let free = free_slot(&current);
+        fs::rename(dir.join(PREVIOUS), dir.join(free)).unwrap();
+        crate::queue::repoint(&dir, "current", Path::new(free)).unwrap();
+        assert!(go_back(&dir, 2).unwrap());
+        assert_eq!(numbers(&dir), (vec![2], vec![3]));
+        assert_eq!(restored(None), "2");
+        // A chosen pair that cannot be restored makes way for the newer one.
+        expect_reports(&dir).unwrap();
+        judge(&dir, &[dir.join("current/ckpt_python3_1.dmtcp")]).unwrap();
+        let name = take_rejected(&dir).unwrap();
+        assert!(name.is_some());
+        assert_eq!(restored(name.as_deref()), "3");
+        assert_eq!(numbers(&dir), (vec![3], vec![]));
+        // The next pair supersedes one that was set aside.
+        save(4);
+        assert!(go_back(&dir, 3).unwrap());
+        assert_eq!(numbers(&dir), (vec![3], vec![4]));
+        save(4);
+        // DMTCP uses the generation again, but its number is new.
+        assert_eq!(numbers(&dir), (vec![3, 5], vec![]));
+        assert_eq!(restored(None), "4");
+        // Pairs from before they had numbers get them on the way.
+        for slot in ["current", PREVIOUS] {
+            fs::remove_file(dir.join(slot).join(NUMBER)).unwrap();
+        }
+        fs::remove_file(dir.join("highest")).unwrap();
+        assert_eq!(numbers(&dir), (vec![1, 2], vec![]));
+        assert!(go_back(&dir, 1).unwrap());
+        assert_eq!(numbers(&dir), (vec![1], vec![2]));
+        assert_eq!(restored(None), "3");
         drop(snapshots);
         fs::remove_dir_all(dir).unwrap();
     }

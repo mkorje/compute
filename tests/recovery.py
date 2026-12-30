@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 import gzip
+import json
 import os
 from pathlib import Path
 import resource
@@ -337,6 +338,160 @@ def test_hung_reconnection(executable, root):
     assert (job / "work/numbers").read_text().splitlines()[-1] == "49", log()
 
 
+def test_chosen_checkpoint(executable, root):
+    """A job goes back to the checkpoint that the user chose, and returns to
+    the newer one if it cannot."""
+    for damaged in (False, True):
+        queue = root / str(damaged)
+        queue.mkdir()
+        job = checkpoint_twice(executable, queue)
+        task, log = job / "compute/jobs/task", (job / "log").read_text
+        older, newer = sorted(
+            int(path.name.removeprefix("generation-")) for path in task.glob("generation-*")
+        )
+        if damaged:
+            (image,) = (task / f"generation-{older}").glob("*.dmtcp")
+            image.write_bytes(image.read_bytes()[:-100])
+        choose = [executable, "worker", "restore", job.name]
+        assert "SIZE" in subprocess.check_output(choose, text=True)
+        subprocess.run([*choose, str(older)], check=True)
+        # The newer checkpoint needs this file, and the older one does not.
+        held = Path(tempfile.gettempdir()) / f"compute-held-{job.name}"
+        if damaged:
+            held.touch()
+        try:
+            subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+        finally:
+            held.unlink(missing_ok=True)
+        assert (job / "result").read_text() == "completed", log()
+        assert f"going back to checkpoint {older}, as requested" in log(), log()
+        assert "could not be restored" not in log(), log()
+        returned = f"the job returns to checkpoint {newer} instead"
+        assert log().count(returned) == int(damaged), log()
+        # Without another checkpoint, the newer one is still there.
+        kept = task / (f"generation-{newer}" if damaged else f"aside-{newer}")
+        assert kept.is_dir() and not (job / "restore_from").exists(), log()
+        assert (job / "work/numbers").read_text().splitlines()[-1] == "49", log()
+
+
+TICKING = """
+import os, time
+for i in range(80):
+    with open(os.path.join(os.environ["HOME"], "ticks"), "a") as output:
+        print(i, time.monotonic(), file=output)
+    time.sleep(0.2)
+"""
+
+
+def test_choice_while_running(executable, root):
+    """A running job goes on if the chosen checkpoint is damaged, and else
+    goes back to it with the clocks that it had then."""
+    for paired in (True, False):
+        queue = root / str(paired)
+        (queue / "pending").mkdir(parents=True)
+        os.environ.update(COMPUTE_QUEUE_DIR=str(queue), COMPUTE_CAPACITY="")
+        os.environ.pop("COMPUTE_SNAPSHOT_WORK", None)
+        if paired:
+            os.environ["COMPUTE_SNAPSHOT_WORK"] = "1"
+        worker = lambda *args: subprocess.check_output([executable, "worker", *args], text=True)
+        job_id = worker("submit", "--", sys.executable, "-c", TICKING).strip()
+        job = queue / job_id
+        task, log = job / "compute/jobs/task", lambda: (job / "log").read_text()
+        kept = lambda: json.loads(worker("inspect", job_id, "--json"))["checkpoints"]
+        ticks = lambda: [line.split() for line in (job / "home/ticks").read_text().splitlines()]
+
+        def save(count):
+            worker("checkpoint", job_id)
+            wait("a checkpoint", lambda: log().count("manual checkpoint complete") == count)
+
+        runtime = queue / "runtime"
+        runtime.mkdir()
+        env = dict(os.environ, COMPUTE_RUNTIME=str(runtime))
+        drain = subprocess.Popen([executable, "queue-drain"], env=env, start_new_session=True)
+        try:
+            wait("the job", lambda: (job / "home/ticks").exists())
+            save(1)
+            # The job's only checkpoint is damaged, and the job must not end.
+            (only,) = kept()
+            (image,) = (task / "current" if paired else task / "generation-1").glob("*.dmtcp")
+            whole, times = image.read_bytes(), image.stat()
+            image.write_bytes(whole[:-100])
+            os.utime(image, ns=(times.st_atime_ns, times.st_mtime_ns))
+            worker("restore", job_id, str(only["number"]))
+            wait("the refusal", lambda: "did not pass its check, so the job goes on" in log())
+            assert "stopped" not in log() and not (job / "restore").exists(), log()
+            image.write_bytes(whole)
+            os.utime(image, ns=(times.st_atime_ns, times.st_mtime_ns))
+            time.sleep(4)
+            save(2)
+            older, newer = (c["number"] for c in kept())
+            # As on a full disk, the drain cannot hand the request over.
+            (job / "restore_from").mkdir()
+            worker("restore", job_id, str(older))
+            wait("the second refusal", lambda: "cannot be handed over" in log())
+            assert "stopped" not in log() and not (job / "restore").exists(), log()
+            (job / "restore_from").rmdir()
+            worker("restore", job_id, str(older))
+            back = lambda: [
+                (float(before[1]), float(after[1]))
+                for before, after in zip(ticks(), ticks()[1:])
+                if int(after[0]) <= int(before[0])
+            ]
+            wait("the job to go back", back)
+            # Its clock is seconds behind where it was, not ahead of it.
+            ((before, after),) = back()
+            assert after < before - 2, (before, after)
+            wait("the restore", lambda: not (task / "restoring").exists())
+            save(3)
+            numbers = [c["number"] for c in kept()]
+            assert numbers == [older, newer + 1], numbers
+        finally:
+            os.killpg(drain.pid, signal.SIGKILL)
+            drain.wait()
+    os.environ.pop("COMPUTE_SNAPSHOT_WORK", None)
+
+
+def test_damaged_newest(executable, root):
+    """A job whose newest checkpoint is damaged keeps the files that it wrote
+    since, though its restore starts over with the older one's clocks."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_CAPACITY="", COMPUTE_SNAPSHOT_WORK="1")
+    (root / "pending").mkdir()
+    submit = [executable, "worker", "submit", "--", sys.executable, "-c", TICKING]
+    job = root / subprocess.check_output(submit, text=True).strip()
+    task, log = job / "compute/jobs/task", (job / "log").read_text
+    drains = []
+
+    def drain(name):
+        runtime = root / name
+        runtime.mkdir()
+        env = dict(os.environ, COMPUTE_RUNTIME=str(runtime))
+        drains.append(subprocess.Popen([executable, "queue-drain"], env=env, start_new_session=True))
+
+    try:
+        drain("first")
+        wait("the job", lambda: (job / "home/ticks").exists())
+        for count in (1, 2):
+            subprocess.run([executable, "worker", "checkpoint", job.name], check=True)
+            wait("a checkpoint", lambda: log().count("manual checkpoint complete") == count)
+        os.killpg(drains[0].pid, signal.SIGKILL)
+        drains[0].wait()
+        (image,) = (task / "current").glob("*.dmtcp")
+        image.write_bytes(image.read_bytes()[:-100])
+        (job / "work/unsaved").touch()
+        drain("second")
+        wait("the restore", lambda: "so the job resumes from the one before it" in log()
+             and (task / "interrupted").exists() and not (task / "restoring").exists())
+        assert (task / "clock").read_text() == (task / "current/clock").read_text(), log()
+        assert (task / "interrupted/unsaved").exists(), log()
+        assert not (job / "work/unsaved").exists(), log()
+    finally:
+        for process in drains:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        os.environ.pop("COMPUTE_SNAPSHOT_WORK", None)
+
+
 def test_unreported_restore(executable, root):
     """A job that runs again but could not say so is left alone."""
     job = checkpoint_twice(executable, root)
@@ -497,6 +652,9 @@ TESTS = [
     test_unrestorable_checkpoint,
     test_hung_restore,
     test_hung_reconnection,
+    test_chosen_checkpoint,
+    test_choice_while_running,
+    test_damaged_newest,
     test_unreported_restore,
     test_lost_child_image,
     test_memory_eviction,

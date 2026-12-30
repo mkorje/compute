@@ -200,6 +200,25 @@ Undo compute pause, or end a drain. Pauses by a worker's resource monitor
 are separate and end by themselves.",
     },
     Page {
+        name: "restore",
+        group: Group::Jobs,
+        summary: "List a job's checkpoints, or go back to one",
+        usage: "compute restore ID [CHECKPOINT]",
+        details: "\
+Without CHECKPOINT, list the checkpoints that the job could be restored from,
+each with its number, when it was taken and its size. The worker keeps the
+newest and the one before it.
+
+With the number of one, check it, then end the job as it runs now and resume
+it from there, with the files that belong to it. If it is damaged, the job
+goes on. What the job did since then is lost, apart from its log. No new
+checkpoint is taken first. A paused job goes back once its pause ends. The
+job's log tells how it went.
+
+Newer checkpoints stay until the job takes its next, so this command can
+also undo going back. A finished job cannot be restored.",
+    },
+    Page {
         name: "cancel",
         group: Group::Jobs,
         summary: "Stop a job and record it as cancelled",

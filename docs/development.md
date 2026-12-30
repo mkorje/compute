@@ -54,6 +54,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/queue.rs`, `src/supervise.rs`, `src/jobs.rs` | The worker's queue, its processes, job records and controls |
 | `src/resources.rs`, `src/storage.rs`, `src/reclaim.rs`, `src/btrfs.rs` | Admission, disk budgets, cleanup and job trees |
 | `src/snapshot.rs`, `src/hook.c`, `src/shutdown.rs` | DMTCP checkpoints, their paired files and planned stops |
+| `src/rollback.rs` | Going back to a checkpoint that the user chose |
 | `src/criu.rs`, `src/cuda.c` | CRIU checkpoints and CUDA state |
 | `src/clock.rs`, `src/compat.rs`, `src/stall.rs` | A restored job's clocks, what changed on its host, and restores that hang |
 | `src/bin/compute-keeper.rs`, `src/keeper.rs`, `src/caps.rs` | The CRIU helper that holds capabilities |
@@ -91,13 +92,13 @@ monitor holds them.
 - `tests/nix.py` runs a checkpointed job in each of the three Nix modes,
   building the project in `tests/nix-project.nix`.
 - `tests/recovery.py` needs a short, reflink-capable path outside `/tmp`
-  and unprivileged user namespaces. In isolated queues, it interrupts
-  jobs repeatedly, restores one after a simulated reboot with its clocks
+  and unprivileged user namespaces. In isolated queues, it interrupts jobs
+  repeatedly, restores one after a simulated reboot with its clocks
   continued, and checks a job with a child process, a failed image, a
   child's lost image, a job without paired files, a checkpoint that cannot
-  be restored, restores that hang while loading an image and after it, a
-  restored job that cannot report itself and a memory hold that
-  checkpoints only the chosen job.
+  be restored, going back to a chosen one, restores that hang while loading
+  an image and after it, a restored job that cannot report itself and a
+  memory hold that checkpoints only the chosen job.
   `--only test_clocks` runs just that part. `nix develop` turns off
   address randomization, which crashes programs that a DMTCP job runs, so
   the test turns it back on. Given an earlier build as a second argument,
@@ -112,8 +113,8 @@ NixOS virtual machines with KVM. Run one alone with
 
 | Check | Covers |
 |---|---|
-| `vm` | A queue on Btrfs: path activation, planned stops, failed snapshots and checkpoints, crashes, reboots, disk quotas, multi-process jobs, memory measurements, the job sandbox, restore tests, restores that fail or hang and falling back to an older checkpoint |
-| `criu` | CRIU jobs without a GPU, with Yama's `ptrace_scope` at 1: capabilities, stops, crashes, reboots, pause, cancel, tampered images and records, and falling back to an older checkpoint when a restore fails or hangs |
+| `vm` | A queue on Btrfs: path activation, planned stops, failed snapshots and checkpoints, crashes, reboots, disk quotas, multi-process jobs, memory measurements, the job sandbox, restore tests, restores that fail or hang, falling back to an older checkpoint and going back to a chosen one |
+| `criu` | CRIU jobs without a GPU, with Yama's `ptrace_scope` at 1: capabilities, stops, crashes, reboots, pause, cancel, tampered images and records, falling back to an older checkpoint when a restore fails or hangs, and going back to a chosen one |
 | `gpu` | The GPU queue with real CRIU and a test double for the CUDA driver, including automatic parking and recovery after a fresh boot |
 | `ssh` | A client and two workers, one of them also the scheduler, over real OpenSSH and rsync: staging, shared and offered inputs, results fetched from the local worker, unchanged inputs in results and the space they save, snapshots, arrays, dependencies, placement, draining, lost connections, a full disk, events, key restrictions and a signed Nix package |
 | `power` | Returning a worker that compute woke to power-off or suspension, with a job, a login, an inhibitor, a desktop session's hints and an RTC alarm |

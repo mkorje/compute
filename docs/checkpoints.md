@@ -70,6 +70,38 @@ differs, such as a kernel updated since, or CPU features the job may have
 used that this CPU lacks. Such a restore may still work, so compute tries
 it.
 
+## Going back to an older checkpoint
+
+```sh
+compute restore "$id"      # list the job's checkpoints
+compute restore "$id" 4    # go back to checkpoint 4
+```
+
+Without a number, this lists the checkpoints that the worker keeps for an
+unfinished job, usually the newest and the one before, with their age and
+size. `compute inspect ID --json` has the same under `checkpoints`.
+
+With a number, the worker first checks that checkpoint while the job runs
+on. It then ends the job and restores it from there, with its paired files,
+for example because the job went wrong after it. Everything since then is
+lost, except the log and files elsewhere, as with any restore. The worker
+takes no fresh checkpoint first, since that would replace the oldest one.
+`compute pause` does take one, so go back from a running job without
+pausing it, or the oldest checkpoint is gone. If the chosen checkpoint is
+damaged, or the job replaces it meanwhile, the job goes on, and its log
+says so. A job that is already paused goes back once its pause ends.
+
+Checkpoints newer than the chosen one stay until the job takes its next, so
+`compute restore` can also return to them. If the chosen one cannot be
+restored after all, the job returns to a newer one by itself. A number
+always means the same checkpoint, so the job's next one gets a new number.
+
+Running time still counts towards `--time-limit` from where it was. A
+finished job cannot go back, since its result is final and other jobs may
+have started from it. A worker or scheduler from before `compute restore`
+refuses the command and changes nothing. So does a worker that was upgraded
+while the job ran, until its queue service restarts.
+
 ## Restoring the working tree
 
 With `worker.snapshotWork`, on by default, each checkpoint is paired with

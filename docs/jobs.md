@@ -161,6 +161,7 @@ JSON also has:
 | `start_error` | Why compute last failed to start the job, or null |
 | `progress` | The last line the job reported, or null |
 | `preflight` | Whether a restore from the job's checkpoint has worked: `pending`, `testing`, `passed` or `failed`, why it could not be tested, `off`, or `none` without checkpoints |
+| `checkpoints` | The checkpoints that `compute restore` can go back to, oldest first, each with its `number`, `taken_at`, `bytes`, whether it holds `files`, and whether the job went back past it, as `aside` |
 | `waiting` | For a held job, each worker's unmet condition, with `lasting` set for those that will not change by themselves |
 | `dependencies`, `array_index`, `array_id` | See [arrays and dependencies](#arrays) |
 
@@ -217,6 +218,7 @@ compute resume "$id"
 compute priority "$id" high
 compute cancel "$id"
 compute retry "$id"
+compute restore "$id"
 compute clean "$id"
 compute clean --older-than 30d
 ```
@@ -224,6 +226,9 @@ compute clean --older-than 30d
 Controls follow the job to its worker, so a disconnected worker can delay
 them. A manual checkpoint is asynchronous. The job's log records when it
 completes. A job's pause is independent of pauses of its worker.
+
+`compute restore` lists a job's checkpoints, and with the number of one
+goes [back to it](checkpoints.md#going-back-to-an-older-checkpoint).
 
 Priority orders waiting jobs (high, normal, low), oldest first within a
 level. It never stops a running job or raises its CPU priority.

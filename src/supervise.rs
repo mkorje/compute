@@ -52,8 +52,7 @@ fn stat(pid: c_int) -> Option<(u8, c_int)> {
 }
 
 /// Whether PID is a child of this process. Its PID cannot be reused until
-/// this process collects it. Used by compute-keeper.
-#[allow(dead_code)]
+/// this process collects it.
 pub fn is_child(pid: u32) -> bool {
     stat(pid as c_int).is_some_and(|(_, parent)| parent as u32 == std::process::id())
 }
@@ -137,10 +136,10 @@ pub fn signal_all(signal: c_int) -> io::Result<()> {
 }
 
 /// Collect adopted orphans that have exited while the job runs, but never
-/// CHILD, the job's own process, whose status Child::wait still needs.
+/// SPARED, such as the job's own process, whose status Child::wait needs.
 /// DMTCP leaves its image compressor here after every checkpoint, and each
 /// uncollected one holds a PID and counts against the unit's task limit.
-pub fn reap_orphans(child: u32) -> io::Result<()> {
+pub fn reap_orphans(spared: &[u32]) -> io::Result<()> {
     for task in fs::read_dir("/proc/self/task")? {
         let Ok(children) = fs::read_to_string(task?.path().join("children")) else {
             continue;
@@ -149,7 +148,8 @@ pub fn reap_orphans(child: u32) -> io::Result<()> {
             .split_whitespace()
             .filter_map(|p| p.parse::<c_int>().ok())
         {
-            if pid as u32 != child && stat(pid).is_some_and(|(state, _)| state == b'Z') {
+            if !spared.contains(&(pid as u32)) && stat(pid).is_some_and(|(state, _)| state == b'Z')
+            {
                 // SAFETY: a null status pointer is allowed.
                 unsafe { waitpid(pid, std::ptr::null_mut(), WNOHANG) };
             }

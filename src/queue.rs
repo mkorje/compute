@@ -1400,6 +1400,15 @@ fn prepare(
         return Err("the job's home is not a directory".into());
     }
     let state = dir.join("compute/jobs/task");
+    if let Some(number) = crate::rollback::take(dir)? {
+        note(
+            dir,
+            &format!(
+                "ignoring the request for checkpoint {number}, since the job \
+                 has resumed under an older version since"
+            ),
+        );
+    }
     let mut command = if interval == 0 {
         if dir.join("started").exists() {
             return Ok(Err(Outcome::Finished(
@@ -1490,6 +1499,7 @@ fn prepare(
             publish(dir, "started_at", timestamp().as_bytes())?;
         }
         publish(dir, "started", b"")?;
+        crate::rollback::heed(dir)?;
     }
     Ok(Ok(Launch {
         command,
@@ -1550,6 +1560,7 @@ fn watch(
     let delay = Duration::from_secs(interval as u64);
     let mut due = Instant::now() + delay;
     let mut mirrored = None;
+    let mut requests = Requests::default();
     // Left behind if an earlier drain stopped while choosing or copying.
     let _ = fs::remove_file(dir.join(EVICT));
     let _ = fs::remove_file(dir.join(FROZEN));
@@ -1564,6 +1575,15 @@ fn watch(
             mirror_pause(root, &mut mirrored)?;
         }
         if let Some(status) = child.try_wait()? {
+            // The supervisor settled on a checkpoint with other clocks, and
+            // put those in place.
+            if checkpointed
+                && !status.success()
+                && crate::snapshot::again(&dir.join("compute/jobs/task"))
+            {
+                supervise::kill_all(child)?;
+                return Ok(Outcome::Paused);
+            }
             // The supervisor found that the job never ran again. Each
             // attempt drops the checkpoint before it, so they come to an end.
             if checkpointed
@@ -1574,8 +1594,8 @@ fn watch(
                 supervise::kill_all(child)?;
                 note(
                     dir,
-                    "the job's newest checkpoint could not be restored, \
-                     trying the one before it",
+                    "the job's last checkpoint could not be restored, \
+                     trying another",
                 );
                 return Ok(Outcome::Paused);
             }
@@ -1621,7 +1641,8 @@ fn watch(
         }
         if Instant::now() >= probe {
             probe = Instant::now() + Duration::from_secs(1);
-            supervise::reap_orphans(child.id())?;
+            let spared = requests.check.as_ref().map(|check| check.process.id());
+            supervise::reap_orphans(&[child.id(), spared.unwrap_or(0)])?;
             if let Some(shortfall) = crate::pressure::shortfall()
                 && let Err(err) = choose_victims(root, shortfall)
             {
@@ -1641,7 +1662,15 @@ fn watch(
             }
         }
         if checkpointed
+            && !crate::shutdown::stopping()
+            && let Some(outcome) = heed(dir, child, &mut requests)?
+        {
+            return Ok(outcome);
+        }
+        // A checkpoint taken now could replace the one to go back to.
+        if checkpointed
             && !criu
+            && requests.check.is_none()
             && Instant::now() >= due
             && let Some(runtime) = crate::shutdown::runtime()
         {
@@ -1759,6 +1788,130 @@ fn cancel_running(dir: &Path, child: &mut Child) -> Result<Outcome> {
     }
     note(dir, "cancelled");
     Ok(Outcome::Finished("cancelled".into()))
+}
+
+/// A check of the checkpoint that the user chose, while the job runs on.
+struct Check {
+    request: crate::rollback::Request,
+    process: Child,
+}
+
+impl Check {
+    /// Read the images in a process of their own, confined like the job's
+    /// supervisor, since the job can change what they and their checksums
+    /// name.
+    fn start(dir: &Path, request: crate::rollback::Request) -> Result<Self> {
+        let mut command = Command::new("nice");
+        command
+            .args(["-n", "19"])
+            .arg(env::current_exe()?)
+            .args(["queue-task", "verify", "task"])
+            .arg(request.number.to_string())
+            .env("XDG_STATE_HOME", dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(open_job_file(
+                &dir.join("log"),
+                OpenOptions::new().create(true).append(true),
+            )?);
+        let sandbox = confine(dir, Confined::Supervisor)?;
+        // SAFETY: enter only makes system calls.
+        unsafe { command.pre_exec(move || sandbox.enter()) };
+        let process = command.spawn()?;
+        Ok(Self { request, process })
+    }
+}
+
+/// How the drain follows the requests to go back to a checkpoint.
+#[derive(Default)]
+struct Requests {
+    check: Option<Check>,
+    /// One that was refused, but that a full disk may have kept from being
+    /// removed.
+    refused: Option<crate::rollback::Request>,
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        // Killing the job can have ended and collected it already.
+        if supervise::is_child(self.process.id()) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+}
+
+// Go back to the checkpoint that the user chose, if any. The job runs on
+// until that one proves intact, and for good if it does not or if the job
+// has replaced it.
+fn heed(dir: &Path, child: &mut Child, requests: &mut Requests) -> Result<Option<Outcome>> {
+    let Requests { check, refused } = requests;
+    let Some(request) = crate::rollback::pending(dir) else {
+        (*check, *refused) = (None, None);
+        return Ok(None);
+    };
+    if refused.as_ref() == Some(&request) {
+        return Ok(None);
+    }
+    let number = request.number;
+    let mut refuse = |why: &str| {
+        crate::rollback::forget(dir);
+        *refused = crate::rollback::pending(dir);
+        note(
+            dir,
+            &format!("checkpoint {number} {why}, so the job goes on"),
+        );
+    };
+    let task = dir.join("compute/jobs/task");
+    let Some(checking) = check.as_mut().filter(|check| check.request == request) else {
+        *check = None;
+        if request.find(&task).is_none() {
+            refuse("is no longer kept");
+            return Ok(None);
+        }
+        match Check::start(dir, request.clone()) {
+            Ok(started) => *check = Some(started),
+            Err(err) => refuse(&format!("cannot be checked ({err})")),
+        }
+        return Ok(None);
+    };
+    let intact = match checking.process.try_wait() {
+        Ok(None) => return Ok(None),
+        Ok(Some(status)) => status.success(),
+        Err(_) => false,
+    };
+    *check = None;
+    if !intact {
+        refuse("did not pass its check");
+        return Ok(None);
+    }
+    // The supervisor could otherwise replace it from now on.
+    supervise::signal_all(supervise::SIGSTOP)?;
+    let ready = match request.find(&task) {
+        None => Err("is no longer kept".into()),
+        // Without this, the next attempt would resume from the newest, as
+        // on a full disk, and lose the job's progress for nothing.
+        Some(_) => crate::rollback::hand_over(dir)
+            .map_err(|err| format!("cannot be handed over to a restore ({err})")),
+    };
+    if let Err(why) = ready {
+        refuse(&why);
+        supervise::signal_all(supervise::SIGCONT)?;
+        return Ok(None);
+    }
+    let status = supervise::kill_all(child)?;
+    // The job may have ended on its own before the signal arrived, which
+    // the watch loop handles.
+    if status.signal() != Some(supervise::SIGKILL) {
+        crate::rollback::forget(dir);
+        return Ok(None);
+    }
+    // What a stopped CRIU supervisor said about the GPU no longer holds.
+    for name in [GPU_HELD, GPU_WAIT] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    note(dir, &format!("stopped to go back to checkpoint {number}"));
+    Ok(Some(Outcome::Paused))
 }
 
 // Checkpoint and stop a job to free its memory, or else suspend it in place.
@@ -2403,6 +2556,7 @@ fn settle(root: &Path, id: &str, result: &str) -> Result<()> {
             ] {
                 let _ = fs::remove_file(dir.join(name));
             }
+            crate::rollback::forget(&dir);
             note(
                 &dir,
                 &format!("{result}, retrying in the existing working directory"),

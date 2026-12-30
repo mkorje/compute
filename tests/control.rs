@@ -356,6 +356,69 @@ fn inspect_says_whether_a_job_will_test_a_restore() {
 }
 
 #[test]
+fn only_an_unfinished_job_goes_back_to_a_checkpoint_it_has() {
+    let q = Queue::new("restore");
+    let refused = |args: &[&str], why: &str| {
+        let output = q.compute(args).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && error.contains(why), "{error}");
+    };
+    let (plain, _) = q.submit(&["--no-checkpoint", "--", "true"]);
+    refused(&["restore", &plain], "runs without checkpoints");
+    let (id, dir) = q.submit(&["--", "true"]);
+    refused(&["restore", &id], "no checkpoint yet");
+    for n in ["4", "5"] {
+        let generation = dir
+            .join("compute/jobs/task")
+            .join(format!("generation-{n}"));
+        fs::create_dir_all(&generation).unwrap();
+        fs::write(generation.join("ckpt_true_1.dmtcp"), "image").unwrap();
+    }
+    fs::write(dir.join("started"), "").unwrap();
+    let stdout = |args: &[&str]| String::from_utf8(q.run(args).stdout).unwrap();
+    let list = stdout(&["restore", &id]);
+    let numbers: Vec<_> = list.lines().map(|line| line.split(' ').next()).collect();
+    assert_eq!(
+        numbers,
+        [Some("CHECKPOINT"), Some("4"), Some("5")],
+        "{list}"
+    );
+    assert!(!dir.join("restore").exists());
+    let info = stdout(&["inspect", &id, "--json"]);
+    for part in [
+        r#""checkpoints":[{"number":4,"taken_at":"#,
+        r#""bytes":5,"files":false,"aside":false}]"#,
+    ] {
+        assert!(info.contains(part), "{info}");
+    }
+    refused(
+        &["restore", &id, "3"],
+        "no checkpoint 3, the job has 4 and 5",
+    );
+    refused(&["restore", &id, "last"], "usage: compute restore ID");
+    assert!(!dir.join("restore").exists());
+    // While a drain runs the job, it must be one that heeds the request.
+    let running = fs::File::open(&dir).unwrap();
+    running.lock().unwrap();
+    refused(&["restore", &id, "4"], "under an older version of compute");
+    assert!(!dir.join("restore").exists());
+    fs::write(dir.join("heeds_restore"), "").unwrap();
+    assert!(stdout(&["restore", &id, "5"]).contains("if it is intact"));
+    drop(running);
+    // A paused job keeps the request until it resumes.
+    q.run(&["pause", &id]);
+    let told = stdout(&["restore", &id, "4"]);
+    assert!(
+        told.contains("once the job's pause ends") && told.contains("stays as it is"),
+        "{told}"
+    );
+    assert!(read(&dir.join("restore")).starts_with("4 "));
+    assert!(stdout(&["restore", &id]).contains("chosen for the next restore"));
+    q.run(&["cancel", &id]);
+    refused(&["restore", &id, "4"], "job already finished");
+}
+
+#[test]
 fn help_lists_every_command_and_a_bad_call_shows_its_usage() {
     let compute = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_compute"))

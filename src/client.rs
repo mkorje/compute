@@ -96,6 +96,7 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         ("clean", _, None) => queued,
         ("priority", _, Some("high" | "normal" | "low")) => queued,
         ("inspect", _, None | Some("--json")) => queued,
+        ("restore", _, number) => queued && number.is_none_or(|n| n.parse::<u64>().is_ok()),
         ("ready" | "follow" | "checkpoint" | "retry" | "logs" | "cancel", _, None) => queued,
         ("snapshot", _, None | Some("--remove")) => queued,
         // A client names its own host, and the scheduler asks that worker.

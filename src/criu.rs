@@ -258,7 +258,8 @@ pub fn resume(dir: &Path) -> Result<ExitStatus> {
         // CRIU kills what it restored if it fails, so the job never ran.
         if !shutdown::stopping()
             && let Ok(newest) = current(dir)
-            && previous(&dir.join("images"), newest)?.is_some()
+            && (previous(&dir.join("images"), newest)?.is_some()
+                || !crate::rollback::aside(dir)?.is_empty())
         {
             crate::snapshot::reject(dir, &newest.to_string())?;
         }
@@ -656,7 +657,7 @@ fn record_checksums(generation: &Path) -> Result<()> {
 
 /// Check the images in GENERATION against their checksums. Generations from
 /// before checksums pass unchecked.
-fn verify(generation: &Path) -> std::result::Result<(), String> {
+pub fn verify(generation: &Path) -> std::result::Result<(), String> {
     let manifest = match queue::read_job_file(&generation.join(MANIFEST)) {
         Ok(manifest) => manifest,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -693,8 +694,8 @@ fn verify(generation: &Path) -> std::result::Result<(), String> {
 }
 
 /// Before a restore, make sure that `current` names intact images that the
-/// last restore did not REJECT, falling back to the generation before it if
-/// not.
+/// last restore did not REJECT, falling back to the generation before it, or
+/// to one that the job went back past, if not.
 pub fn choose(dir: &Path, rejected: Option<&str>) -> Result<()> {
     let images = dir.join("images");
     // Jobs dumped before generations keep a single image in place.
@@ -702,6 +703,15 @@ pub fn choose(dir: &Path, rejected: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let newest = current(dir)?;
+    // A crash can leave a newer one that `current` does not name yet: one
+    // that was just saved, or one that the job was returning to. Without an
+    // older one, keep it to fall back on.
+    if previous(&images, newest)?.is_none() {
+        for number in generations(&images)?.into_iter().filter(|&n| n > newest) {
+            let generation = images.join(number.to_string());
+            crate::rollback::set_aside(dir, number, &generation)?;
+        }
+    }
     let why = if rejected == Some(newest.to_string().as_str()) {
         "could not be restored".into()
     } else {
@@ -710,16 +720,23 @@ pub fn choose(dir: &Path, rejected: Option<&str>) -> Result<()> {
             Err(why) => format!("is damaged ({why})"),
         }
     };
-    let Some(previous) =
-        previous(&images, newest)?.filter(|n| verify(&images.join(n.to_string())).is_ok())
-    else {
+    let mut other =
+        previous(&images, newest)?.filter(|n| verify(&images.join(n.to_string())).is_ok());
+    if other.is_none() {
+        let mut aside = crate::rollback::aside(dir)?.into_iter().rev();
+        if let Some((number, path)) = aside.find(|(_, path)| verify(path).is_ok()) {
+            reinstate(&images, number, &path)?;
+            other = Some(number);
+        }
+    }
+    let Some(other) = other else {
         return Err(format!("no usable checkpoint (generation {newest} {why})").into());
     };
     eprintln!(
         "compute: checkpoint generation {newest} {why}, \
-         so the job resumes from generation {previous}"
+         so the job resumes from generation {other}"
     );
-    point_to(dir, previous)?;
+    point_to(dir, other)?;
     crate::btrfs::remove(&images.join(newest.to_string()))?;
     Ok(())
 }
@@ -728,6 +745,47 @@ pub fn choose(dir: &Path, rejected: Option<&str>) -> Result<()> {
 fn point_to(dir: &Path, number: u64) -> io::Result<()> {
     let target = Path::new("images").join(number.to_string());
     queue::repoint(dir, "current", &target)
+}
+
+/// Move the checkpoint in ASIDE back among IMAGES as generation NUMBER.
+fn reinstate(images: &Path, number: u64, aside: &Path) -> io::Result<()> {
+    fs::rename(aside, images.join(number.to_string()))?;
+    File::open(images)?.sync_all()
+}
+
+/// The checkpoints that the CRIU job in DIR could be restored from, by
+/// number, not counting those it went back past.
+pub fn kept(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    // Until the first is complete, none is current.
+    current(dir)?;
+    let images = dir.join("images");
+    Ok(generations(&images)?
+        .into_iter()
+        .map(|number| (number, images.join(number.to_string())))
+        .collect())
+}
+
+/// Make checkpoint NUMBER of the stopped CRIU job in DIR its last one, and
+/// set newer ones aside. Returns false if there is no such checkpoint.
+/// Repeating this after an interruption completes it.
+pub fn go_back(dir: &Path, number: u64) -> io::Result<bool> {
+    let images = dir.join("images");
+    let newest = current(dir)?;
+    if !generations(&images)?.contains(&number) {
+        match crate::rollback::find_aside(dir, number)? {
+            Some(aside) => reinstate(&images, number, &aside)?,
+            None => return Ok(false),
+        }
+    }
+    if newest != number {
+        point_to(dir, number)?;
+    }
+    for (n, generation) in kept(dir)? {
+        if n > number {
+            crate::rollback::set_aside(dir, n, &generation)?;
+        }
+    }
+    Ok(true)
 }
 
 // The running job can plant links and FIFOs in a new generation, so sync
@@ -814,11 +872,15 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
         eprintln!("compute: cannot record the checkpoint's checksums: {err}");
     }
     sync_generation(&partial)?;
+    let number = crate::rollback::assign(dir, number).unwrap_or_else(|err| {
+        eprintln!("compute: cannot record the checkpoint's number: {err}");
+        number
+    });
     let complete = images.join(number.to_string());
     fs::rename(&partial, &complete)?;
     File::open(&images)?.sync_all()?;
     point_to(dir, number)?;
-    if let Err(err) = retire(dir) {
+    if let Err(err) = retire(dir).and_then(|()| crate::rollback::forget_aside(dir)) {
         eprintln!("compute: could not retire old CRIU checkpoint: {err}");
     }
     Ok(Saved::Yes)
@@ -1126,6 +1188,62 @@ mod tests {
         // Generations from before checksums pass unchecked.
         fs::remove_file(task.join("images/1/manifest")).unwrap();
         choose(&task, None).unwrap();
+        fs::remove_dir_all(task).unwrap();
+    }
+
+    #[test]
+    fn going_back_keeps_the_newer_generation_until_the_next() {
+        let task = env::temp_dir().join(format!("compute-criu-back-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&task);
+        let write = |n: u64| {
+            let generation = task.join("images").join(n.to_string());
+            fs::create_dir_all(&generation).unwrap();
+            fs::write(generation.join("pages-1.img"), format!("pages {n}")).unwrap();
+            record_checksums(&generation).unwrap();
+        };
+        let numbers = || {
+            let (aside, kept): (Vec<_>, Vec<_>) = crate::rollback::kept(&task)
+                .into_iter()
+                .partition(|c| c.aside);
+            let numbers = |list: Vec<crate::rollback::Checkpoint>| {
+                list.iter().map(|c| c.number).collect::<Vec<_>>()
+            };
+            (numbers(kept), numbers(aside))
+        };
+        write(3);
+        write(4);
+        fs::write(task.join("criu"), "").unwrap();
+        assert_eq!(numbers(), (vec![], vec![]));
+        point_to(&task, 4).unwrap();
+        assert!(!go_back(&task, 5).unwrap());
+        for _ in 0..2 {
+            assert!(go_back(&task, 3).unwrap());
+            choose(&task, None).unwrap();
+            retire(&task).unwrap();
+            assert_eq!(current(&task).unwrap(), 3);
+            assert_eq!(numbers(), (vec![3], vec![4]));
+        }
+        assert!(go_back(&task, 4).unwrap());
+        assert_eq!(current(&task).unwrap(), 4);
+        assert_eq!(numbers(), (vec![3, 4], vec![]));
+        // A crash after the pointer moved leaves the rest to a repetition.
+        point_to(&task, 3).unwrap();
+        assert!(go_back(&task, 3).unwrap());
+        assert_eq!(numbers(), (vec![3], vec![4]));
+        // If the chosen one cannot be restored, the job returns to the newer.
+        choose(&task, Some("3")).unwrap();
+        assert_eq!(current(&task).unwrap(), 4);
+        assert_eq!(numbers(), (vec![4], vec![]));
+        // As after a crash that left it back among the images, but not yet
+        // current: the chosen one still fails, and only then makes way.
+        write(3);
+        point_to(&task, 3).unwrap();
+        for rejected in [None, Some("3")] {
+            choose(&task, rejected).unwrap();
+            retire(&task).unwrap();
+        }
+        assert_eq!(current(&task).unwrap(), 4);
+        assert!(choose(&task, Some("4")).is_err());
         fs::remove_dir_all(task).unwrap();
     }
 

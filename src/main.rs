@@ -20,6 +20,7 @@ mod pressure;
 mod queue;
 mod reclaim;
 mod resources;
+mod rollback;
 mod roots;
 mod scheduler;
 mod select;
@@ -271,14 +272,34 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Whether the restore from CHECKPOINT must start over with the clocks that
+/// it holds. Without them, the job keeps those it has rather than fail.
+fn change_clocks(dir: &std::path::Path, checkpoint: &std::path::Path) -> bool {
+    snapshot::change_clocks(dir, checkpoint).unwrap_or_else(|err| {
+        eprintln!("compute: cannot continue the checkpoint's clocks: {err}");
+        false
+    })
+}
+
 /// The drain's entry point for each job: `queue-task run NAME [--interval
 /// SECONDS] [--criu] -- COMMAND...` or `queue-task resume NAME`. It runs
 /// or restores the job under its checkpoint engine and supervises it.
+/// `queue-task verify NAME NUMBER` only checks one of its checkpoints.
 fn queue_task(
     mut args: impl ExactSizeIterator<Item = OsString>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let action = word(&mut args)?;
     let dir = job_dir(&word(&mut args)?)?;
+    if action == "verify" {
+        let number = word(&mut args)?.parse()?;
+        return Ok(match rollback::verify(&dir, number) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("compute: checkpoint {number} {why}");
+                ExitCode::FAILURE
+            }
+        });
+    }
     // The drain runs every job inside its sandbox, from the job's directory.
     let root = dir
         .ancestors()
@@ -377,6 +398,11 @@ fn queue_task(
                 return Err("job already completed".into());
             }
             agree(dir.join("criu").exists())?;
+            snapshot::begin_attempt(&dir)?;
+            if let Err(err) = rollback::settle(&dir) {
+                eprintln!("compute: cannot complete the records of the checkpoints: {err}");
+            }
+            rollback::apply(&root, &dir);
             let rejected = snapshot::take_rejected(&dir)?;
             let rejected = rejected.as_deref();
             if dir.join("criu").exists() {
@@ -391,6 +417,12 @@ fn queue_task(
                 }
                 criu_job = Some(None);
             } else {
+                // Before checking the images, which can take long.
+                if let Some(first) = snapshot::first_choice(&dir)?
+                    && change_clocks(&dir, &first)
+                {
+                    return Ok(ExitCode::FAILURE);
+                }
                 // Checking a large image can take a while, and the drain
                 // must not take that for the job.
                 snapshot::await_reports(&dir)?;
@@ -412,19 +444,25 @@ fn queue_task(
                 }
                 let images = if paired {
                     let manager = open_snapshots()?;
-                    let images = manager.restore(rejected)?;
+                    let images = manager.choose(rejected)?;
                     snapshots = Some(manager);
                     images
                 } else {
                     snapshot::restore_point(&dir, rejected)?
                 };
-                if let Some(checkpoint) = images[0].parent() {
-                    compat::compare(checkpoint);
-                }
                 // Discard what other checkpoints and a failed dump left, so
                 // that the drain cannot mistake a later failure of the job
-                // itself for another.
+                // itself for another, and another attempt starts from here.
                 snapshot::tidy(&dir, &images[0])?;
+                if let Some(checkpoint) = images[0].parent() {
+                    if change_clocks(&dir, checkpoint) {
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    compat::compare(checkpoint);
+                }
+                if paired {
+                    snapshot::restore_work(&dir, &root.join("work"))?;
+                }
                 use std::os::unix::ffi::OsStringExt;
                 let cwd = OsString::from_vec(queue::read_job_file(&dir.join("cwd"))?);
                 // The restored job takes this working directory, and the

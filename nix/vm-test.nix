@@ -548,7 +548,7 @@ pkgs.testers.runNixOSTest {
         worker.wait_until_succeeds(f"test -d {ktask}/previous", timeout=60)
         as_tester(f"compute worker pause {kept}")
         worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {queue}/{kept}/log", timeout=90)
-        worker.succeed(f"${python} ${damage} {ktask}/current/*.dmtcp")
+        worker.succeed(f"${python} ${damage} {ktask}/current/*.dmtcp", f"touch {queue}/{kept}/work/unsaved")
         # Each pair records its host, and a restore says what changed since.
         worker.succeed(f"grep -qx \"kernel $(uname -r)\" {ktask}/current/host")
         worker.succeed(f"sed -i 's/^kernel .*/kernel 0.0.0/' {ktask}/previous/host")
@@ -556,10 +556,60 @@ pkgs.testers.runNixOSTest {
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{kept}/result", timeout=120)
         report = worker.succeed(f"cat {queue}/{kept}/log")
         t.assertIn("so the job resumes from the one before it", report)
+        worker.succeed(f"test -e {ktask}/interrupted/unsaved")
         t.assertIn(f"written under kernel 0.0.0, and this host has {worker.succeed('uname -r').strip()}", report)
         # The pair before rolls the job's files back with it.
         counted = worker.succeed(f"cat {queue}/{kept}/work/count").split()
         t.assertEqual(counted, [str(i) for i in range(40)])
+
+    with subtest("a running job goes back to the pair that the user chose, and on again"):
+        chosen = as_tester("compute worker submit -- ${python} ${counter}").strip()
+        cjob = f"{queue}/{chosen}"
+        ctask = f"{cjob}/compute/jobs/task"
+
+        def checkpoints():
+            return json.loads(as_tester(f"compute worker inspect {chosen} --json"))["checkpoints"]
+
+        worker.wait_until_succeeds(f"test -s {cjob}/work/count", timeout=60)
+        for taken in [1, 2]:
+            as_tester(f"compute worker checkpoint {chosen}")
+            worker.wait_until_succeeds(
+                f"test $(grep -c 'manual checkpoint complete' {cjob}/log) = {taken}", timeout=60
+            )
+            # Only the second pair holds this file.
+            worker.succeed(f"touch {cjob}/work/later")
+        older, newer = [c["number"] for c in checkpoints()]
+        listed = as_tester(f"compute worker restore {chosen}").splitlines()
+        t.assertEqual([line.split()[0] for line in listed], ["CHECKPOINT", str(older), str(newer)])
+        as_tester(f"compute worker restore {chosen} {older}")
+        worker.wait_until_succeeds(f"test -e {ctask}/interrupted/later && test ! -e {cjob}/work/later", timeout=60)
+        report = worker.succeed(f"cat {cjob}/log")
+        t.assertIn(f"stopped to go back to checkpoint {older}", report)
+        # Nothing was saved on the way, which would have displaced the pair.
+        t.assertNotIn("paused after a checkpoint", report)
+        kept = checkpoints()
+        t.assertEqual([(c["number"], c["aside"]) for c in kept], [(older, False), (newer, True)])
+        t.assertTrue(all(c["files"] and c["bytes"] and c["taken_at"] for c in kept), kept)
+        as_tester(f"compute worker restore {chosen} {newer}")
+        worker.wait_until_succeeds(f"test -e {cjob}/work/later", timeout=60)
+        t.assertEqual([(c["number"], c["aside"]) for c in checkpoints()], [(older, False), (newer, False)])
+        # Back once more, this time for good. The next pair replaces the newer.
+        as_tester(f"compute worker restore {chosen} {older}")
+        worker.wait_until_succeeds(
+            f"test $(grep -c 'going back to checkpoint {older}, as requested' {cjob}/log) = 2"
+            f" && test ! -e {ctask}/restoring", timeout=60
+        )
+        as_tester(f"compute worker checkpoint {chosen}")
+        worker.wait_until_succeeds(
+            f"test $(grep -c 'manual checkpoint complete' {cjob}/log) = 3", timeout=60
+        )
+        worker.wait_until_fails(f"ls -d {ctask}/aside-*", timeout=10)
+        t.assertEqual(len(checkpoints()), 2)
+        worker.wait_until_succeeds(f"grep -qx completed {cjob}/result", timeout=120)
+        worker.fail(f"test -e {cjob}/work/later")
+        counted = worker.succeed(f"cat {cjob}/work/count").split()
+        t.assertEqual(counted, [str(i) for i in range(40)])
+        worker.fail(f"runuser -u tester -- compute worker restore {chosen} {older}")
 
     with subtest("a restore that hangs falls back to the pair before it"):
         hung = as_tester("compute worker submit --interval 2 -- ${python} ${counter}").strip()
@@ -596,7 +646,7 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(worker.succeed(f"cat {queue}/{lost}/result"), "completed", report)
         t.assertIn("DMTCP could not restore the job", report)
         t.assertIn("the newest checkpoint could not be restored, so the job resumes", report)
-        t.assertEqual(report.count("trying the one before it"), 1, report)
+        t.assertEqual(report.count("trying another"), 1, report)
         worker.fail(f"test -e {ltask}/rejected")
         counted = worker.succeed(f"cat {queue}/{lost}/work/count").split()
         t.assertEqual(counted, [str(i) for i in range(40)])

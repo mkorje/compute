@@ -70,6 +70,8 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import json
+
     queue = "/var/lib/compute-queue"
     runtime = "/run/compute/compute-queue"
     release = f"{queue}/release"
@@ -417,6 +419,66 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(counted, list(range(len(counted))))
         only_keepers_hold_capabilities()
 
+    with subtest("a paused or running CRIU job goes back to the checkpoint that the user chose"):
+        chosen = as_tester("compute worker submit --criu -- ${python} ${counting} stop").strip()
+        cjob = f"{queue}/{chosen}"
+        ctask = f"{cjob}/compute/jobs/task"
+
+        def checkpoints():
+            record = json.loads(as_tester(f"compute worker inspect {chosen} --json"))
+            return [(c["number"], c["aside"]) for c in record["checkpoints"]]
+
+        worker.wait_until_succeeds(f"test -s {cjob}/work/numbers", timeout=60)
+        as_tester(f"compute worker checkpoint {chosen}")
+        worker.wait_until_succeeds(f"grep -q 'manual checkpoint complete' {cjob}/log", timeout=60)
+        worker.succeed(f"touch {cjob}/work/later")
+        as_tester(f"compute worker pause {chosen}")
+        worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {cjob}/log", timeout=90)
+        (older, _), (newer, _) = checkpoints()
+        t.assertIn("once the job's pause ends", as_tester(f"compute worker restore {chosen} {older}"))
+        t.assertEqual(checkpoints(), [(older, False), (newer, False)])
+        as_tester(f"compute worker resume {chosen}")
+        worker.wait_until_succeeds(
+            f"grep -q 'restored the job from its last CRIU checkpoint' {cjob}/log", timeout=60
+        )
+        t.assertEqual(worker.succeed(f"readlink {ctask}/current").strip(), f"images/{older}")
+        t.assertEqual(checkpoints(), [(older, False), (newer, True)])
+        worker.succeed(f"test ! -e {cjob}/work/later", f"test -e {ctask}/interrupted/later")
+        # The job's next checkpoint replaces the one it went back past.
+        worker.wait_until_succeeds(f"test ! -e {ctask}/restoring", timeout=30)
+        as_tester(f"compute worker checkpoint {chosen}")
+        worker.wait_until_succeeds(
+            f"test $(grep -c 'manual checkpoint complete' {cjob}/log) = 2", timeout=60
+        )
+        worker.wait_until_fails(f"ls -d {ctask}/aside-*", timeout=10)
+        (first, _), (second, _) = checkpoints()
+        t.assertEqual(first, older)
+        # A running job stops at once, with nothing saved on the way.
+        worker.succeed(f"touch {cjob}/work/later")
+        as_tester(f"compute worker restore {chosen} {older}")
+        worker.wait_until_succeeds(
+            f"test $(grep -c 'restored the job from its last CRIU checkpoint' {cjob}/log) = 2", timeout=60
+        )
+        t.assertEqual(checkpoints(), [(older, False), (second, True)])
+        report = worker.succeed(f"cat {cjob}/log")
+        t.assertEqual(report.count("paused after a checkpoint"), 1, report)
+        worker.succeed(f"test ! -e {cjob}/work/later")
+        # A damaged choice leaves the running job alone.
+        before = worker.succeed(f"stat -c %y {ctask}/aside-{second}/pages-1.img").strip()
+        worker.succeed(
+            f"${python} ${damage} {ctask}/aside-{second}/pages-1.img",
+            f"touch -d '{before}' {ctask}/aside-{second}/pages-1.img",
+        )
+        as_tester(f"compute worker restore {chosen} {second}")
+        worker.wait_until_succeeds(
+            f"grep -q 'checkpoint {second} did not pass its check, so the job goes on' {cjob}/log", timeout=60
+        )
+        worker.succeed(f"test $(grep -c 'stopped to go back' {cjob}/log) = 1", f"touch {cjob}/work/stop")
+        worker.wait_until_succeeds(f"grep -qx completed {cjob}/result", timeout=60)
+        counted = [int(n) for n in worker.succeed(f"cat {cjob}/work/numbers").split()]
+        t.assertEqual(counted, list(range(len(counted))))
+        only_keepers_hold_capabilities()
+
     with subtest("a CRIU restore that hangs falls back to the one before"):
         hung = as_tester("compute worker submit --criu --interval 2 -- ${python} ${counting} stop").strip()
         htask = f"{queue}/{hung}/compute/jobs/task"
@@ -463,7 +525,7 @@ pkgs.testers.runNixOSTest {
         report = worker.succeed(f"cat {queue}/{lost}/log")
         t.assertIn("criu restore failed", report)
         t.assertIn(f"could not be restored, so the job resumes from generation {older.removeprefix('images/')}", report)
-        t.assertEqual(report.count("trying the one before it"), 1, report)
+        t.assertEqual(report.count("trying another"), 1, report)
         t.assertEqual(worker.succeed(f"readlink {ltask}/current").strip(), older)
         worker.fail(f"test -e {ltask}/rejected")
         worker.succeed(f"touch {queue}/{lost}/work/stop")

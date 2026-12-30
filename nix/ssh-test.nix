@@ -865,12 +865,21 @@ pkgs.testers.runNixOSTest {
         worker1.succeed(f"grep -q ^worker2 {central}/{saved}/assigned")
         worker2.succeed(f"test -e {queue}/pending/{saved}", f"test ! -e {queue}/{saved}/result")
         beats_before = int(worker2.succeed(f"wc -l < {queue}/{saved}/work/beats"))
+        # The client reaches the worker's checkpoints through the scheduler.
+        kept = json.loads(alice(f"compute inspect {saved} --json"))["checkpoints"]
+        listed = alice(f"compute restore {saved}").splitlines()[1:]
+        t.assertEqual([line.split()[0] for line in listed], [str(c["number"]) for c in kept])
+        t.assertEqual(len(kept), 2)
+        oldest = kept[0]["number"]
+        t.assertIn(f"going back to checkpoint {oldest}", alice(f"compute restore {saved} {oldest}"))
         alice(f"compute resume {saved}")
         worker2.wait_until_succeeds(
             f"test $(wc -l < {queue}/{saved}/work/beats) -gt {beats_before + 5}", timeout=60
         )
+        worker2.succeed(f"grep -q 'going back to checkpoint {oldest}, as requested' {queue}/{saved}/log")
         worker2.succeed(f"touch {queue}/{saved}/work/finish")
         alice(f"compute wait {saved}")
+        t.assertIn("already finished", alice(f"compute restore {saved} {oldest} 2>&1; test $? -ne 0"))
         worker1.succeed(
             f"test $(grep -c ran {central}/{saved}/work/ran) -eq 1",
             f"test $(cat {central}/{saved}/restores) -ge 1",

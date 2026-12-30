@@ -223,6 +223,23 @@ All client jobs go through one scheduler.
   threads run, and a job that ran again takes the blame for its own
   failure. Jobs started under a hook from before this have no such file
   and never fall back this way. CRIU's exit status is enough.
+- src/rollback.rs goes back to a checkpoint that the user chose. The drain
+  checks it in a confined process of its own while the job runs on, then
+  stops the job without a fresh checkpoint, which would replace the oldest.
+  The request then changes its name as the next attempt starts, so that the
+  drain does not stop that attempt for it too. The supervisor makes the
+  choice the job's last checkpoint through renames that a crash can repeat,
+  and restores as usual. Keep newer checkpoints aside until the next one is
+  durable: they are what a failed choice falls back to. They must make way,
+  since DMTCP counts on from the generation it restored. So a DMTCP
+  checkpoint records a number of its own, above every earlier one, and a
+  request also names its checkpoint's time.
+- A drain keeps running through an upgrade, so it marks each attempt whose
+  requests it heeds. Refuse a request to a running job without that mark.
+- The drain sets a DMTCP job's clocks before its supervisor chooses a
+  checkpoint. Each checkpoint therefore keeps its clock record, and a
+  supervisor that settles on one with other clocks puts its record in place
+  and asks for another attempt.
 - DMTCP ends a job whose image it cannot finish, as on a full disk, so a
   partial image at exit resumes the job from the last one. The coordinator
   lets the other processes continue without one that died writing its

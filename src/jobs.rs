@@ -654,6 +654,17 @@ fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
             age.map_or("null".into(), |v| v.to_string()),
         ),
         ("checkpoint_bytes", bytes.to_string()),
+        (
+            "checkpoints",
+            format!(
+                "[{}]",
+                crate::rollback::kept(&d.join("compute/jobs/task"))
+                    .iter()
+                    .map(|checkpoint| checkpoint.json())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ),
         ("output_bytes", size(&d.join("work")).to_string()),
         (
             "preflight",
@@ -967,6 +978,11 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
                 fs::remove_file(d.join("paused"))?;
                 File::open(&d)?.sync_all()?;
             }
+        }
+        "restore" => {
+            let job = queue::decode(&queue::read_job_file(&d.join("command"))?)?;
+            let wanted = extra.map(str::parse).transpose()?;
+            crate::rollback::command(&d, &job, wanted)?;
         }
         "priority" => publish(&d, "priority", extra.ok_or("missing priority")?.as_bytes())?,
         "checkpoint" => {

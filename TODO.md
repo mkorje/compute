@@ -368,7 +368,14 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   for. A restore falls back to it, with its paired files, when the newest
   images fail their check. Unit tests cover both engines and paired slots,
   and the VM tests damage a paused job's image.
-- [ ] Let users select an older generation to restore from.
+- [x] Let users select an older generation to restore from.
+  `compute restore ID` lists the checkpoints kept, and with a number goes
+  back to one. Newer ones stay until the job's next checkpoint, so that the
+  user can return to them and a choice that cannot be restored falls back
+  to them. The worker checks a choice before it stops the job.
+  Unit tests cover both engines, the VM tests go back with a running DMTCP
+  and a CRIU job, and `tests/recovery.py` with a job without paired
+  files.
 - [x] Fall back when an intact image fails to restore, not only when its
   check fails. DMTCP's hook reports each restored process before its
   threads run, and CRIU's exit status covers the whole job, so a job that
