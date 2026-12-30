@@ -498,7 +498,8 @@ Implemented `compute mode` choices are `unlimited`, `background`, `quiet`, `idle
 
 Phases 1–5 are implemented. See [Disk space](docs/resources.md#disk-space)
 for the CLI, defaults and Btrfs prerequisites. Keep the reflink path available
-when upgrading old queues. Phases 6 and 7 are future work.
+when upgrading old queues. Phase 6 is future work. Phase 7 has been explored
+and left out, as the notes below the table explain.
 
 | Phase | Deliverable | Verification |
 |---|---|---|
@@ -514,6 +515,25 @@ File snapshots share unchanged extents. Independently written process images
 still need a separate budget. Keep the last published pair until its
 replacement is durable. Treat scheduler and worker storage independently,
 including when both roles share a filesystem.
+
+Incremental Btrfs send and receive would save little for what it needs, so
+rsync stays the only way to copy trees between hosts. For a tree of 800 MiB in
+which 8 of 800 files had changed by a byte, the stream took 34 KB and 20 ms on
+one machine. rsync, comparing checksums with a copy that the receiver has,
+exchanged 114 KB in 1.2 seconds.
+
+- Sending needs CAP_SYS_ADMIN, and so does finding the parent of an
+  incremental stream on the receiving host. The scheduler and every worker
+  would need a helper with that capability, which is close to root, to read
+  streams from the network. Without it, a user can only receive a full
+  stream, and only of files that it owns.
+- Both hosts need Btrfs and the same parent, which one must have received
+  from the other as a stream. Workers now copy inputs into each job's tree
+  from an upload instead.
+- An interrupted transfer leaves a writable, partial subvolume and starts
+  over.
+- Process images are written anew for each checkpoint, so an increment holds
+  all of them.
 
 - [x] Measure usable space after the reserve on queue, staging, collection,
   fetch and store destinations. Report worker headroom and check requests
@@ -548,6 +568,10 @@ including when both roles share a filesystem.
   restore removes newer and partial DMTCP generations first, and CRIU's
   supervisor removes them when it starts and after each dump. A job that
   never resumes keeps its partial images until it is cleaned.
+- [ ] Send only what changed when a new submission's inputs resemble those of
+  an earlier one. A client sends them whole now, unless it names that job
+  with `--input-from`. rsync can compare them with a copy that the receiver
+  still has.
 
 ### 8.2. Host RAM for GPU parking and checkpoints · critical
 
