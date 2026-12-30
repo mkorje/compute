@@ -486,12 +486,16 @@ fn held_in(group: &std::path::Path) -> u64 {
     fs::read_to_string(group.join("memory.stat")).map_or(0, |stat| unreclaimable(&stat))
 }
 
+// What the kernel cannot take back: the processes' own memory, and what it
+// keeps for them, such as page tables, but not page cache or cached names.
 fn unreclaimable(stat: &str) -> u64 {
-    stat.lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(key, _)| matches!(*key, "anon" | "shmem"))
-        .filter_map(|(_, value)| value.parse::<u64>().ok())
-        .sum()
+    let bytes = |name: &str| {
+        stat.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+            .unwrap_or(0u64)
+    };
+    let kernel = bytes("kernel").saturating_sub(bytes("slab_reclaimable"));
+    bytes("anon") + bytes("shmem") + kernel
 }
 
 /// What a new job may request, given the memory compute may use now, the
@@ -635,6 +639,9 @@ mod tests {
     fn running_jobs_reserve_only_what_they_have_not_used() {
         const G: u64 = 1 << 30;
         assert_eq!(unreclaimable("anon 5\nfile 100\nshmem 2\nanon_thp 4\n"), 7);
+        // Dentries and inodes are only cached, unlike page tables.
+        let stat = "anon 5\nfile 100\nkernel 40\nkernel_stack 8\nshmem 2\nslab_reclaimable 30\n";
+        assert_eq!(unreclaimable(stat), 17);
         // 40 GiB available minus a 6 GiB reserve, with one 20 GiB job.
         assert_eq!(unreserved(14 * G, 20 * G, 20 * G), 14 * G);
         assert_eq!(unreserved(29 * G, 20 * G, 5 * G), 14 * G);
