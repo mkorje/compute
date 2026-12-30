@@ -419,7 +419,8 @@ pkgs.testers.runNixOSTest {
         )
         report = worker.succeed(f"cat {queue}/{kept}/log")
         t.assertIn(f"generation {damaged.removeprefix('images/')} is damaged", report)
-        t.assertIn("is damaged", worker.succeed(f"cat {queue}/{kept}/fault"))
+        # The drain collects this from the supervisor a moment later.
+        worker.wait_until_succeeds(f"grep -q 'is damaged' {queue}/{kept}/fault", timeout=30)
         t.assertIn("written under kernel 0.0.0", report)
         worker.succeed(f"test ! -e {ktask}/{damaged}")
         worker.succeed(f"touch {queue}/{kept}/work/stop")

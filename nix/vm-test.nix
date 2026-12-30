@@ -331,9 +331,10 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(pair(), kept)
         worker.succeed(f"grep -q 'no confirmed filesystem snapshot' {job}/log")
         # The drain keeps both for the scheduler as one run, dated by the first.
-        worker.succeed(f"grep -q \"could not copy the job's files\" {job}/fault")
-        since, _, last = map(int, worker.succeed(f"cat {job}/fault").split()[:3])
-        t.assertLess(since, last)
+        # It collects them a moment after they are in the log.
+        worker.wait_until_succeeds(
+            f"awk '$1 < $3' {job}/fault | grep -q \"could not copy the job's files\"", timeout=30
+        )
         count = lines()
 
     with subtest("power loss recovers from the last complete pair"):
