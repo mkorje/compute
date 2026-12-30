@@ -6,6 +6,7 @@ mod caps;
 mod client;
 mod clock;
 mod compat;
+mod counts;
 mod criu;
 mod events;
 mod gate;

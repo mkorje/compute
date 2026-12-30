@@ -50,6 +50,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/nix.rs`, `src/roots.rs` | Nix environments and garbage collector roots |
 | `src/offer.rs` | Inputs and results handed between a client and the worker on its host |
 | `src/scheduler.rs`, `src/select.rs`, `src/batch.rs` | Dispatch, placement, arrays and dependencies |
+| `src/counts.rs` | How many jobs are at which stage, for a status bar |
 | `src/history.rs` | What earlier runs of a command used |
 | `src/events.rs` | What happened to jobs and workers, and running a command for it |
 | `src/queue.rs`, `src/supervise.rs`, `src/jobs.rs` | The worker's queue, its processes, job records and controls |
@@ -64,7 +65,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/wake.rs`, `src/power.rs` | Waking workers and returning them to sleep |
 | `nix/nixos.nix`, `nix/scheduler.nix`, `nix/home-manager.nix` | Modules |
 | `nix/*-test.nix`, `nix/check.nix` | NixOS virtual machine tests and the module check |
-| `tests/control.rs`, `tests/queue.rs`, `tests/keeper.rs`, `tests/events.rs` | Local scheduling, queue, keeper and event tests |
+| `tests/control.rs`, `tests/queue.rs`, `tests/keeper.rs`, `tests/events.rs`, `tests/counts.rs` | Local scheduling, queue, keeper, event and count tests |
 
 [AGENTS.md](../AGENTS.md) records design decisions and invariants in more
 detail.

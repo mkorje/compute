@@ -43,8 +43,8 @@ All client jobs go through one scheduler.
 - src/gate.rs is the forced command for client and dispatch keys. It runs
   only the compute verbs, rsync server paths and nix-daemon --stdio that
   the peer uses, without a shell. Extend it with any new remote command.
-  Keys in scheduler.eventKeys have a role that can only read events, since
-  they lie unprotected on clients.
+  Keys in scheduler.eventKeys have a role that can only read events and
+  counts, since they lie unprotected on clients.
 - src/batch.rs expands arrays and resolves dependencies on the scheduler.
   Hold its lock while listing jobs for dispatch, staging a submission or
   removing results. A journal protects against dispatching a partial
@@ -120,9 +120,14 @@ All client jobs go through one scheduler.
 - `compute events --exec` runs its command on the client only. Refuse it on
   the scheduler, where a client key would gain a shell. compute stays
   unaware of what the command does, such as showing a notification.
-- A client's connection for that opts out of SSH multiplexing, since it can
-  use a key of its own, and of prompts. The client refuses field names
-  other than lower-case letters, since they become variable names.
+- src/counts.rs prints what a status bar shows, and knows of no particular
+  bar. It reads the states that dispatch passes last recorded, and asks no
+  worker. A follower must never leave old numbers standing: it says so when
+  its connection is lost.
+- A client's connection for either opts out of SSH multiplexing, since it
+  can use a key of its own that other commands could not share, and of
+  prompts. The client refuses field names other than lower-case letters,
+  since they become variable names.
 - compute-dispatch-keygen.service creates a missing dispatch key as root
   and keeps it owned by compute-scheduler with mode 0400. Its chown
   follows symlinks, so it refuses directories that anyone but root can

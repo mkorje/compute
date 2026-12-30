@@ -212,6 +212,39 @@ of a worker are marked while it holds such a job. The Home Manager module
 can show marked events as [desktop
 notifications](setup.md#desktop-notifications).
 
+### Counts for a status bar
+
+```sh
+compute counts                   # 3 running · 2 queued
+compute counts --follow --json   # {"text":"3 running · 2 queued","running":3,...}
+```
+
+`compute counts` prints how many unfinished jobs are at each stage on one
+line. A stage without a job is left out, and without any jobs the line is
+`no jobs`. `--follow` keeps running and prints a new line for each change.
+`--json` prints one object per line instead, with that line as `text` and
+these numbers:
+
+| Field | Jobs |
+|---|---|
+| `running` | Running on a worker |
+| `queued` | Waiting for a worker, a dependency, a retry or their turn |
+| `paused` | Paused by someone or by a worker's monitor, or stopped until a worker has disk space again |
+| `stalled` | On a worker that the scheduler could not reach, or whose result it could not collect, when it last tried |
+
+Some bars and widgets run a command on a timer, and others follow the lines
+of one that keeps running. Either can show the plain line. Those that read
+JSON can show `text`, as Waybar does by itself with `return-type` set to
+`json`, or pick numbers of their own.
+
+With `--follow`, changes arrive within seconds over a single connection. It
+ends once nothing reads its output, and reconnects by itself. Meanwhile the
+line is `scheduler unreachable`, and each number is null.
+
+`compute counts` never prompts, and neither uses nor leaves a shared SSH
+connection. Its key must therefore work with nobody present, as a [key for
+events](setup.md#clients) does.
+
 ## Controlling a job
 
 ```sh

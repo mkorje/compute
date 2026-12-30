@@ -297,6 +297,29 @@ pkgs.testers.runNixOSTest {
             "su -l alice -c 'ssh -T worker1 compute scheduler events --exec touch /tmp/ran' 2>&1"
         ))
 
+    with subtest("a client follows how many jobs there are"):
+        t.assertEqual("no jobs\n", alice("compute counts"))
+        client.succeed(shlex.join([
+            "systemd-run", "--unit=counts", "--collect", "--uid=alice",
+            "--working-directory=/home/alice", "--setenv=HOME=/home/alice",
+            "--setenv=PATH=/run/current-system/sw/bin", "--setenv=COMPUTE_SCHEDULER=worker1",
+            "sh", "-c", "exec compute counts --follow > counted",
+        ]))
+        counted = alice(
+            "compute submit --host worker1 --no-checkpoint"
+            " -- sh -c 'while ! test -e finish; do sleep 1; done'"
+        ).strip()
+        client.wait_until_succeeds("grep -qx '1 running' /home/alice/counted", timeout=60)
+        t.assertEqual(
+            {"text": "1 running", "running": 1, "queued": 0, "paused": 0, "stalled": 0},
+            json.loads(alice("compute counts --json")),
+        )
+        worker1.succeed(f"touch {queue}/{counted}/work/finish")
+        client.wait_until_succeeds("tail -n 1 /home/alice/counted | grep -qx 'no jobs'", timeout=60)
+        client.succeed("systemctl stop counts.service")
+        # The scheduler's end of the connection goes too.
+        worker1.wait_until_fails("pgrep -f '[s]cheduler counts --follow'", timeout=30)
+
     with subtest("the scheduler can release its input copy once a job starts"):
         held = "sh -c 'cp input copied; while ! test -e finish; do sleep 1; done'"
         job = alice(
@@ -1260,12 +1283,13 @@ pkgs.testers.runNixOSTest {
                         "rsync --server --sender -ltpre.iLsfxCIvu . /etc/"]:
             client.fail(f"su -l alice -c {shlex.quote('ssh -T worker1 ' + command)} < /dev/null")
         client.fail("su -l alice -c 'rsync worker1:/etc/hostname /tmp/stolen' < /dev/null")
-        # A key for events reads those and nothing else.
+        # A key for events reads those and counts jobs, and nothing else.
         client.succeed(
             "install -o alice -m 600 ${keys.snakeOilEd25519PrivateKey} /home/alice/.ssh/events"
         )
         limited = "ssh -T -i .ssh/events -o IdentitiesOnly=yes worker1"
         t.assertIn("finished", alice(f"{limited} compute scheduler events --json"))
+        t.assertIn('"running":', alice(f"{limited} compute scheduler counts --json"))
         for command in ["", "true", "compute scheduler status", "compute scheduler", "nix-daemon --stdio",
                         "compute scheduler events --exec id", "compute scheduler-space",
                         f"rsync --server --sender -ltpre.iLsfxCIvu . {central}/{job}/work/"]:

@@ -9,7 +9,7 @@ damage. It is not designed to contain a hostile user.
 | Holder | Can |
 |---|---|
 | A client key in `scheduler.authorizedKeys` | Submit jobs, which run arbitrary code as the worker account on every worker, and control or delete any job |
-| A key in `scheduler.eventKeys` | Read the scheduler's events, which describe jobs and workers, and nothing else |
+| A key in `scheduler.eventKeys` | Read the scheduler's events, which describe jobs and workers, count its unfinished jobs, and nothing else |
 | The scheduler's dispatch key | Deliver, control and collect jobs, and copy Nix closures, on every worker that lists it |
 | A running job | Write only inside its own directory, as below |
 

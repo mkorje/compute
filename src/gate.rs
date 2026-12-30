@@ -4,7 +4,7 @@
 //! passes the requested command in SSH_ORIGINAL_COMMAND. Only the compute
 //! commands the peer uses, rsync's server confined to upload and result
 //! paths, and the Nix daemon run. None of them reach a shell. A key with
-//! the role `events` may only read the scheduler's events.
+//! the role `events` may only read the scheduler's events and count its jobs.
 use std::env;
 use std::error::Error;
 use std::os::unix::process::CommandExt;
@@ -103,15 +103,17 @@ fn rsync_allowed(args: &[&str], root: &str) -> bool {
 pub fn serve(role: &str) -> Result<()> {
     if role == "events" {
         let requested = env::var("SSH_ORIGINAL_COMMAND").unwrap_or_default();
-        let ["compute", "scheduler", "events", rest @ ..] = &words(&requested)[..] else {
-            return Err("this key can only follow compute events".into());
+        let [
+            "compute",
+            "scheduler",
+            verb @ ("events" | "counts"),
+            rest @ ..,
+        ] = &words(&requested)[..]
+        else {
+            return Err("this key can only follow compute events and counts".into());
         };
         let mut command = Command::new(env::current_exe()?);
-        return Err(command
-            .args(["scheduler", "events"])
-            .args(rest)
-            .exec()
-            .into());
+        return Err(command.args(["scheduler", verb]).args(rest).exec().into());
     }
     let (root, verbs): (&str, &[&str]) = match role {
         "worker" => (

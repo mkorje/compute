@@ -97,6 +97,25 @@ ID, show that job's state, its last progress line and, for a waiting job,
 what each eligible worker still lacks.",
     },
     Page {
+        name: "counts",
+        group: Group::Jobs,
+        summary: "Count the running and queued jobs, for a status bar",
+        usage: "compute counts [--follow] [--json]",
+        details: "\
+Print how many unfinished jobs are at each stage on one line, such as
+\"3 running · 2 queued\", or \"no jobs\".
+
+  --follow  Go on with a new line for each change, until nobody reads it
+  --json    Print that text and each number as one JSON object per line
+
+Stages without a job are left out of the text. Queued jobs include those
+that wait for a worker, a dependency or a retry. Stalled jobs are on a
+worker that the scheduler could not reach, or whose results it could not
+collect, when it last tried. --follow reconnects by itself, and prints
+\"scheduler unreachable\" meanwhile, with null for each number. The SSH key
+must work without a prompt.",
+    },
+    Page {
         name: "inspect",
         group: Group::Jobs,
         summary: "Show a job's details and measurements",

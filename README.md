@@ -39,7 +39,8 @@ compute fetch "$id" ../results
 - **Notifications.** Submit with `--notify` to hear on your desktop when a
   job ends, or run any command of your own for each event.
 - **Ordinary tools.** It is a small Rust CLI over SSH, rsync, systemd and
-  Nix. Run `compute status` from anywhere you can SSH to the scheduler.
+  Nix. Run `compute status` from anywhere you can SSH to the scheduler, or
+  show `compute counts` in a status bar.
 
 ## How it works
 

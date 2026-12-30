@@ -634,8 +634,10 @@ to one bar or notification daemon.
 - [ ] Record checkpoint errors as events. The scheduler learns only a job's
   state from its worker, so the worker must first report them.
 - [ ] Add runtime and power statistics.
-- [ ] Print counts such as “3 running · 2 queued” in a form that any status
-  bar or widget can read.
+- [x] Print counts such as “3 running · 2 queued” in a form that any status
+  bar or widget can read. `compute counts` prints them as text or JSON, once
+  or again with each change. The key for events can read them too. The SSH
+  VM follows a job from the queue to its end.
 - [ ] Add an optional `compute top` TUI with interactive job controls, resource graphs, checkpoint status and live logs across hosts.
 
 ## 10. Workload-specific conveniences · lower priority

@@ -111,7 +111,7 @@ has nobody there to touch a hardware key or type a passphrase, and it never
 shares another command's connection. Give it a key of its own on the client,
 such as one from `ssh-keygen -t ed25519 -N "" -f ~/.ssh/compute-events`, and
 list its public half in `scheduler.eventKeys`. That key can read events and
-nothing else. Add an SSH alias that uses it:
+[count jobs](jobs.md#counts-for-a-status-bar), and nothing else. Add an SSH alias that uses it:
 
 ```nix
 programs.ssh.settings.compute-events = {
@@ -201,7 +201,7 @@ described in [managing workers](workers.md#automatic-resource-management).
 | `storage.reserveMiB` | null (5%, 64 MiB to 8 GiB) | Free space to keep on each filesystem compute writes |
 | `scheduler.enable` | false | Run the scheduler |
 | `scheduler.authorizedKeys` | `[ ]` | Client keys allowed to log in |
-| `scheduler.eventKeys` | `[ ]` | Keys that can only read [events](jobs.md#events-and-notifications) |
+| `scheduler.eventKeys` | `[ ]` | Keys that can only read [events](jobs.md#events-and-notifications) and [counts](jobs.md#counts-for-a-status-bar) |
 | `scheduler.identityFile` | | The dispatch key, generated if missing |
 | `scheduler.identityType` | `"ed25519"` | Key type for a generated dispatch key |
 | `scheduler.workers.NAME` | | `hostName`, `port`, `user`, `local`, `publicKey` and `wake` for each worker |

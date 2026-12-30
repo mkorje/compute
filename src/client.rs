@@ -108,6 +108,9 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     if action == "events" {
         return crate::events::command(&args[1..], remote.as_deref());
     }
+    if action == "counts" {
+        return crate::counts::command(&args[1..], remote.as_deref());
+    }
     if action == "fetch" {
         return fetch(&args[1..], remote);
     }

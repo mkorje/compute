@@ -30,7 +30,7 @@ in
     eventKeys = mkOption {
       type = types.listOf types.str;
       default = [ ];
-      description = "SSH public keys that can only read events, for clients that follow them unattended.";
+      description = "SSH public keys that can only read events and count jobs, for clients that follow either unattended.";
     };
     identityFile = mkOption {
       type = types.strMatching "/[^[:space:]]+";
