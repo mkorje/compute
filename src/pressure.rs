@@ -260,7 +260,8 @@ fn cpu_temperature() -> Option<f64> {
         .map(|t| t as f64 / 1000.)
 }
 
-fn usage(group: &Path) -> Option<u64> {
+/// The CPU time in microseconds that the cgroup GROUP has used.
+pub fn usage(group: &Path) -> Option<u64> {
     fs::read_to_string(group.join("cpu.stat"))
         .ok()?
         .lines()
@@ -465,6 +466,7 @@ pub fn monitor() -> io::Result<()> {
     let mut policy = Policy::default();
     let mut activity = Activity::default();
     let mut gpu = gpu::Monitor::default();
+    let mut energy = crate::energy::Counters::default();
     let mut previous = String::new();
     let mut last_action = None;
     let mut other_cpus = None;
@@ -490,13 +492,14 @@ pub fn monitor() -> io::Result<()> {
         let quota = pct(&mode, level);
         let reason = if reason.is_empty() { "clear" } else { reason };
         let summary = format!(
-            "action={action} mode={mode} reason={reason} cpu_pct={quota} other_cpu_pct={:.1} other_cpus={:.2} cpu_psi={} io_psi={} memory_psi={} cpu_c={} available_mib={} shortfall_mib={:.0}",
+            "action={action} mode={mode} reason={reason} cpu_pct={quota} other_cpu_pct={:.1} other_cpus={:.2} cpu_psi={} io_psi={} memory_psi={} cpu_c={} cpu_w={} available_mib={} shortfall_mib={:.0}",
             s.load,
             other_cpus.unwrap_or(0.),
             metric(s.psi[0]),
             metric(s.psi[1]),
             metric(s.psi[2]),
             metric(s.temp),
+            metric(energy.watts()),
             metric(s.available),
             shortfall_mib(&s, &limits).max(0.)
         );

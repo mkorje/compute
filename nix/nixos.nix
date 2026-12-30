@@ -361,6 +361,14 @@ in
       ''
     );
     users.groups.${queueUser} = lib.mkIf (hasQueue && cfg.worker.createUser) { };
+    users.groups.compute-energy = lib.mkIf policy.enable { };
+    # Only root may read the processors' energy counters by default. They can
+    # appear after the monitor starts, and again after a sleep.
+    services.udev.extraRules = lib.mkIf policy.enable ''
+      ACTION=="add", SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ATTR{name}=="package-*", \
+        RUN+="${lib.getExe' pkgs.coreutils "chgrp"} compute-energy /sys%p/energy_uj", \
+        RUN+="${lib.getExe' pkgs.coreutils "chmod"} g+r /sys%p/energy_uj"
+    '';
     users.users.${queueUser} = lib.mkIf hasQueue (
       {
         # The scheduler's key runs only queue commands, rsync and the Nix daemon.
@@ -606,6 +614,10 @@ in
             RuntimeDirectoryMode = "0700";
             # Worker services bind this directory, so it must outlive restarts.
             RuntimeDirectoryPreserve = true;
+            # Jobs run as the same user, but without this group.
+            SupplementaryGroups = [ "compute-energy" ];
+            # Apply the udev rule to counters from before the module did.
+            ExecStartPre = "-+${lib.getExe' config.systemd.package "udevadm"} trigger --action=add --subsystem-match=powercap";
             ExecStart = "${lib.getExe' cfg.package "compute"} monitor-pressure ${lib.escapeShellArgs policy.gpuProcesses}";
             Restart = "on-failure";
             NoNewPrivileges = true;

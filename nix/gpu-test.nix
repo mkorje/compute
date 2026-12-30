@@ -292,6 +292,8 @@ pkgs.testers.runNixOSTest {
           wait(f"grep -q CUDA_ERROR_OUT_OF_MEMORY {plain}/gpu_wait")
           worker.succeed(f"test -e {plain}/home/parked-pid", "rm /etc/compute-test-oom")
           wait(f"grep -qx completed {plain}/result")
+          # The test driver says that the GPU draws 90 W.
+          worker.succeed(f"test $(cat {plain}/gpu_energy_j) -ge 90")
           worker.fail(f"test -e {plain}/home/parked-pid")
           worker.fail(f"test -e {plain}/gpu_wait")
 

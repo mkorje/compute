@@ -159,6 +159,7 @@ JSON also has:
 | `peak_vram_bytes` | The most VRAM that a GPU job occupied, for [choosing `--vram`](resources.md#requests), or null if not measured |
 | `peak_cpu_percent` | The CPU use of the job's busiest ten seconds, or of a shorter job's whole run, for [choosing `--cpus`](resources.md#requests), or null if not measured. 100 is one CPU |
 | `cpu_starved_ms` | How long other work kept the job from CPU time that it wanted, so that `peak_cpu_percent` may be too low, or null |
+| `cpu_energy_j`, `gpu_energy_j` | The [energy](workers.md#energy) in joules that the job used on the processors and on the GPU, or null if not measured |
 | `expected_cpus`, `expected_bytes`, `expected_vram_bytes` | The size that compute gave a job [without requests](resources.md#jobs-without-requests), or null |
 | `started`, `host` | Whether the job ever started, and the worker it was assigned to |
 | `submitted_at`, `started_at`, `finished_at` | Unix times in seconds, or null |
@@ -260,20 +261,24 @@ compute stats --by name --since 7d
 ```
 
 ```text
-WORKER   JOBS  COMPLETED  FAILED  CANCELLED  RUNTIME  CPU TIME
-desktop    41         38       2          1  52h 16m   201h 3m
-server    120        120       0          0  18h 40m   37h 12m
-total     161        158       2          1  70h 56m  238h 15m
+WORKER   JOBS  COMPLETED  FAILED  CANCELLED  RUNTIME  CPU TIME    ENERGY
+desktop    41         38       2          1  52h 16m   201h 3m   4.7 kWh
+server    120        120       0          0  18h 40m   37h 12m  612.4 Wh
+total     161        158       2          1  70h 56m  238h 15m   5.3 kWh
 ```
 
-`compute stats` adds up the running and CPU time of finished jobs, for each
-worker or, with `--by name`, for each job name. The figures come from the
+`compute stats` adds up the running time, CPU time and
+[energy](workers.md#energy) of finished jobs, for each worker or, with
+`--by name`, for each job name. The figures come from the
 [events](#events-and-notifications) of those jobs, so they reach back 30 days
 and still count jobs that have been cleaned. Jobs that never reached a worker,
 or have no name, are counted under `-`.
 
 `--json` prints one object per worker or name, with `worker` or `name`,
-`jobs`, `completed`, `failed`, `cancelled`, `runtime_ms` and `cpu_us`.
+`jobs`, `completed`, `failed`, `cancelled`, `runtime_ms`, `cpu_us`,
+`energy_j` and `measured`, the number of jobs whose energy that covers.
+`energy_j` is null if that is none, and `worker` or `name` for the jobs
+without one.
 
 ## Controlling a job
 

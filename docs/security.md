@@ -65,6 +65,12 @@ kernels are by default. Elsewhere jobs fail to start.
 Workers avoid systemd options that install a seccomp filter, since CRIU
 cannot checkpoint a process under one.
 
+Linux lets only root read the processors' energy counters, since quick
+readings can reveal what other programs compute. For the [energy
+figures](workers.md#energy) the module lets the group `compute-energy` read
+them, which only the monitor's service has. Jobs run as the same user, but not
+in that group. They can only see the monitor's averages over about a second.
+
 ## CRIU and capabilities
 
 `worker.criu.enable` gives the queue service CAP_CHECKPOINT_RESTORE,

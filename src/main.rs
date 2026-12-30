@@ -8,6 +8,7 @@ mod clock;
 mod compat;
 mod counts;
 mod criu;
+mod energy;
 mod events;
 mod faults;
 mod gate;

@@ -128,7 +128,8 @@ use, restore attempts and CPU and memory statistics. peak_held_bytes is the
 most memory the job needed, for choosing --memory, while peak_bytes also
 counts its files' page cache. peak_vram_bytes is the most VRAM it occupied.
 peak_cpu_percent is the CPU use of its busiest ten seconds, where 100 is one
-CPU. --json prints one record for scripts.",
+CPU. cpu_energy_j and gpu_energy_j are the energy it used in joules, if the
+worker can measure that. --json prints one record for scripts.",
     },
     Page {
         name: "logs",
@@ -188,8 +189,8 @@ again.",
         usage: "compute stats [--by worker|name] [--since DURATION] [--json]",
         details: "\
 Show how many jobs finished on each worker over the last 30 days, how many of
-them completed, failed or were cancelled, and how long they ran in total.
-Cleaned jobs still count.
+them completed, failed or were cancelled, how long they ran in total and the
+energy they used, if their worker can measure it. Cleaned jobs still count.
 
   --by name         Add up the jobs with the same name instead
   --since DURATION  Count only jobs that finished more recently, such as 7d

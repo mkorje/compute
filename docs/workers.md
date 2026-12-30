@@ -198,6 +198,23 @@ and the temperature and memory safeguards.
 CPU quotas apply to each job's assigned or expected CPUs, so a four-CPU
 job at 25% gets one CPU's worth of time across its four.
 
+### Energy
+
+With the monitor, a worker also measures the energy that each job uses.
+`compute inspect` shows it, and `compute stats` [adds it
+up](jobs.md#statistics).
+
+- **Processors:** Intel and AMD processors count the energy that they use as a
+  whole. A job is charged a share of it by its part of all CPU time used on the
+  worker, so one that runs by itself also pays for what the processor draws
+  when idle.
+- **GPU:** a GPU job is charged all that the GPU draws while the job runs, as
+  `nvidia-smi` reports it. That includes what other programs use at the time.
+
+Memory, disks, fans and losses in the power supply are left out, so a meter at
+the wall shows more. Virtual machines and most ARM boards have no such counter.
+Readings are averages over about a second.
+
 ### Yielding the GPU
 
 With GPU jobs and the monitor enabled, the monitor also reads NVIDIA

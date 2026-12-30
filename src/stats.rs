@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::energy;
 use crate::events::{self, field};
 use crate::jobs::{self, quote};
 use crate::queue;
@@ -109,6 +110,11 @@ struct Used {
     cancelled: u64,
     runtime_ms: u64,
     cpu_us: u64,
+    /// On the processors and the GPU, as far as it was measured.
+    energy_j: u64,
+    /// How many jobs that covers, of those that ran.
+    measured: u64,
+    ran: u64,
 }
 
 /// The whole number that a job's RECORD in JSON gives for KEY. A quote within
@@ -123,6 +129,7 @@ impl Used {
     /// What the finished job of EVENT used.
     fn read(event: &str) -> Self {
         let record = field(event, "json");
+        let energy = [energy::CPU, energy::GPU].map(|key| number(record, key));
         let number = |key| number(record, key).unwrap_or(0);
         let state = field(event, "state");
         Self {
@@ -131,6 +138,9 @@ impl Used {
             cancelled: u64::from(state == "cancelled"),
             runtime_ms: number("runtime_ms"),
             cpu_us: number("cpu_us"),
+            energy_j: energy.into_iter().flatten().sum(),
+            measured: u64::from(energy != [None; 2]),
+            ran: u64::from(number("runtime_ms") > 0),
         }
     }
 
@@ -140,6 +150,9 @@ impl Used {
         self.cancelled += other.cancelled;
         self.runtime_ms += other.runtime_ms;
         self.cpu_us += other.cpu_us;
+        self.energy_j += other.energy_j;
+        self.measured += other.measured;
+        self.ran += other.ran;
     }
 
     fn failed(&self) -> u64 {
@@ -152,9 +165,13 @@ impl Used {
         } else {
             quote(key)
         };
+        let energy = match self.measured {
+            0 => "null".into(),
+            _ => self.energy_j.to_string(),
+        };
         format!(
             "{{\"{}\":{key},\"jobs\":{},\"completed\":{},\"failed\":{},\"cancelled\":{},\
-             \"runtime_ms\":{},\"cpu_us\":{}}}",
+             \"runtime_ms\":{},\"cpu_us\":{},\"energy_j\":{energy},\"measured\":{}}}",
             group.title(),
             self.jobs,
             self.completed,
@@ -162,6 +179,7 @@ impl Used {
             self.cancelled,
             self.runtime_ms,
             self.cpu_us,
+            self.measured,
         )
     }
 
@@ -174,7 +192,18 @@ impl Used {
             self.cancelled.to_string(),
             events::span(self.runtime_ms),
             events::span(self.cpu_us / 1000),
+            match self.measured {
+                0 => "-".into(),
+                _ => watt_hours(self.energy_j),
+            },
         ]
+    }
+}
+
+fn watt_hours(joules: u64) -> String {
+    match joules as f64 / 3600. {
+        wh if wh < 999.95 => format!("{wh:.1} Wh"),
+        wh => format!("{:.1} kWh", wh / 1000.),
     }
 }
 
@@ -204,6 +233,7 @@ fn table(rows: &BTreeMap<String, Used>, group: Group) -> String {
         "cancelled",
         "runtime",
         "cpu time",
+        "energy",
     ];
     let mut lines = vec![head.map(str::to_uppercase).to_vec()];
     let mut total = Used::default();
@@ -229,6 +259,12 @@ fn table(rows: &BTreeMap<String, Used>, group: Group) -> String {
         }
         out.push('\n');
     }
+    if (1..total.ran).contains(&total.measured) {
+        out += &format!(
+            "The energy of only {} of the {} jobs that ran was measured.\n",
+            total.measured, total.ran
+        );
+    }
     out
 }
 
@@ -236,9 +272,15 @@ fn table(rows: &BTreeMap<String, Used>, group: Group) -> String {
 mod tests {
     use super::*;
 
+    /// The event of a job that kept two CPUs busy. Only desktop measures the
+    /// energy, of 100 W.
     fn event(job: u32, name: &str, host: &str, state: &str, ms: u64) -> String {
+        let energy = match host {
+            "desktop" => format!(r#""cpu_energy_j":{},"gpu_energy_j":null"#, ms / 10),
+            _ => r#""cpu_energy_j":null,"gpu_energy_j":null"#.into(),
+        };
         let record = format!(
-            r#"{{"event":"finished","job":{{"name":{},"runtime_ms":{ms},"cpu_us":{}}}}}"#,
+            r#"{{"event":"finished","job":{{"name":{},"runtime_ms":{ms},"cpu_us":{},{energy}}}}}"#,
             quote(name),
             ms * 2000
         );
@@ -262,7 +304,7 @@ mod tests {
         let workers = rows(Group::Worker);
         assert_eq!(
             workers["desktop"].json(Group::Worker, "desktop"),
-            r#"{"worker":"desktop","jobs":2,"completed":1,"failed":1,"cancelled":0,"runtime_ms":7230000,"cpu_us":14460000000}"#
+            r#"{"worker":"desktop","jobs":2,"completed":1,"failed":1,"cancelled":0,"runtime_ms":7230000,"cpu_us":14460000000,"energy_j":723000,"measured":2}"#
         );
         assert!(
             workers[""]
@@ -272,16 +314,18 @@ mod tests {
         assert_eq!(
             table(&workers, Group::Worker),
             "\
-WORKER   JOBS  COMPLETED  FAILED  CANCELLED  RUNTIME  CPU TIME
-desktop     2          1       1          0    2h 0m     4h 1m
-server      1          1       0          0    1m 0s     2m 0s
--           1          0       0          1       0s        0s
-total       4          2       1          1    2h 1m     4h 3m
+WORKER   JOBS  COMPLETED  FAILED  CANCELLED  RUNTIME  CPU TIME    ENERGY
+desktop     2          1       1          0    2h 0m     4h 1m  200.8 Wh
+server      1          1       0          0    1m 0s     2m 0s         -
+-           1          0       0          1       0s        0s         -
+total       4          2       1          1    2h 1m     4h 3m  200.8 Wh
+The energy of only 2 of the 3 jobs that ran was measured.
 "
         );
         let names = rows(Group::Name);
         assert_eq!(names["sim"].jobs, 3);
         assert_eq!(names[""].runtime_ms, 7_200_000);
+        assert_eq!(watt_hours(3_600_000), "1.0 kWh");
         assert_eq!(table(&BTreeMap::new(), Group::Name), "no finished jobs\n");
     }
 

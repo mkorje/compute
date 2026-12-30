@@ -398,6 +398,10 @@ All client jobs go through one scheduler.
   readings from an enabled monitor cause a hold. A hold for memory alone
   reports a shortfall, and the drains mark only enough running jobs to
   free it.
+- src/energy.rs gives each job its share of what the processors and the GPU
+  draw. Only the monitor's group may read the processors' counters, which can
+  reveal what other programs compute. Never give a job that group, nor publish
+  quicker readings than the monitor's.
 - src/pressure/gpu.rs reads device zero and uses the workload cgroup to
   exclude our own tasks from pmon. It was sampled on a real desktop GPU.
   nix/gpu-test.nix tests the full control loop with simulated encoder

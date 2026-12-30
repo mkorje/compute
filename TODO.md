@@ -656,7 +656,10 @@ to one bar or notification daemon.
   event, and an array asks for another notification once many more of its
   elements fail. The SSH VM makes a job's checkpoints fail repeatedly, and
   the CRIU VM fails one at a planned stop.
-- [ ] Add runtime and power statistics.
+- [x] Add runtime and power statistics. `compute stats` adds up the running
+  time, CPU time and energy of finished jobs from their events. Workers
+  measure a job's energy from the processors' counters and `nvidia-smi`. The
+  VM tests simulate both, so compare them with a real host's once.
 - [x] Print counts such as “3 running · 2 queued” in a form that any status
   bar or widget can read. `compute counts` prints them as text or JSON, once
   or again with each change. The key for events can read them too. The SSH

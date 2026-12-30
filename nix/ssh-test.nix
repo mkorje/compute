@@ -142,6 +142,21 @@ pkgs.testers.runNixOSTest {
       ];
       services.compute.worker.maxJobs = 2;
       services.compute.worker.returnToSleep.enable = true;
+      # A processor that draws 20 W, since the guest's has no counter.
+      systemd.services.compute-pressure.environment.COMPUTE_POWERCAP = "/run/powercap";
+      systemd.services.energy-counter = {
+        wantedBy = [ "multi-user.target" ];
+        script = ''
+          mkdir -p /run/powercap/intel-rapl:0
+          cd /run/powercap/intel-rapl:0
+          echo package-0 > name
+          for second in $(seq 100000); do
+            echo $((second * 20000000)) > next
+            mv next energy_uj
+            sleep 1
+          done
+        '';
+      };
       # Further jobs need room beside the guest's own activity.
       virtualisation.cores = 4;
       virtualisation.memorySize = 2048;
@@ -304,6 +319,19 @@ pkgs.testers.runNixOSTest {
         t.assertEqual([1, 0, 1], [by_name["told"][key] for key in outcomes])
         t.assertEqual([2, 2, 0], [by_name["sweep"][key] for key in outcomes])
         t.assertRegex(alice("compute stats"), r"(?m)^worker[12] +\d+ ")
+
+    with subtest("the energy that a job used is measured where the worker can"):
+        spin = "sh -c 'timeout 5 sh -c \"while :; do :; done\"; true'"
+        options = "--name burn --cpus 1 --no-checkpoint"
+        burn = alice(f"compute submit --host worker2 {options} -- {spin}").strip()
+        other = alice(f"compute submit --host worker1 {options} -- true").strip()
+        alice(f"compute wait {burn} {other}")
+        joules = json.loads(alice(f"compute inspect --json {burn}"))["cpu_energy_j"]
+        assert 10 <= joules <= 200, joules
+        t.assertIsNone(json.loads(alice(f"compute inspect --json {other}"))["cpu_energy_j"])
+        rows = alice("compute stats --by name --since 1h --json").splitlines()
+        total = next(row for row in map(json.loads, rows) if row["name"] == "burn")
+        t.assertEqual([2, 1, joules], [total[key] for key in ["jobs", "measured", "energy_j"]])
 
     with subtest("a client follows how many jobs there are"):
         t.assertEqual("no jobs\n", alice("compute counts"))

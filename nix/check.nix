@@ -43,6 +43,10 @@ assert services.compute-pressure.environment.COMPUTE_CPU_PRESSURE == "30";
 assert services.compute-pressure.environment.COMPUTE_IO_PRESSURE == "15";
 assert services.compute-pressure.environment.COMPUTE_MEMORY_PRESSURE == "5";
 assert !(services.compute-pressure.environment ? COMPUTE_GPU_MONITOR);
+# Only the monitor may read the energy counters, though jobs run as its user.
+assert services.compute-pressure.serviceConfig.SupplementaryGroups == [ "compute-energy" ];
+assert !(services.compute-queue.serviceConfig ? SupplementaryGroups);
+assert host.config.users.groups.compute-energy.members == [ ];
 # Returning to sleep, and its polkit rule, are opt-in.
 assert !(services ? compute-return) && !host.config.security.polkit.enable;
 assert

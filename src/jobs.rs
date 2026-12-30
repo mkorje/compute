@@ -1,4 +1,5 @@
 //! Durable job metadata and management commands for the local worker.
+use crate::energy;
 use crate::queue::{self, publish};
 use std::{
     fs::{self, File},
@@ -282,6 +283,9 @@ pub struct Usage<'a> {
     waited: Duration,
     /// When to measure a GPU job's VRAM next, in milliseconds.
     gpu: Option<u64>,
+    energy: energy::Meter,
+    /// When to record its energy next, in milliseconds.
+    record_energy: u64,
 }
 impl<'a> Usage<'a> {
     pub fn new(
@@ -307,6 +311,8 @@ impl<'a> Usage<'a> {
             contained: false,
             waited: Duration::ZERO,
             gpu: gpu.then_some(0),
+            energy: energy::Meter::new(dir, gpu),
+            record_energy: 0,
         }
     }
     /// Leave TIME out of the job's running time.
@@ -332,6 +338,14 @@ impl<'a> Usage<'a> {
                     .find_map(|l| l.strip_prefix("usage_usec ")?.parse::<u64>().ok())
                     .unwrap_or(0);
                 put(self.dir, "cpu_us", self.cpu + cpu);
+                let parked = self.dir.join(queue::GPU_PARKED).exists();
+                self.energy.tick(ms, cpu, parked);
+                if force || ms >= self.record_energy {
+                    self.record_energy = ms + 10_000;
+                    for (name, joules) in self.energy.used() {
+                        put(self.dir, name, joules);
+                    }
+                }
                 if let Some(busy) = stretch(self.stretch, (ms, cpu), force) {
                     let time = ms - self.stretch.0;
                     self.stretch = (ms, cpu);
@@ -769,7 +783,15 @@ fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
         fields.push((key, number(d, key).to_string()));
     }
     // Workers measure these only for jobs in a cgroup of their own.
-    for key in [HELD, PEAK_HELD, PEAK_VRAM, PEAK_CPU, STARVED] {
+    for key in [
+        HELD,
+        PEAK_HELD,
+        PEAK_VRAM,
+        PEAK_CPU,
+        STARVED,
+        energy::CPU,
+        energy::GPU,
+    ] {
         fields.push((key, json_number(d, key)));
     }
     // A scheduler's copy of the submission leaves this out.
