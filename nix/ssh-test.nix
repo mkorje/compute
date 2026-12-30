@@ -553,6 +553,38 @@ pkgs.testers.runNixOSTest {
         for job in [away, here]:
             alice(f"compute clean {job}")
 
+    with subtest("a directory that is submitted again sends only what changed"):
+        alice("mkdir -p again/sub && head -c 16M /dev/urandom > again/sub/data && echo data > again/input")
+        worker1.succeed(f"touch {central}/paused")
+
+        def resubmit(options=""):
+            return alice(f"compute submit {options} --input again --no-checkpoint -- cat input").strip()
+
+        first = resubmit()
+        sent = "cat /sys/class/net/eth1/statistics/tx_bytes"
+        before = int(client.succeed(sent))
+        # A file keeps its time and mode, whatever the earlier copy has.
+        alice("sh -c 'echo edited > again/input && echo new > again/more && chmod 600 again/more'")
+        second = resubmit()
+        alice("sh -c 'rm again/more && chmod 600 again/sub/data && touch -d @1000000000 again/sub/data'")
+        third = resubmit("--release-input")
+        t.assertLess(int(client.succeed(sent)) - before, 4 << 20)
+        tree = {job: f"{central}/{job}/work" for job in [first, second, third]}
+        worker1.succeed(
+            f"test {tree[first]}/sub/data -ef {tree[second]}/sub/data",
+            f"cmp {tree[first]}/sub/data {tree[third]}/sub/data",
+            f"test ! -e {tree[third]}/more",
+            f"test -z \"$(ls -d {central}/.offer-* {central}/.upload-* 2>/dev/null)\"",
+        )
+        times = worker1.succeed(f"stat -c '%a %Y' {tree[third]}/sub/data {tree[second]}/sub/data").splitlines()
+        t.assertEqual(times[0], "600 1000000000")
+        t.assertTrue(times[1].startswith("644 ") and times[1] != "644 1000000000", times)
+        worker1.succeed(f"rm {central}/paused", tick)
+        alice(f"timeout 150 compute wait {first} {second} {third}")
+        for job, output in [(first, "data"), (second, "edited"), (third, "edited")]:
+            t.assertEqual(alice(f"compute logs {job}").strip(), output)
+            alice(f"compute clean {job}")
+
     with subtest("a running job's working tree can be fetched from a snapshot"):
         steps = "echo half > partial; while ! test -e finish; do sleep 1; done; echo whole > partial"
         job = alice(f"compute submit --host worker2 --input project --no-checkpoint -- sh -c '{steps}'").strip()

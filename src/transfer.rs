@@ -112,18 +112,32 @@ pub fn upload_token() -> Result<String> {
 
 pub fn stage(root: &str, host: Option<&OsStr>, input: &Path) -> Result<String> {
     let token = upload_token()?;
-    stage_as(&token, root, host, input, false)?;
+    let source = host.and_then(|_| crate::offer::source(input));
+    let held = source.as_deref().map_or(Held::Nothing, Held::Perhaps);
+    stage_as(&token, root, host, input, held)?;
     Ok(token)
 }
 
-/// Copy INPUT to the upload TOKEN. If the receiver holds an OFFERED copy of
-/// it, send only what differs.
+/// What the receiver of an upload may hold of it already.
+#[derive(Clone, Copy)]
+pub enum Held<'a> {
+    Nothing,
+    /// The copy of it that was offered to the receiver and is claimed for this
+    /// upload.
+    Offered,
+    /// Inputs that resemble it. The receiver finds them by this name and says
+    /// whether it has any.
+    Perhaps(&'a str),
+}
+
+/// Copy INPUT to the upload TOKEN, and send only what differs from what the
+/// receiver has HELD.
 pub fn stage_as(
     token: &str,
     root: &str,
     host: Option<&OsStr>,
     input: &Path,
-    offered: bool,
+    held: Held,
 ) -> Result<()> {
     let input = input.canonicalize()?;
     if !input.is_dir() {
@@ -134,19 +148,21 @@ pub fn stage_as(
     }
     let dest = location(root, host, &format!(".upload-{token}"))?;
     let bytes = crate::jobs::size(&input);
-    let (mut _held, mut claim) = (None, None);
-    match host {
+    let (mut _space, mut claim, mut based) = (None, None, false);
+    match (host, held) {
         // An offered copy already has its space.
-        Some(_) if offered => {}
-        Some(host) => {
-            _held = Some(crate::storage::hold(
-                host.to_str().ok_or("invalid alias")?,
-                root == queue::DEFAULT_ROOT,
-                token,
-                bytes,
-            )?);
+        (Some(_), Held::Offered) => based = true,
+        (Some(host), _) => {
+            let name = match held {
+                Held::Perhaps(name) => Some(name),
+                _ => None,
+            };
+            let host = host.to_str().ok_or("invalid alias")?;
+            let worker = root == queue::DEFAULT_ROOT;
+            let (space, found) = crate::storage::hold(host, worker, token, bytes, name)?;
+            (_space, based) = (Some(space), found);
         }
-        None => claim = crate::storage::admit(&queue::root(), token, bytes)?,
+        (None, _) => claim = crate::storage::admit(&queue::root(), token, bytes)?,
     }
     let mut source = input.into_os_string();
     source.push("/");
@@ -157,7 +173,7 @@ pub fn stage_as(
     } else {
         None
     };
-    let basis = offered.then(|| crate::offer::basis(token));
+    let basis = based.then(|| crate::offer::basis(token));
     let mut cmd = rsync(
         &source,
         &dest,

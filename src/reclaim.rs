@@ -116,7 +116,7 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
                 crate::transfer::discard(&entry.path())?;
             } else if !scheduler && stale_input(&name, changed, now) && !is_needed(&name, &needed) {
                 retire_input(root, &name)?;
-            } else if !scheduler && stale_offer(&name, changed, now) {
+            } else if stale_offer(&name, changed, now) {
                 crate::btrfs::remove(&entry.path())?;
             } else {
                 continue;

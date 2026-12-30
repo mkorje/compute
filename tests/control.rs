@@ -19,7 +19,10 @@ impl Queue {
 
     fn compute(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_compute"));
-        if !args[0].starts_with("queue-") {
+        if !["queue-", "scheduler-"]
+            .iter()
+            .any(|role| args[0].starts_with(role))
+        {
             cmd.arg("worker");
         }
         // The host may be a deployed worker with its own policy and monitor.
@@ -1971,6 +1974,74 @@ fn arrays_expand_once_and_deliver_independent_indices() {
         hub.hub(&["inspect", &retry, "--json"])
             .contains("\"array_index\":1")
     );
+}
+
+#[test]
+fn an_upload_goes_by_the_last_inputs_from_the_same_place() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let hub = Queue::new("resembling");
+    let ask = |key: &str, source: &str| {
+        let output = hub
+            .compute(&["scheduler-space", "queue", "hold", key, "4", source])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().contains("basis")
+    };
+    let hold = |key: &str, rest: &[&str]| {
+        let mut child = hub
+            .compute(&[&["queue-hold", "auto", "0", key], rest].concat())
+            .env("COMPUTE_WORKERS", "desktop")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(&7u64.to_be_bytes()).unwrap();
+        pipe.write_all(b"0\0true\0").unwrap();
+        drop(pipe);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let (here, there) = ("0123456789abcdef", "fedcba9876543210");
+    let [first, second, third] = ["a", "b", "c"].map(|digit| digit.repeat(32));
+    let path = |kind: &str, key: &str| hub.0.join(format!(".{kind}-{key}"));
+    assert!(!ask(&first, here));
+    fs::create_dir(path("upload", &first)).unwrap();
+    fs::write(path("upload", &first).join("input"), "data").unwrap();
+    let job = hold(&first, &[&format!("from={here}")]);
+    let input = hub.0.join(&job).join("work/input");
+    // Another directory, or none at all, has nothing to go by.
+    assert!(!ask(&second, there) && !ask(&second, "../../etc"));
+    assert!(!path("offer", &second).exists());
+    assert!(ask(&second, here));
+    let basis = path("offer", &second).join("input");
+    assert_eq!(read(&basis), "data");
+    // A Btrfs subvolume shares its data in another way.
+    if input.parent().unwrap().metadata().unwrap().ino() != 256 {
+        assert_eq!(
+            basis.metadata().unwrap().ino(),
+            input.metadata().unwrap().ino()
+        );
+    }
+    // The job that gets the upload removes what it went by.
+    fs::create_dir(path("upload", &second)).unwrap();
+    fs::hard_link(&basis, path("upload", &second).join("input")).unwrap();
+    let next = hold(&second, &[&format!("from={here}")]);
+    assert!(!path("offer", &second).exists());
+    // A fork is as good as the job it copies, even once that is gone.
+    let fork = hold(&next, &[]);
+    for id in [&job, &next] {
+        hub.hub(&["cancel", id]);
+        hub.hub(&["clean", id]);
+    }
+    assert!(ask(&third, here));
+    assert_eq!(read(&path("offer", &third).join("input")), "data");
+    // An upload that failed leaves this behind for a day.
+    assert!(hub.0.join(&fork).join("work/input").exists());
 }
 
 #[test]

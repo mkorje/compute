@@ -1201,16 +1201,9 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             let id = if queue::scheduling() {
                 let (host, wake) = target.split_once(' ').ok_or("missing original target")?;
                 let release = d.join(crate::scheduler::RELEASE).exists();
-                let origin = crate::scheduler::origin(&d);
-                crate::scheduler::hold(
-                    &command,
-                    Some(&token),
-                    Some(&origin),
-                    host,
-                    wake == "1",
-                    release,
-                    None,
-                )?
+                let lineage = crate::scheduler::Lineage::of(&d);
+                let input = Some(lineage.input(&token));
+                crate::scheduler::hold(&command, input, host, wake == "1", release)?
             } else {
                 queue::enqueue(&command, Some(&token))?
             };

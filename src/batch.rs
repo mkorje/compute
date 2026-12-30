@@ -2,7 +2,8 @@
 //! follows the ordinary placement, delivery, recovery and retention paths.
 use crate::{
     params::{self, Sweep},
-    queue, scheduler,
+    queue,
+    scheduler::{self, Input},
 };
 use std::{
     fs::{self, File},
@@ -53,12 +54,10 @@ fn rollback(root: &Path) -> Result<()> {
 
 pub fn submit(
     data: &[u8],
-    input: Option<&str>,
-    origin: Option<&str>,
+    input: Option<Input>,
     target: &str,
     wake: bool,
     release: bool,
-    offer: Option<&str>,
 ) -> Result<String> {
     let root = queue::root();
     let _guard = lock(&root)?;
@@ -114,7 +113,7 @@ pub fn submit(
             let token = if offset > 0 && input.is_some() {
                 Some(scheduler::clone_input(&root.join(&ids[0]))?)
             } else {
-                input.map(str::to_owned)
+                input.map(|input| input.key.to_owned())
             };
             if let Err(err) = queue::store(
                 &job.encode(),
@@ -131,9 +130,16 @@ pub fn submit(
             }
             // Every element copies the first's inputs, which may themselves
             // copy another job's.
-            if input.is_some() {
-                let origin = origin.unwrap_or(&ids[0]);
+            if let Some(input) = input {
+                let origin = input.origin.unwrap_or(&ids[0]);
                 queue::publish(&root.join(id), scheduler::ORIGIN, origin.as_bytes())?;
+                // Whichever element reaches the submitting host first takes it.
+                if let Some(offer) = input.offer {
+                    queue::publish(&root.join(id), scheduler::OFFER, offer.as_bytes())?;
+                }
+                if let Some(source) = input.source.filter(|s| crate::offer::is_source(s)) {
+                    queue::publish(&root.join(id), crate::offer::SOURCE, source.as_bytes())?;
+                }
             }
             if !job.meta.dependencies.is_empty() {
                 queue::publish(
@@ -144,10 +150,6 @@ pub fn submit(
             }
             if release && input.is_some() {
                 queue::publish(&root.join(id), scheduler::RELEASE, b"")?;
-            }
-            // Whichever element reaches the submitting host first takes it.
-            if let Some(offer) = offer.filter(|_| input.is_some()) {
-                queue::publish(&root.join(id), scheduler::OFFER, offer.as_bytes())?;
             }
         }
         Ok(())

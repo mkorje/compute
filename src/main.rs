@@ -227,7 +227,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     if first == "queue-hold" {
         let target = word(&mut args)?;
         let wake = word(&mut args)?;
-        let mut origin = None;
+        let mut forked = None;
         let token = match args.next() {
             None => None,
             Some(arg) => {
@@ -235,30 +235,40 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 // A job ID asks for a copy of that job's original inputs.
                 if queue::is_id(&token) {
                     let copy = scheduler::fork_input(&token, &target)?;
-                    origin = Some(scheduler::origin(&queue::root().join(&token)));
+                    forked = Some(scheduler::Lineage::of(&queue::root().join(&token)));
                     Some(copy)
                 } else {
                     Some(token)
                 }
             }
         };
-        // Older clients leave out what follows, and older schedulers ignore
-        // the offer.
-        let release = args.next().is_some_and(|arg| arg == "release");
+        // Older clients leave out what follows. Older schedulers ignore the
+        // offer, and any word before it but the first of these.
+        let fate = args
+            .next()
+            .map_or(Ok(String::new()), |arg| arg.into_string());
+        let fate = fate.map_err(|_| INVALID)?;
         let offer = args
             .next()
             .map(|key| key.into_string().map_err(|_| INVALID))
             .transpose()?;
+        let input = token.as_deref().map(|key| match &forked {
+            Some(lineage) => lineage.input(key),
+            None => scheduler::Input {
+                key,
+                origin: None,
+                offer: offer.as_deref(),
+                source: fate.strip_prefix(offer::FROM),
+            },
+        });
         println!(
             "{}",
             scheduler::hold(
                 &queue::payload()?,
-                token.as_deref(),
-                origin.as_deref(),
+                input,
                 &target,
                 wake == "1",
-                release,
-                offer.as_deref(),
+                fate == "release",
             )?
         );
         return Ok(ExitCode::SUCCESS);

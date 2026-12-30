@@ -629,10 +629,11 @@ exchanged 114 KB in 1.2 seconds.
   restore removes newer and partial DMTCP generations first, and CRIU's
   supervisor removes them when it starts and after each dump. A job that
   never resumes keeps its partial images until it is cleaned.
-- [ ] Send only what changed when a new submission's inputs resemble those of
-  an earlier one. A client sends them whole now, unless it names that job
-  with `--input-from`. rsync can compare them with a copy that the receiver
-  still has.
+- [x] Send only what changed when a new submission's inputs resemble those of
+  an earlier one. The scheduler finds the last job whose inputs came from the
+  same directory of the same host, and rsync compares checksums with them.
+  Unchanged files are links to the earlier copy. See `src/offer.rs`. The SSH VM
+  submits a directory again after a change.
 
 ### 8.2. Host RAM for GPU parking and checkpoints · critical
 

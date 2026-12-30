@@ -18,9 +18,14 @@
 //! of its own copy. Again rsync checks them against the scheduler's copy and
 //! sends the rest. Anyone on the host can reach the socket, so the client
 //! must name a grant, which it receives through the scheduler.
+//!
+//! The scheduler also has something to go by when a client submits the same
+//! directory again. It sets the inputs of the last job from there aside for the
+//! new upload, as if they had been offered.
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, FileTimes, OpenOptions, Permissions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -282,6 +287,72 @@ fn copy_file(
     copy.set_permissions(Permissions::from_mode(meta.permissions().mode() & 0o777))?;
     copy.set_times(FileTimes::new().set_modified(meta.modified()?))?;
     Ok(copied)
+}
+
+/// On the scheduler, what the inputs of a job were copied from, as `source`
+/// names it.
+pub const SOURCE: &str = "input_source";
+
+/// Comes before that name when a client submits a job.
+pub const FROM: &str = "from=";
+
+/// A name for the directory INPUT on this host, which tells the scheduler
+/// that two submissions may resemble each other. It reveals nothing else, and
+/// a client that names a directory otherwise only sends all of it again.
+pub fn source(input: &Path) -> Option<String> {
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let mut hasher = DefaultHasher::new();
+    (host, input.canonicalize().ok()?).hash(&mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
+}
+
+/// Whether NAME could come from `source`.
+pub fn is_source(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The last job on this scheduler whose inputs came from SOURCE and are still
+/// here, and those inputs.
+pub fn latest(root: &Path, source: &str) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    if !is_source(source) {
+        return Ok(None);
+    }
+    let jobs = queue::ids(root)?.into_iter().rev().map(|id| root.join(id));
+    Ok(jobs
+        .filter(|dir| crate::jobs::read(dir, SOURCE) == source)
+        .find_map(|dir| crate::scheduler::inputs(&dir).map(|tree| (dir, tree))))
+}
+
+/// On the scheduler, set the inputs of the last job from the source NAME aside
+/// for the upload KEY, so that rsync links the files which are still the same.
+/// Nobody changes those in place. Returns whether there are any.
+pub fn set_aside(root: &Path, name: &str, key: &str) -> Result<bool> {
+    crate::scheduler::token(key)?;
+    if !queue::scheduling() {
+        return Ok(false);
+    }
+    let Some((_, tree)) = latest(root, name)? else {
+        return Ok(false);
+    };
+    let lock = crate::reclaim::upload_lock(root)?;
+    lock.lock_shared()?;
+    let basis = held(root, key);
+    if basis.symlink_metadata().is_ok() {
+        return Err("upload already has an offer".into());
+    }
+    // The job may be cleaned meanwhile, which leaves less to go by.
+    if let Err(err) = crate::btrfs::link_tree(&tree, &basis) {
+        if basis.symlink_metadata().is_ok() {
+            crate::btrfs::remove(&basis)?;
+        }
+        return Err(err.into());
+    }
+    Ok(true)
+}
+
+/// Whether the upload KEY had files to go by.
+pub fn based(key: &str) -> bool {
+    crate::scheduler::token(key).is_ok() && held(&queue::root(), key).symlink_metadata().is_ok()
 }
 
 /// The directory whose files rsync may link into the upload KEY, relative to

@@ -1,4 +1,4 @@
-use crate::{queue, select, transfer};
+use crate::{queue, scheduler::Lineage, select, transfer};
 use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -326,26 +326,25 @@ fn submit(action: &str, args: &[OsString], remote: Option<OsString>) -> Result<(
         .as_ref()
         .filter(|_| remote.is_some())
         .and_then(|path| crate::offer::start(path.as_ref(), target));
+    // A later submission of the same directory can go by these inputs, unless
+    // the scheduler is to drop them.
+    let source = input
+        .as_ref()
+        .filter(|_| remote.is_some() && !release)
+        .and_then(|path| crate::offer::source(path.as_ref()));
     let mut upload = input
         .map(|path| transfer::stage(queue::SCHEDULER_ROOT, remote.as_deref(), path.as_ref()))
         .transpose()?;
     let offer = offer.and_then(crate::offer::Offer::settle);
     let Some(host) = remote else {
         let id = if queue::scheduling() {
-            let mut origin = None;
+            let mut lineage = Lineage::default();
             if let Some(source) = &fork {
                 upload = Some(crate::scheduler::fork_input(source, target)?);
-                origin = Some(crate::scheduler::origin(&queue::root().join(source)));
+                lineage = Lineage::of(&queue::root().join(source));
             }
-            crate::scheduler::hold(
-                &data,
-                upload.as_deref(),
-                origin.as_deref(),
-                target,
-                wake,
-                release,
-                None,
-            )?
+            let input = upload.as_deref().map(|key| lineage.input(key));
+            crate::scheduler::hold(&data, input, target, wake, release)?
         } else if fork.is_some() {
             return Err("--input-from needs a scheduler".into());
         } else {
@@ -361,10 +360,10 @@ fn submit(action: &str, args: &[OsString], remote: Option<OsString>) -> Result<(
         .arg(if wake { "1" } else { "0" })
         // The scheduler clones a job's inputs in place of an upload.
         .args(upload.or(fork))
-        .args(if release {
-            Some("release")
-        } else {
-            offer.as_ref().map(|_| "keep")
+        .args(match &source {
+            Some(source) => Some(format!("{}{source}", crate::offer::FROM)),
+            None if release => Some("release".into()),
+            None => offer.as_ref().map(|_| "keep".into()),
         })
         .args(offer);
     let mut ssh = ssh.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;

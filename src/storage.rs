@@ -260,24 +260,35 @@ pub const HOLD: &str = "hold";
 /// Claim BYTES in the queue of HOST for the upload KEY, or fail. Only the
 /// peer knows its configured reserve and which filesystem backs the
 /// destination. A host from before claims only says how much it has.
+///
+/// If the upload may resemble inputs that HOST finds by the name HELD, also
+/// have it set those aside, and return whether it did. An older host only says
+/// how much space it has then.
 pub fn hold(
     host: &str,
     worker: bool,
     key: &str,
     bytes: u64,
-) -> Result<Remote, Box<dyn std::error::Error>> {
+    held: Option<&str>,
+) -> Result<(Remote, bool), Box<dyn std::error::Error>> {
     let mut cmd = prober(host, worker);
-    cmd.args(["queue", HOLD, key, &bytes.to_string()]);
+    cmd.args(["queue", HOLD, key, &bytes.to_string()])
+        .args(held);
     let (answer, remote) = Remote::ask(&mut cmd, "")?;
-    let free: u64 = answer
-        .trim()
-        .parse()
-        .map_err(|_| "remote disk probe failed")?;
+    let mut words = answer.split_whitespace();
+    let free: u64 = words
+        .next()
+        .and_then(|word| word.parse().ok())
+        .ok_or("remote disk probe failed")?;
     if free <= bytes {
         return Err("insufficient disk space for input".into());
     }
-    Ok(remote)
+    Ok((remote, words.next() == Some(BASIS)))
 }
+
+/// Follows the free space in the answer of a host that has set inputs aside
+/// for an upload to go by.
+const BASIS: &str = "basis";
 
 /// How much space the result of job ID on worker HOST needs, without the
 /// inputs it left alone if those will be LINKED. A worker from before this
@@ -328,11 +339,22 @@ pub fn store(
 /// Answer a peer's disk probe for TARGET with the OPTIONS it gave.
 pub fn answer(target: &str, options: &[&str]) -> io::Result<()> {
     match (target, options) {
-        ("queue", [HOLD, key, bytes]) => {
+        ("queue", [HOLD, key, bytes, held @ ..]) => {
             let bytes = bytes.parse().map_err(io::Error::other)?;
             let root = crate::queue::root();
             let (free, claim) = claim(&root, key, bytes, || probe(target, false))?;
-            println!("{free}");
+            // Without these, the sender sends everything.
+            let found = free > bytes
+                && held.first().is_some_and(|name| {
+                    crate::offer::set_aside(&root, name, key).unwrap_or_else(|err| {
+                        // cp names each file that it misses.
+                        let err = err.to_string();
+                        let why = err.lines().next().unwrap_or_default();
+                        eprintln!("compute: cannot compare the input with an earlier one: {why}");
+                        false
+                    })
+                });
+            println!("{free} {}", if found { BASIS } else { "" });
             if let Some(claim) = claim {
                 // The process that receives the upload notes what arrives.
                 room::hold(&claim, || None);

@@ -119,6 +119,10 @@ read it. The client compares the files with the scheduler's copy.
 
 Set `systemd.sockets.compute-offer.enable = false` to turn both off.
 
+With each input a client sends the scheduler a hash of its host's name and
+the directory's path, so that the scheduler can find earlier inputs from the
+same place.
+
 Local users can also read how many bytes each transfer to the host has yet
 to receive, in `/run/compute-transfers`.
 

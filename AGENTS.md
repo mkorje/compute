@@ -111,6 +111,11 @@ All client jobs go through one scheduler.
   saves a transfer, and the scheduler's copy stays the job's input: the
   worker renames the offer to the upload's key, so that no other upload
   can link its files, and rsync links those whose checksums match.
+- The scheduler keeps with each upload a hash of the host and directory that
+  it came from. When it is asked for space for another one from there, it sets
+  the inputs of the last such job aside as if they had been offered, and says
+  so in its answer. These are links, so rsync shares unchanged files between
+  jobs, whose trees nobody changes in place. scheduler::hold syncs them.
 - A fetch reverses this when the job ran on the client's host: the worker
   passes the open files of its result, and the client copies them for rsync
   to check against the scheduler's. The worker's copy may be partial, since

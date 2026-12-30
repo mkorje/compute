@@ -54,6 +54,13 @@ job's working directory. Send a directory that holds only what the job
 needs. rsync skips links that point outside the tree. The worker queues
 the job only once the copy has succeeded.
 
+If you submit the same directory again from the same host, only what has
+changed crosses the network, as long as the scheduler has the inputs of an
+earlier job from there. Files that are still the same then take no more
+space on the scheduler either. The client reads every file to compare
+checksums. Jobs with `--release-input` profit from earlier jobs, but not
+later jobs from them.
+
 When the job ends, the scheduler collects its working tree. Inputs that
 the job left unchanged do not cross the network again: the scheduler
 compares checksums and links those files from its own copy. With

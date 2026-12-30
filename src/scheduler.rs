@@ -174,26 +174,71 @@ pub fn fork_input(source: &str, target: &str) -> Result<String> {
     clone_input(&dir)
 }
 
-/// Hold a job for placement. ORIGIN names the job whose original inputs
-/// INPUT copies, if not its own. OFFER names the copy of INPUT that the
-/// client handed to the worker on its own host, if any.
+/// The inputs of a new job.
+#[derive(Clone, Copy)]
+pub struct Input<'a> {
+    /// The key of their upload.
+    pub key: &'a str,
+    /// The job whose original inputs they copy, if not its own.
+    pub origin: Option<&'a str>,
+    /// The copy that the client handed to the worker on its own host, if any.
+    pub offer: Option<&'a str>,
+    /// What the client copied them from, if it says so.
+    pub source: Option<&'a str>,
+}
+
+/// Where the inputs of a fork or retry come from.
+#[derive(Default)]
+pub struct Lineage {
+    origin: Option<String>,
+    source: Option<String>,
+}
+
+impl Lineage {
+    /// Those of the job in DIR.
+    pub fn of(dir: &Path) -> Self {
+        Self {
+            origin: Some(origin(dir)),
+            source: Some(read(dir, crate::offer::SOURCE)),
+        }
+    }
+
+    /// The copy of the job's inputs with KEY.
+    pub fn input<'a>(&'a self, key: &'a str) -> Input<'a> {
+        Input {
+            key,
+            origin: self.origin.as_deref(),
+            offer: None,
+            source: self.source.as_deref(),
+        }
+    }
+}
+
+/// Hold a job for placement.
 pub fn hold(
     data: &[u8],
-    input: Option<&str>,
-    origin: Option<&str>,
+    input: Option<Input>,
     target: &str,
     wake: bool,
     release: bool,
-    offer: Option<&str>,
 ) -> Result<String> {
-    let result = offer
-        .map_or(Ok(()), token)
+    let settle = |input: Input| {
+        input.offer.map_or(Ok(()), token)?;
+        // rsync syncs only the files it receives, not the links.
+        if crate::offer::based(input.key) {
+            transfer::sync(&queue::root())?;
+            crate::offer::discard(input.key)?;
+        }
+        Ok(())
+    };
+    let result = input
+        .map_or(Ok(()), settle)
         .and_then(|()| eligible(target))
-        .and_then(|_| crate::batch::submit(data, input, origin, target, wake, release, offer));
+        .and_then(|_| crate::batch::submit(data, input, target, wake, release));
     if result.is_err()
-        && let Some(key) = input
+        && let Some(input) = input
     {
-        discard_upload(key);
+        discard_upload(input.key);
     }
     result
 }
@@ -265,7 +310,11 @@ fn stage_inputs(dir: &Path, id: &str, host: &str) -> Result<String> {
         queue::DEFAULT_ROOT,
         Some(host.as_ref()),
         &work,
-        offered,
+        if offered {
+            transfer::Held::Offered
+        } else {
+            transfer::Held::Nothing
+        },
     )?;
     if shared {
         quiet("queue-keep", &origin);

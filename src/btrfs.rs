@@ -282,6 +282,17 @@ pub fn reflink(source: &Path, target: &Path) -> io::Result<()> {
         .arg(target))
 }
 
+/// Make TARGET a plain directory with the files of the tree SOURCE, which nobody
+/// may change in place. They are links, or if SOURCE is a subvolume, which links
+/// cannot leave, copies that share its data.
+pub fn link_tree(source: &Path, target: &Path) -> io::Result<()> {
+    if native(source)? {
+        return reflink(source, target);
+    }
+    let mut cp = Command::new("cp");
+    run(cp.args(["-al", "--"]).arg(source).arg(target))
+}
+
 /// Whether the open directory SOURCE is a Btrfs subvolume, which freeze
 /// snapshots atomically.
 pub fn native_dir(source: &File) -> io::Result<bool> {
