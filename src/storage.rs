@@ -9,7 +9,8 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn headroom(stats: &str, policy: &str) -> io::Result<u64> {
+/// What STATS leave free beyond the reserve in POLICY, or beyond its given PART.
+fn headroom(stats: &str, policy: &str, part: u64) -> io::Result<u64> {
     let mut fields = stats.split_whitespace().map(str::parse::<u64>);
     let mut next = || {
         fields
@@ -27,17 +28,23 @@ fn headroom(stats: &str, policy: &str) -> io::Result<u64> {
             .map_err(io::Error::other)?
             .saturating_mul(1 << 20),
     };
-    Ok(free.saturating_sub(reserve))
+    Ok(free.saturating_sub(reserve / part))
 }
 
 pub fn available(path: &Path) -> io::Result<u64> {
-    let (quota, disk) = limits(path)?;
+    let (quota, disk) = limits(path, 1)?;
     Ok(quota.min(disk))
 }
 
+/// Whether half of the reserve at PATH is gone too. An image may take some of
+/// the reserve rather than stay unfinished, since that would take it for good.
+pub fn exhausted(path: &Path) -> bool {
+    limits(path, 2).is_ok_and(|(quota, disk)| quota.min(disk) == 0)
+}
+
 // What the queue's quota leaves at PATH, if that lies in the queue, and what
-// its filesystem does.
-fn limits(path: &Path) -> io::Result<(u64, u64)> {
+// its filesystem does, beyond the given PART of the reserve.
+fn limits(path: &Path, part: u64) -> io::Result<(u64, u64)> {
     let on_queue = path.starts_with(crate::queue::DEFAULT_ROOT);
     let quota = if on_queue && crate::resources::policy("qgroup").is_some_and(|s| !s.is_empty()) {
         let counter = |name: &str| -> io::Result<u64> {
@@ -50,7 +57,7 @@ fn limits(path: &Path) -> io::Result<(u64, u64)> {
         let limit = counter("max_referenced")?;
         limit
             .saturating_sub(counter("referenced")?)
-            .saturating_sub((limit / 20).min(64 << 20))
+            .saturating_sub((limit / 20).min(64 << 20) / part)
     } else {
         u64::MAX
     };
@@ -73,6 +80,7 @@ fn limits(path: &Path) -> io::Result<(u64, u64)> {
             .or(crate::resources::policy("diskReserve"))
             .as_deref()
             .unwrap_or("0"),
+        part,
     )?;
     Ok((quota, disk))
 }
@@ -202,7 +210,7 @@ fn enough(path: &Path, free: u64, bytes: u64) -> io::Result<()> {
 
 /// The space at PATH that no transfer under way still needs.
 pub fn vacant(path: &Path) -> io::Result<u64> {
-    let (quota, disk) = limits(path)?;
+    let (quota, disk) = limits(path, 1)?;
     let rest = disk.saturating_sub(room::claimed(path, false));
     Ok(match quota {
         u64::MAX => rest,
@@ -473,12 +481,16 @@ mod tests {
     #[test]
     fn budget_is_in_bytes_and_saturates() {
         assert_eq!(
-            headroom("4096 1000000 500000", "auto").unwrap(),
+            headroom("4096 1000000 500000", "auto", 1).unwrap(),
             450000 * 4096
         );
-        assert_eq!(headroom("4096 1000 1", "auto").unwrap(), 0);
-        assert_eq!(headroom("4096 1000 300", "1").unwrap(), 44 * 4096);
-        assert!(headroom("0 x", "0").is_err());
+        assert_eq!(
+            headroom("4096 1000000 500000", "auto", 2).unwrap(),
+            475000 * 4096
+        );
+        assert_eq!(headroom("4096 1000 1", "auto", 1).unwrap(), 0);
+        assert_eq!(headroom("4096 1000 300", "1", 1).unwrap(), 44 * 4096);
+        assert!(headroom("0 x", "0", 1).is_err());
         available(Path::new(".")).unwrap();
     }
 

@@ -331,6 +331,9 @@ All client jobs go through one scheduler.
 - src/shutdown.rs requests a fresh image before planned stops. DMTCP can
   acknowledge a checkpoint before the writer finishes, so wait for
   publication. It refuses requests during a periodic checkpoint, so retry.
+  Wait for as long as the image grows, except in a planned stop. The drain's
+  watch loop stands still meanwhile, so queue::save keeps up what cannot wait
+  that long: cancellation, the time limit, the disk reserve and memory.
 - Preflight stops each checkpointed job once, early, to test a restore
   through the pause path, and blames a failure soon after that restore on
   the checkpoint. Its submission field is sent only when set, since older

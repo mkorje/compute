@@ -1524,7 +1524,13 @@ impl Preflight {
             && Self::state(dir) == "testing"
     }
 
-    fn check(&mut self, dir: &Path, child: &mut Child) -> Result<Option<Outcome>> {
+    fn check(
+        &mut self,
+        root: &Path,
+        dir: &Path,
+        child: &mut Child,
+        usage: &mut crate::jobs::Usage<'_>,
+    ) -> Result<Option<Outcome>> {
         let Some(after) = self.after else {
             return Ok(None);
         };
@@ -1556,8 +1562,8 @@ impl Preflight {
         else {
             return Ok(None);
         };
-        match crate::shutdown::request(&runtime) {
-            Ok(()) => {
+        match save(root, dir, &runtime, usage) {
+            Ok(true) => {
                 // Without the record, a failed restore would go unexplained.
                 if let Err(err) = publish(dir, PREFLIGHT, b"testing") {
                     note(dir, &format!("cannot test a restore: {err}"));
@@ -1570,6 +1576,7 @@ impl Preflight {
                 note(dir, "stopped after a checkpoint to test a restore from it");
                 Ok(Some(Outcome::Paused))
             }
+            Ok(false) => Ok(None),
             // The watch loop handles a job that the attempt ended.
             Err(_) if child.try_wait()?.is_some() => Ok(None),
             Err(err) => {
@@ -2041,11 +2048,7 @@ fn watch(
             probe = Instant::now() + Duration::from_secs(1);
             let spared = requests.check.as_ref().map(|check| check.process.id());
             supervise::reap_orphans(&[child.id(), spared.unwrap_or(0)])?;
-            if let Some(shortfall) = crate::pressure::shortfall()
-                && let Err(err) = choose_victims(root, shortfall)
-            {
-                eprintln!("compute: cannot choose jobs to free memory: {err}");
-            }
+            relieve(root);
             if usage.contained
                 && let Some(group) = usage.group()
                 && let Err(err) = contain(root, dir, group)
@@ -2099,8 +2102,9 @@ fn watch(
             && crate::shutdown::registered(&runtime)
         {
             let _ = fs::remove_file(dir.join("checkpoint"));
-            match crate::shutdown::request(&runtime) {
-                Ok(()) => note(dir, "manual checkpoint complete"),
+            match save(root, dir, &runtime, usage) {
+                Ok(true) => note(dir, "manual checkpoint complete"),
+                Ok(false) => {}
                 Err(e) => {
                     note(dir, &format!("manual checkpoint failed: {e}"));
                     // If the job ended meanwhile, that says enough.
@@ -2124,7 +2128,7 @@ fn watch(
             );
             return Ok(Outcome::Paused);
         }
-        if checkpointed && let Some(outcome) = preflight.check(dir, child)? {
+        if checkpointed && let Some(outcome) = preflight.check(root, dir, child, usage)? {
             return Ok(outcome);
         }
         if let Some(pause) = Pause::read(root, dir)
@@ -2142,6 +2146,48 @@ fn watch(
             }
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Choose jobs to pause if the worker runs short of memory.
+fn relieve(root: &Path) {
+    if let Some(shortfall) = crate::pressure::shortfall()
+        && let Err(err) = choose_victims(root, shortfall)
+    {
+        eprintln!("compute: cannot choose jobs to free memory: {err}");
+    }
+}
+
+/// Have the running job in DIR save a checkpoint now, and wait for it.
+/// Returns false if the job is to end first, which the watch loop sees to.
+/// A large image can take many minutes, so do what cannot wait that long.
+fn save(
+    root: &Path,
+    dir: &Path,
+    runtime: &Path,
+    usage: &mut crate::jobs::Usage<'_>,
+) -> Result<bool> {
+    let mut over = false;
+    let mut probe = Instant::now();
+    let saved = crate::shutdown::request(runtime, &mut || {
+        over = dir.join("cancel").exists() || usage.tick(false);
+        if over {
+            return Err("the job is to end".into());
+        }
+        if Instant::now() >= probe {
+            probe = Instant::now() + Duration::from_secs(1);
+            relieve(root);
+            // The watch loop then suspends the job.
+            if crate::storage::exhausted(root) {
+                return Err("the disk is almost full".into());
+            }
+        }
+        Ok(())
+    });
+    if over {
+        Ok(false)
+    } else {
+        saved.map(|()| true)
     }
 }
 
@@ -2372,8 +2418,8 @@ fn pause_running(
         && let Some(runtime) = crate::shutdown::runtime()
         && crate::shutdown::registered(&runtime)
     {
-        match crate::shutdown::request(&runtime) {
-            Ok(()) => {
+        match save(root, dir, &runtime, usage) {
+            Ok(true) => {
                 let status = supervise::kill_all(child)?;
                 if evicting {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
@@ -2386,6 +2432,7 @@ fn pause_running(
                 note(dir, "paused after a checkpoint");
                 return Ok(Some(Outcome::Paused));
             }
+            Ok(false) => return Ok(None),
             // The watch loop handles a job that the attempt ended.
             Err(_) if child.try_wait()?.is_some() => return Ok(None),
             Err(err) => {
@@ -3836,24 +3883,28 @@ mod tests {
         crate::snapshot::await_reports(&task).unwrap();
         publish(&dir, PREFLIGHT, b"testing").unwrap();
         let mut child = Command::new("true").spawn().unwrap();
+        let mut usage = crate::jobs::Usage::new(&dir, None, 0, false, false);
+        let mut check =
+            |preflight: &mut Preflight| preflight.check(&dir, &dir, &mut child, &mut usage);
         // The job was started long enough ago to pass.
         let mut preflight = Preflight {
             after: Some(Duration::from_secs(600)),
             restoring: Some(Duration::ZERO),
             since: Instant::now(),
         };
-        assert!(preflight.check(&dir, &mut child).unwrap().is_none());
+        assert!(check(&mut preflight).unwrap().is_none());
         assert_eq!(Preflight::state(&dir), "testing");
         assert!(preflight.failed(&dir));
         // Once back, it has to run for a while.
         fs::remove_file(task.join("restoring")).unwrap();
-        assert!(preflight.check(&dir, &mut child).unwrap().is_none());
+        assert!(check(&mut preflight).unwrap().is_none());
         assert_eq!(Preflight::state(&dir), "testing");
         assert!(preflight.failed(&dir));
         preflight.restoring = Some(Duration::ZERO);
-        assert!(preflight.check(&dir, &mut child).unwrap().is_none());
+        assert!(check(&mut preflight).unwrap().is_none());
         assert_eq!(Preflight::state(&dir), "passed");
         assert!(!preflight.failed(&dir));
+        drop(usage);
         child.wait().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }

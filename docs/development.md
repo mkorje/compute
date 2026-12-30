@@ -102,14 +102,14 @@ monitor holds them.
 
 - `tests/nix.py` runs a checkpointed job in each of the three Nix modes,
   building the project in `tests/nix-project.nix`.
-- `tests/recovery.py` needs a short, reflink-capable path outside `/tmp`
-  and unprivileged user namespaces. In isolated queues, it interrupts jobs
+- `tests/recovery.py` needs a short, reflink-capable path outside `/tmp` and
+  unprivileged user namespaces. In isolated queues, it interrupts jobs
   repeatedly, restores one after a simulated reboot with its clocks
-  continued, and checks a job with a child process, a failed image, a
-  child's lost image, a job without paired files, a checkpoint that cannot
-  be restored, going back to a chosen one, restores that hang while loading
-  an image and after it, a restored job that cannot report itself and a
-  memory hold that checkpoints only the chosen job.
+  continued, and checks a job with a child process, a failed image, a child's
+  lost image, an image that takes long, a job without paired files, a
+  checkpoint that cannot be restored, going back to a chosen one, restores
+  that hang while loading an image and after it, a restored job that cannot
+  report itself and a memory hold that checkpoints only the chosen job.
   `--only test_clocks` runs just that part. `nix develop` turns off
   address randomization, which crashes programs that a DMTCP job runs, so
   the test turns it back on. Given an earlier build as a second argument,

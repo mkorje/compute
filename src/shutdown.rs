@@ -39,6 +39,20 @@ pub fn registered(runtime: &Path) -> bool {
     runtime.join("port").exists() || runtime.join("criu").exists()
 }
 
+/// How long a DMTCP checkpoint may make no progress. Tests shorten this.
+fn patience() -> Duration {
+    let set = env::var("COMPUTE_CHECKPOINT_PATIENCE").ok();
+    Duration::from_secs(set.and_then(|s| s.parse().ok()).unwrap_or(60))
+}
+
+/// How much DMTCP has written of the images that it has yet to finish for
+/// the job in DIR.
+fn written(dir: &Path) -> u64 {
+    let partial = crate::snapshot::partial_images(dir).unwrap_or_default();
+    let size = |path: &PathBuf| path.symlink_metadata().map_or(0, |m| m.len());
+    partial.iter().map(size).sum()
+}
+
 /// A process of the job below this one that DMTCP does not run, such as a
 /// static program that the job started. DMTCP begins no checkpoint until
 /// that has ended. compute's and DMTCP's own helpers do not count.
@@ -85,7 +99,7 @@ pub fn checkpoint() -> Result<(), Box<dyn Error>> {
     let runtime = runtime().ok_or("missing worker runtime directory")?;
     // The job can write to this directory, so never follow what it left.
     crate::queue::publish(&runtime, "stopping", b"")?;
-    let saved = request(&runtime);
+    let saved = request(&runtime, &mut || Ok(()));
     if let Err(why) = &saved {
         crate::faults::leave_at_stop(
             &runtime,
@@ -117,8 +131,13 @@ pub fn periodic(runtime: &Path) -> Result<bool, Box<dyn Error>> {
     Ok(asked.status.success())
 }
 
-/// Request a checkpoint from the job registered in RUNTIME and wait until it is published.
-pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
+/// Request a checkpoint from the job registered in RUNTIME and wait until it
+/// is published, until DMTCP makes no more progress with it, or, except for
+/// a CRIU job, until MEANWHILE fails.
+pub fn request(
+    runtime: &Path,
+    meanwhile: &mut dyn FnMut() -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
     if runtime.join("criu").exists() {
         return crate::criu::request(runtime);
     }
@@ -147,7 +166,8 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
     let identity =
         |newest: &Option<(Vec<PathBuf>, u64)>| newest.as_ref().map(|(i, ino)| (i[0].clone(), *ino));
     let previous = identity(&newest(&dir)?);
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut deadline = Instant::now() + patience();
+    let mut progress = written(&images);
     let mut accepted = false;
     let mut refusal = String::new();
     while port_file.exists() {
@@ -181,6 +201,14 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
             }
             return Ok(());
         }
+        // A large image can take many minutes. The service manager gives a
+        // planned stop only a fixed time.
+        let now = written(&images);
+        if now != progress && !stopping() {
+            progress = now;
+            deadline = Instant::now() + patience();
+        }
+        meanwhile()?;
         if Instant::now() >= deadline {
             if let Some(name) = outsider() {
                 return Err(format!("the job runs {name}, which DMTCP cannot save").into());
@@ -235,7 +263,7 @@ mod tests {
         )
         .unwrap();
         let started = Instant::now();
-        let err = request(&runtime).unwrap_err();
+        let err = request(&runtime, &mut || Ok(())).unwrap_err();
         assert!(err.to_string().contains("more than one process"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(1));
         fs::remove_dir_all(&runtime).unwrap();

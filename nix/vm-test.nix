@@ -382,20 +382,22 @@ pkgs.testers.runNixOSTest {
         filler = f"{queue}/filler"
         worker.succeed(job_running)
         # The job freezes as soon as a dump starts writing, and the test fills
-        # the quota before thawing it. A manual checkpoint waits for the
-        # frozen coordinator meanwhile, so the drain cannot notice the full
-        # disk and suspend the job first.
+        # the quota before thawing it. The drain stands still meanwhile, or it
+        # could notice the full disk and suspend the job first.
         group = worker.succeed("systemctl show -P ControlGroup compute-queue.service").strip()
         freeze = f"/sys/fs/cgroup{group}/workload/cgroup.freeze"
         worker.succeed(f"systemd-run --unit=freeze-on-dump --collect ${python} ${freezeOnDump} {task} {freeze}")
         as_tester(f"compute worker checkpoint {job_id}")
         worker.wait_until_succeeds(f"grep -qx 'frozen 1' {freeze.removesuffix('freeze')}events", timeout=60)
         worker.wait_until_succeeds(f"test ! -e {job}/checkpoint", timeout=10)
+        drain = worker.succeed("systemctl show -P MainPID compute-queue.service").strip()
         worker.succeed(
+            f"kill -STOP {drain}",
             f"dd if=/dev/zero of={filler} bs=64k 2> /dev/null || true",
             f"echo 0 > {freeze}",
         )
         worker.wait_until_fails(job_running, timeout=15)
+        worker.succeed(f"kill -CONT {drain}")
         count = lines()
         # The job waits for room, and its drain neither exits nor fails it.
         worker.sleep(3)

@@ -98,6 +98,12 @@ it.
 
 ## When a checkpoint fails
 
+A checkpoint that you ask for, or that a pause or restore test needs, fails
+if DMTCP has not finished it and has written no more of its images for a
+minute, so a large job can take many minutes. It also fails once it has used
+up half of the [disk reserve](resources.md#disk-space). A planned stop or
+shutdown does not wait like that: it gives a DMTCP job a minute in all.
+
 A job runs on if a checkpoint cannot be saved, for example because the disk
 is too full, but a crash would then cost it more. The worker tries again at
 the next interval. The job's log says each time what went wrong, and the

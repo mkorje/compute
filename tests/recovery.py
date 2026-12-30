@@ -522,6 +522,51 @@ def test_unreported_restore(executable, root):
     assert (job / "work/numbers").read_text().splitlines()[-1] == "49", log()
 
 
+def test_slow_dump(executable, root):
+    """A checkpoint takes as long as it needs while DMTCP writes its image."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_CAPACITY="")
+    os.environ.pop("COMPUTE_SNAPSHOT_WORK", None)
+    (root / "pending").mkdir()
+    # Random data takes gzip the longest, far longer than the patience.
+    workload = "import os; held = os.urandom(400 << 20)" + WORKLOAD.replace("STEPS", "100000")
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", workload], text=True
+    ).strip()
+    job, log = root / job_id, (root / job_id / "log").read_text
+    runtime = root / "runtime"
+    runtime.mkdir()
+    env = dict(os.environ, COMPUTE_RUNTIME=str(runtime), COMPUTE_CHECKPOINT_PATIENCE="4")
+    drain = subprocess.Popen([executable, "queue-drain"], env=env, start_new_session=True)
+    try:
+        wait("the job", lambda: (job / "work/numbers").exists())
+        started = time.monotonic()
+        subprocess.run([executable, "worker", "checkpoint", job_id], check=True)
+        wait("the checkpoint", lambda: "manual checkpoint" in log(), 120)
+        assert "manual checkpoint complete" in log(), log()
+        took = time.monotonic() - started
+        assert took > 5, "the image was no test of this"
+        # Neither a cancellation nor a time limit waits for the next one.
+        limited = subprocess.check_output(
+            [executable, "worker", "submit", "--time-limit", "6s", "--preflight", "4s", "--"]
+            + [sys.executable, "-c", workload],
+            text=True,
+        ).strip()
+        subprocess.run([executable, "worker", "checkpoint", job_id], check=True)
+        wait("the next image", lambda: list((job / "compute/jobs/task").glob("*/*.temp")))
+        started = time.monotonic()
+        subprocess.run([executable, "worker", "cancel", job_id], check=True)
+        assert (job / "result").read_text() == "cancelled", log()
+        assert time.monotonic() - started < took / 2, "the cancellation waited"
+        drain.wait(timeout=60)
+        assert (root / limited / "result").read_text() == "timed out"
+        assert list((root / limited / "compute/jobs/task").glob("*/*.temp")), "it had no image to write"
+        assert int((root / limited / "runtime_ms").read_text()) < 6000 + 1000 * took / 2
+    finally:
+        if drain.poll() is None:
+            os.killpg(drain.pid, signal.SIGKILL)
+        drain.wait()
+
+
 def test_lost_child_image(executable, root):
     """A job whose child dies writing its image resumes from its last complete pair."""
     os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
@@ -656,6 +701,7 @@ TESTS = [
     test_choice_while_running,
     test_damaged_newest,
     test_unreported_restore,
+    test_slow_dump,
     test_lost_child_image,
     test_memory_eviction,
 ]
