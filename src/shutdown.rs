@@ -39,6 +39,29 @@ pub fn registered(runtime: &Path) -> bool {
     runtime.join("port").exists() || runtime.join("criu").exists()
 }
 
+/// A process of the job below this one that DMTCP does not run, such as a
+/// static program that the job started. DMTCP begins no checkpoint until
+/// that has ended. compute's and DMTCP's own helpers do not count.
+fn outsider() -> Option<String> {
+    let own = std::process::id();
+    let exe = |pid: u32| fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let pids = crate::supervise::tree(own).ok()?;
+    pids.into_iter().find_map(|pid| {
+        // A process that is ending has no memory left.
+        let maps = fs::read(format!("/proc/{pid}/maps")).ok()?;
+        let maps = String::from_utf8_lossy(&maps);
+        let name = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let name = name.trim_end();
+        let helper = pid == own
+            || exe(pid) == exe(own)
+            || name.starts_with("dmtcp_")
+            || name.starts_with("mtcp_")
+            || matches!(name, "nice" | "gzip" | "b2sum" | "cp" | "btrfs");
+        let outside = !helper && !maps.is_empty() && !maps.contains("/libdmtcp.so");
+        outside.then(|| name.replace(char::is_control, " "))
+    })
+}
+
 /// The newest complete checkpoint in DIR, with an identity that changes
 /// with every new one.
 fn newest(dir: &Path) -> std::io::Result<Option<(Vec<PathBuf>, u64)>> {
@@ -159,6 +182,9 @@ pub fn request(runtime: &Path) -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         if Instant::now() >= deadline {
+            if let Some(name) = outsider() {
+                return Err(format!("the job runs {name}, which DMTCP cannot save").into());
+            }
             return Err(if accepted {
                 "timed out waiting for a new checkpoint".into()
             } else {

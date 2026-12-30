@@ -55,7 +55,8 @@ whose engine the worker changed.
 
 The worker looks only at the command itself, not at what else it starts,
 such as a static program in a shell script. DMTCP takes no checkpoint until
-that has ended. Submit such a job with `--criu`.
+that has ended. If that takes longer than a minute, the checkpoint fails
+with an error that names it. Submit such a job with `--criu`.
 
 ## Testing a restore early
 
