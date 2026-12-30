@@ -189,31 +189,18 @@ impl Load {
         Some(Reason { text, lasting })
     }
 
-    /// The worker's state, and why it is paused. A drain that has no jobs
-    /// left is a manual pause, although older workers still report it.
     fn state(&self) -> (&'static str, Option<String>) {
-        if self.draining {
-            if self.queued == 0 {
-                ("paused", Some(crate::queue::describe_pause("manual")))
-            } else {
-                ("draining", None)
-            }
-        } else if self.paused {
-            (
-                "paused",
-                self.pause.as_deref().map(crate::queue::describe_pause),
-            )
-        } else {
-            ("online", None)
-        }
+        let pause = self.pause.as_deref();
+        state(self.queued, self.paused, pause, self.draining)
     }
 
-    /// The state in words, such as "paused (manual)".
     fn label(&self) -> String {
-        match self.state() {
-            (state, Some(reason)) => format!("{state} ({reason})"),
-            (state, None) => state.into(),
-        }
+        label(
+            self.queued,
+            self.paused,
+            self.pause.as_deref(),
+            self.draining,
+        )
     }
 
     fn per_cpu(&self) -> f64 {
@@ -282,6 +269,35 @@ impl Load {
         }
         let needed = crate::storage::budget(job).plus(input);
         free.opens(&self.request(job), needed)
+    }
+}
+
+/// The state of a worker with QUEUED jobs, and why it is paused. A drain that
+/// has no jobs left is a manual pause, although older workers still report it.
+fn state(
+    queued: usize,
+    paused: bool,
+    pause: Option<&str>,
+    draining: bool,
+) -> (&'static str, Option<String>) {
+    if draining {
+        if queued == 0 {
+            ("paused", Some(crate::queue::describe_pause("manual")))
+        } else {
+            ("draining", None)
+        }
+    } else if paused {
+        ("paused", pause.map(crate::queue::describe_pause))
+    } else {
+        ("online", None)
+    }
+}
+
+/// The same in words, such as "paused (manual)".
+pub fn label(queued: usize, paused: bool, pause: Option<&str>, draining: bool) -> String {
+    match state(queued, paused, pause, draining) {
+        (state, Some(reason)) => format!("{state} ({reason})"),
+        (state, None) => state.into(),
     }
 }
 

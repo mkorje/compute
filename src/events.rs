@@ -172,7 +172,7 @@ fn label_with(job: &Submission, args: &[OsString]) -> String {
 }
 
 /// The same, with the index of an array's element.
-fn title(job: &Submission) -> String {
+pub fn title(job: &Submission) -> String {
     match job.meta.index {
         Some(index) => format!("{}[{index}]", label(job)),
         None => label(job),

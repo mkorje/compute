@@ -77,7 +77,10 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     let mut action = action.as_str();
     // Other compute processes also send these internal verbs.
     if crate::help::find(action).is_none()
-        && !matches!(action, "follow" | "ready" | "load" | "snapshot" | "grant")
+        && !matches!(
+            action,
+            "feed" | "follow" | "ready" | "load" | "snapshot" | "grant"
+        )
     {
         return Err(crate::help::unknown(action).into());
     }
@@ -113,6 +116,9 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     }
     if action == "stats" {
         return crate::stats::command(&args[1..], remote.as_deref());
+    }
+    if action == "feed" && remote.is_none() && args.len() == 1 {
+        return crate::top::feed::serve();
     }
     if action == "fetch" {
         return fetch(&args[1..], remote);

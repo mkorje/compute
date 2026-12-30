@@ -233,20 +233,20 @@ fn stage_inputs(dir: &Path, id: &str, host: &str) -> Result<String> {
 }
 
 pub fn ssh(host: &str) -> Command {
+    ssh_with(host, &[])
+}
+
+/// The same with further SSH OPTIONS.
+pub fn ssh_with(host: &str, options: &[&str]) -> Command {
     let mut cmd = Command::new("ssh");
     if Path::new(SSH_CONFIG).is_file() {
         cmd.args(["-F", SSH_CONFIG]);
     }
-    cmd.args([
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=5",
-        "--",
-        host,
-        "compute",
-    ]);
+    cmd.arg("-T");
+    for option in ["BatchMode=yes", "ConnectTimeout=5"].iter().chain(options) {
+        cmd.args(["-o", option]);
+    }
+    cmd.args(["--", host, "compute"]);
     cmd
 }
 

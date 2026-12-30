@@ -246,6 +246,12 @@ pub fn confirm(first: &str, last: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether the worker with the queue in ROOT may go back to sleep by itself
+/// once nothing keeps it up. Only workers that return keep a record.
+pub fn may_return(root: &Path) -> bool {
+    root.join(WOKEN).exists() && record_dir().join(RECORD).exists()
+}
+
 fn read_woken(root: &Path) -> Option<(u64, u64)> {
     let mut file = File::options()
         .read(true)
