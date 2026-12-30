@@ -654,10 +654,9 @@ pub fn unreserved(available: u64, requested: u64, held: u64) -> u64 {
     available.saturating_sub(requested.saturating_sub(held))
 }
 
-/// The VRAM that the processes of the cgroup GROUP occupy, if the driver
-/// answers.
-pub fn gpu_footprint(group: &std::path::Path) -> Option<u64> {
-    let ours = fs::read_to_string(group.join("cgroup.procs")).ok()?;
+/// The VRAM that the processes OURS occupy, separated by white space, if the
+/// driver answers.
+pub fn gpu_footprint(ours: &str) -> Option<u64> {
     let mut cmd = Command::new("nvidia-smi");
     let output = cmd
         .args([
@@ -671,7 +670,7 @@ pub fn gpu_footprint(group: &std::path::Path) -> Option<u64> {
     output
         .status
         .success()
-        .then(|| footprint(&String::from_utf8_lossy(&output.stdout), &ours))
+        .then(|| footprint(&String::from_utf8_lossy(&output.stdout), ours))
 }
 
 fn footprint(apps: &str, ours: &str) -> u64 {

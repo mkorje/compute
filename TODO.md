@@ -564,10 +564,8 @@ including when both roles share a filesystem.
   of one that fails to resume, such as when its VRAM was taken meanwhile.
 - [x] Tell a device with less free VRAM than the reserve from one that says
   nothing. Parked state waits for room on the first.
-- [ ] Count what a job still holds on the device when its state waits to
-  return. If the driver restores a part and parking that again fails, the
-  worker still waits for room for all of it. On a small device, the job then
-  waits until the next stop.
+- [x] Count what a job still holds on the device when its state waits to
+  return, as when the driver restores a part and cannot park that again.
 - [x] Go on after a stop that took too long. A CRIU job's supervisor completes
   the dump even after whoever asked gave up, and so ends the job. The drain
   then starts it again from that checkpoint.

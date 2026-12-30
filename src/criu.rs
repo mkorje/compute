@@ -451,13 +451,24 @@ fn cuda(action: &str, pids: &[u32], helper: Helper) -> Result<Vec<u32>> {
     }
 }
 
+/// The processes of the job.
+fn members(helper: Helper) -> Result<Vec<u32>> {
+    match helper {
+        Helper::Drain { pid, .. } => Ok(supervise::tree(pid)?),
+        Helper::Warden => job_tree(),
+    }
+}
+
+/// The VRAM that the job still holds. State that is parked holds none.
+fn on_device(helper: Helper) -> u64 {
+    let pids = members(helper).unwrap_or_default();
+    let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+    crate::resources::gpu_footprint(&pids.join(" ")).unwrap_or(0)
+}
+
 /// Park CUDA contexts while their CPU threads can still respond to the driver.
 pub fn release_gpu(helper: Helper, log: impl Fn(&str)) -> Vec<u32> {
-    let tree = match helper {
-        Helper::Drain { pid, .. } => supervise::tree(pid).map_err(Into::into),
-        Helper::Warden => job_tree(),
-    };
-    match tree.and_then(|pids| cuda("suspend", &pids, helper)) {
+    match members(helper).and_then(|pids| cuda("suspend", &pids, helper)) {
         Ok(pids) => {
             if pids.is_empty() {
                 log("no CUDA contexts released");
@@ -505,7 +516,8 @@ fn unpark(pids: &[u32], helper: Helper) -> Result<Option<String>> {
 }
 
 /// Return the parked GPU state of PIDS to the device once there is VRAM for
-/// FOOTPRINT bytes, retrying a driver that runs out of memory with backoff.
+/// what the job lacks of its FOOTPRINT in bytes, retrying a driver that runs
+/// out of memory with backoff.
 /// Without PIDS, the state never left the device and needs no more room
 /// there. RUN continues or stops the job's CPU threads, which stay stopped
 /// while the job waits. HOLD names a reason to keep waiting, such as a new
@@ -533,7 +545,11 @@ pub fn return_gpu(
             delay = FIRST;
             held = hold_now;
         }
-        let short = || (!pids.is_empty()).then(|| vram_short(footprint)).flatten();
+        let short = || {
+            // The driver can fail to park a part again that it has restored.
+            let lacks = || footprint.saturating_sub(on_device(helper));
+            (!pids.is_empty()).then(|| vram_short(lacks())).flatten()
+        };
         let why = match held.clone().or_else(short) {
             Some(why) => {
                 // A pause that ends continues every process below the drain,

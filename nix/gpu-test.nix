@@ -100,7 +100,11 @@ pkgs.testers.runNixOSTest {
             ;;
           # Follows the free VRAM, which only this reports as lost.
           *--loop-ms*) while cat /etc/compute-test-loss 2>/dev/null || echo 8192; do sleep 0.2; done;;
-          *compute-apps*) cat /etc/compute-test-apps 2>/dev/null || true;;
+          *compute-apps*)
+            # A process whose state is in host memory holds none here.
+            parked=$(cat /var/lib/compute-queue/*/home/parked-pid 2>/dev/null)
+            ${lib.getExe pkgs.gnugrep} -sv "^''${parked:-none}," /etc/compute-test-apps || true
+            ;;
           *uuid*) echo "GPU-test, $(cat /etc/compute-test-free 2>/dev/null || echo 8192)";;
           *) echo "8192, 98, 90.25, 61.5, 85, 0";;
         esac

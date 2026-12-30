@@ -448,7 +448,12 @@ impl<'a> Usage<'a> {
         let Some(g) = self.group else {
             return seen;
         };
-        let Some(bytes) = crate::resources::gpu_footprint(&g.path).filter(|&b| b > 0) else {
+        let ours = fs::read_to_string(g.path.join("cgroup.procs")).unwrap_or_default();
+        let found = crate::resources::gpu_footprint(&ours);
+        let Some(bytes) = found.and_then(|found| {
+            let parked = self.dir.join(queue::GPU_PARKED).exists();
+            remembered(seen, found, parked)
+        }) else {
             return seen;
         };
         if bytes != seen {
@@ -461,6 +466,14 @@ impl<'a> Usage<'a> {
         bytes
     }
 }
+
+/// The VRAM that a job needs on the device after it was SEEN to hold some and
+/// FOUND to hold this much now, if that says anything new. A PARKED job can
+/// have left a part there, but needs room for all of it to return.
+fn remembered(seen: u64, found: u64, parked: bool) -> Option<u64> {
+    (found > if parked { seen } else { 0 }).then_some(found)
+}
+
 impl Drop for Usage<'_> {
     fn drop(&mut self) {
         self.tick(true);
@@ -1176,6 +1189,15 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_partly_parked_job_still_needs_all_its_vram() {
+        assert_eq!(remembered(100, 60, false), Some(60));
+        assert_eq!(remembered(100, 60, true), None);
+        assert_eq!(remembered(100, 120, true), Some(120));
+        // Parked state holds none.
+        assert_eq!(remembered(100, 0, false), None);
+        assert_eq!(remembered(0, 0, true), None);
+    }
     #[test]
     fn a_busy_phase_shows_in_the_cpu_use() {
         // Nothing to report until a stretch is over.

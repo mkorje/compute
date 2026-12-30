@@ -42,6 +42,9 @@ struct Host {
     /// Another program takes part of the job's VRAM as soon as the job leaves
     /// it. What remains is enough for only one of its processes.
     taken: bool,
+    /// The driver cannot suspend the last process that is on the device, nor
+    /// return any other.
+    stuck: bool,
     /// How often the job's GPU state was asked to leave the device.
     suspended: usize,
     /// For each dump that worked, whether the job ran on.
@@ -77,6 +80,12 @@ impl Host {
             ["cuda", action, _, PID, CHILD] => {
                 assert!(!self.stopped);
                 match (*action, self.taken) {
+                    ("suspend", _) if self.stuck => {
+                        if self.parked.is_empty() {
+                            self.parked = vec![PID];
+                        }
+                        vec!["ran", failed, self.parked[0], "cannot suspend"]
+                    }
                     ("suspend", _) => {
                         self.parked = vec![PID, CHILD];
                         self.suspended += 1;
@@ -140,7 +149,11 @@ impl Job {
         fs::write(
             &smi,
             format!(
-                "#!/bin/sh\nread -r free < {}/free\necho \"GPU-test, $free, 8192\"\n",
+                "#!/bin/sh\ncd {}\nread -r free < free\n\
+                 case \"$*\" in\n\
+                 *compute-apps*) cat apps;;\n\
+                 *) echo \"GPU-test, $free, 8192\";;\n\
+                 esac\n",
                 root.display()
             ),
         )
@@ -207,6 +220,7 @@ impl Job {
             })
         };
         write_free(&root, free);
+        fs::write(root.join("apps"), "").unwrap();
         write_command(&dir, true);
         let supervisor = command.spawn().unwrap();
         let job = Self {
@@ -232,6 +246,12 @@ impl Job {
     /// The VRAM that the device has free, in MiB.
     fn free_vram(&self, mib: u64) {
         write_free(&self.root, mib);
+    }
+
+    /// The VRAM that one of the job's processes holds, in MiB.
+    fn hold_vram(&self, pid: &str, mib: u64) {
+        fs::write(self.root.join("apps.new"), format!("{pid}, {mib}\n")).unwrap();
+        fs::rename(self.root.join("apps.new"), self.root.join("apps")).unwrap();
     }
 
     fn log(&self) -> String {
@@ -533,6 +553,31 @@ fn a_failed_dump_keeps_a_job_whose_vram_is_taken() {
     job.wait("all GPU state to park again", || job.is_parked());
     assert!(!job.host().killed);
     job.host().taken = false;
+    job.wait_until_back();
+}
+
+#[test]
+fn a_job_does_not_wait_for_vram_that_it_holds_itself() {
+    let job = Job::start("parking-held");
+    job.park();
+    {
+        // The driver restores one process, but cannot park it again.
+        let mut host = job.host();
+        (host.taken, host.stuck) = (true, true);
+    }
+    job.pause(None);
+    job.wait("the driver to fail", || {
+        job.log().contains("cannot park all GPU state again")
+    });
+    // The other needs 40 of the job's 100 MiB.
+    job.hold_vram(PID, 60);
+    job.free_vram(30);
+    let reason = || fs::read_to_string(job.dir.join("gpu_wait")).unwrap_or_default();
+    job.wait("the reason to wait", || reason().starts_with("needs"));
+    job.host().taken = false;
+    sleep(Duration::from_secs(1));
+    assert_eq!(job.host().parked, [CHILD]);
+    job.free_vram(50);
     job.wait_until_back();
 }
 
