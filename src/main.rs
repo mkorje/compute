@@ -11,6 +11,7 @@ mod criu;
 mod energy;
 mod events;
 mod faults;
+mod footprint;
 mod gate;
 mod help;
 mod history;

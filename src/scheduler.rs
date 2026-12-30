@@ -726,6 +726,13 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
     if read(dir, jobs::EXPECTED) != expected {
         publish(dir, jobs::EXPECTED, expected.as_bytes())?;
     }
+    let disk = match job.request.expected_disk {
+        0 => String::new(),
+        bytes => bytes.to_string(),
+    };
+    if read(dir, jobs::EXPECTED_DISK) != disk {
+        publish(dir, jobs::EXPECTED_DISK, disk.as_bytes())?;
+    }
     if let Some(env) = job.environment {
         let (_, path) = env.split_once('=').ok_or("missing environment")?;
         crate::nix::copy(&host, Path::new(path), true)?;

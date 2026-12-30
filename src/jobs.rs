@@ -5,6 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::mpsc,
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -314,6 +315,54 @@ fn starved(ms: u64, busy: u64, waited: u64, cores: usize) -> bool {
 
 /// What the scheduler told the worker that a job would use.
 pub const EXPECTED: &str = "expected";
+/// The same for disk space. A worker keeps this beside the job's command.
+pub const EXPECTED_DISK: &str = "expected_disk_bytes";
+/// The disk space that a completed job's files took beyond its inputs.
+pub const TOOK: &str = "disk_bytes";
+
+/// Record the disk space that the completed job in DIR took. This only tells
+/// what to expect of later runs, so make do with less if it takes long.
+pub fn record_disk(dir: &Path) {
+    if let Some(bytes) = crate::footprint::measure(dir, Duration::from_secs(10)) {
+        put(dir, TOOK, bytes);
+    }
+}
+
+/// What the files that a running job has written or changed take by now, with
+/// those that its checkpoints keep.
+pub const TAKEN: &str = "taken_bytes";
+
+/// Notes from time to time what a running job has written, so that what it was
+/// expected to take does not count again.
+pub struct Meter(#[allow(dead_code)] mpsc::Sender<()>);
+
+impl Meter {
+    /// Watch the job in DIR, which has these INPUTS, until this is dropped, for
+    /// the first time after REST. A large tree takes long to walk, so leave the
+    /// drain out of it and rest much longer in between.
+    pub fn new(dir: &Path, inputs: crate::footprint::Inputs, mut rest: Duration) -> Self {
+        let (ended, end) = mpsc::channel();
+        let dir = dir.to_owned();
+        let started = thread::Builder::new().spawn(move || {
+            while end.recv_timeout(rest) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let start = Instant::now();
+                let ended = || end.try_recv() == Err(mpsc::TryRecvError::Disconnected);
+                let Some(taken) = crate::footprint::taken(&dir, inputs, &ended) else {
+                    break;
+                };
+                // Publishing syncs the disk, so leave out small changes.
+                if taken.abs_diff(number(&dir, TAKEN)) > (1 << 20).max(taken / 50) {
+                    put(&dir, TAKEN, taken);
+                }
+                rest = (start.elapsed() * 50).max(Duration::from_secs(60));
+            }
+        });
+        if let Err(err) = started {
+            eprintln!("compute: cannot follow what the job writes: {err}");
+        }
+        Self(ended)
+    }
+}
 
 pub struct Usage<'a> {
     dir: &'a Path,
@@ -871,6 +920,7 @@ fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
         STARVED,
         energy::CPU,
         energy::GPU,
+        TOOK,
     ] {
         fields.push((key, json_number(d, key)));
     }
@@ -884,6 +934,7 @@ fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
     for key in ["expected_cpus", "expected_bytes", "expected_vram_bytes"] {
         fields.push((key, expected.next().unwrap_or("null").into()));
     }
+    fields.push((EXPECTED_DISK, json_number(d, EXPECTED_DISK)));
     let waiting: Vec<_> = waiting(d)
         .iter()
         .map(|(host, lasting, reason)| {
@@ -1204,6 +1255,43 @@ mod tests {
         assert_eq!(remembered(100, 0, false), None);
         assert_eq!(remembered(0, 0, true), None);
     }
+
+    #[test]
+    fn a_running_jobs_files_are_measured_apart_from_its_inputs() {
+        let dir = std::env::temp_dir().join(format!("compute-meter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("work")).unwrap();
+        // Some filesystems compress what they can.
+        let write = |name: &str, mib: u64| {
+            let mut data = Vec::new();
+            let random = File::open("/dev/urandom").unwrap();
+            random.take(mib << 20).read_to_end(&mut data).unwrap();
+            fs::write(dir.join(name), data).unwrap();
+        };
+        write("work/input", 5);
+        std::thread::sleep(Duration::from_millis(20));
+        publish(&dir, "command", b"0\0true\0").unwrap();
+        write("work/output", 3);
+        // Others, such as ZFS, tell what a file takes only later.
+        if !crate::footprint::exact(&dir.join("work/output")) {
+            fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let inputs = crate::footprint::Inputs::of(&dir, false);
+        let meter = Meter::new(&dir, inputs, Duration::from_millis(10));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while number(&dir, TAKEN) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(meter);
+        let taken = number(&dir, TAKEN);
+        record_disk(&dir);
+        let took = number(&dir, TOOK);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(taken, 3 << 20);
+        assert!((3 << 20..(3 << 20) + 65536).contains(&took), "{took}");
+    }
+
     #[test]
     fn a_busy_phase_shows_in_the_cpu_use() {
         // Nothing to report until a stretch is over.

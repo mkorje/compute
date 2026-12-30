@@ -492,7 +492,7 @@ pub fn store(
     route: Option<(&str, bool, &str)>,
     delivery: Option<&str>,
 ) -> Result<String> {
-    let job = decode(data)?;
+    let mut job = decode(data)?;
     if route.is_none() {
         let meta = &job.meta;
         if meta.array.is_some() || !meta.params.is_empty() || !meta.after.is_empty() {
@@ -500,6 +500,16 @@ pub fn store(
         }
         crate::select::admit(&job, delivery.is_some())?;
     }
+    // A drain from before this reads the commands of all queued jobs, and
+    // would not know the field.
+    let expected_disk = std::mem::take(&mut job.request.expected_disk);
+    let encoded;
+    let data = if expected_disk > 0 {
+        encoded = job.encode();
+        &encoded
+    } else {
+        data
+    };
     let args = job.args;
     let root = root();
     let pending = root.join("pending");
@@ -588,6 +598,10 @@ pub fn store(
             job.meta.priority.as_bytes()
         },
     )?;
+    if expected_disk > 0 {
+        let bytes = expected_disk.to_string();
+        publish(&dir, crate::jobs::EXPECTED_DISK, bytes.as_bytes())?;
+    }
     publish(&dir, "command", data)?;
     File::open(root)?.sync_all()?;
     if let Some((target, wake, _)) = route {
@@ -1486,6 +1500,8 @@ struct Launch {
     gpu: bool,
     /// Whether to keep the job from outgrowing its expected size.
     contained: bool,
+    /// Whether space is kept for what the job is expected to write.
+    expects_disk: bool,
     limit: u64,
     restoring: bool,
     preflight: Option<Duration>,
@@ -1652,6 +1668,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         criu,
         gpu,
         contained,
+        expects_disk,
         limit,
         restoring,
         preflight,
@@ -1666,6 +1683,8 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     } else {
         dir.join("work")
     };
+    // A restore replaces the working tree, so look at it first.
+    let inputs = expects_disk.then(|| crate::footprint::Inputs::of(dir, restoring));
     let mut child = command
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -1673,6 +1692,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
         .stderr(log)
         .spawn()?;
     drop(keeper);
+    let _meter = inputs.map(|inputs| crate::jobs::Meter::new(dir, inputs, RAMP));
     let mut usage = crate::jobs::Usage::new(dir, budget.as_ref(), limit, restoring, gpu);
     usage.contained = contained;
     let preflight = Preflight {
@@ -1874,6 +1894,7 @@ fn prepare(
         criu,
         gpu: request.gpu,
         contained: request.may_outgrow(),
+        expects_disk: dir.join(crate::jobs::EXPECTED_DISK).exists(),
         limit: meta.limit,
         restoring: state.exists(),
         needs_checkpoint: meta.needs_checkpoint,
@@ -2930,6 +2951,10 @@ fn expected(dir: &Path, request: &crate::resources::Request) -> crate::resources
         let kept = crate::jobs::read(dir, KEPT).parse().unwrap_or(0);
         request.expected_memory = request.expected_memory.max(kept);
     }
+    // What the job has written is no longer free, so only the rest counts.
+    let number = |name| crate::jobs::read(dir, name).parse().unwrap_or(0u64);
+    request.expected_disk =
+        number(crate::jobs::EXPECTED_DISK).saturating_sub(number(crate::jobs::TAKEN));
     request
 }
 
@@ -3229,6 +3254,9 @@ pub fn drain() -> Result<()> {
             Ok(Outcome::Finished(result)) => result,
             Err(err) => format!("failed ({err})"),
         };
+        if result == "completed" && !crate::shutdown::stopping() {
+            crate::jobs::record_disk(&dir);
+        }
         // Hold the pending lock only while attempting.
         with_room(&dir, || {
             let pending = File::open(root.join("pending"))?;
@@ -3584,6 +3612,9 @@ mod tests {
         // An image holds what the job had on the device too.
         let mut gpu = sized(&["--gpu"]);
         gpu.request.expected_vram = 1 << 30;
+        let mut writer = submission(&["--no-checkpoint", "--", "true"]).unwrap();
+        writer.request.expected_disk = 2 << 30;
+        assert_eq!(crate::storage::budget(&writer), space(0, 2));
         assert_eq!(crate::storage::budget(&gpu), space(1, 10));
         // A guess never keeps a job off an idle worker, but its images may
         // then need all that is left.
@@ -3635,6 +3666,21 @@ mod tests {
         failed_dump(&dir, ExitStatus::default());
         assert_eq!(disk_to_start(&dir, needed), space(image, 250));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_job_has_written_counts_no_longer() {
+        let dir = std::env::temp_dir().join(format!("compute-taken-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let job = submission(&["--no-checkpoint", "--", "true"]).unwrap();
+        publish(&dir, crate::jobs::EXPECTED_DISK, b"100").unwrap();
+        let before = disk_needed(&dir, &job).likely;
+        publish(&dir, crate::jobs::TAKEN, b"60").unwrap();
+        let halfway = disk_needed(&dir, &job).likely;
+        publish(&dir, crate::jobs::TAKEN, b"600").unwrap();
+        let beyond = disk_needed(&dir, &job).likely;
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!((before, halfway, beyond), (100, 40, 0));
     }
 
     #[test]

@@ -164,6 +164,8 @@ JSON also has:
 | `cpu_starved_ms` | How long other work kept the job from CPU time that it wanted, so that `peak_cpu_percent` may be too low, or null |
 | `cpu_energy_j`, `gpu_energy_j` | The [energy](workers.md#energy) in joules that the job used on the processors and on the GPU, or null if not measured |
 | `expected_cpus`, `expected_bytes`, `expected_vram_bytes` | The size that compute gave a job [without requests](resources.md#jobs-without-requests), or null |
+| `disk_bytes` | The [disk space](resources.md#disk-space) that a completed job's files took, without its images and the inputs that it left alone, for choosing `--disk`, or null if not measured |
+| `expected_disk_bytes` | What compute expected that to be for a job without `--disk`, or null |
 | `started`, `host` | Whether the job ever started, and the worker it was assigned to |
 | `submitted_at`, `started_at`, `finished_at` | Unix times in seconds, or null |
 | `start_error` | Why compute last failed to start the job, or null |

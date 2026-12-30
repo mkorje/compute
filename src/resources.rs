@@ -20,6 +20,9 @@ pub struct Request {
     /// The VRAM that such a job is expected to use if it is a GPU job
     /// without --vram.
     pub expected_vram: u64,
+    /// The disk space that a job without --disk is expected to take beside
+    /// its inputs and images.
+    pub expected_disk: u64,
 }
 
 pub fn size(value: &str) -> Result<u64> {
@@ -309,6 +312,16 @@ impl Request {
         }
     }
 
+    /// The disk space to keep for the job beside its inputs and images, in
+    /// the same way.
+    pub fn scratch(&self) -> u64 {
+        if self.disk > 0 {
+            self.disk
+        } else {
+            self.expected_disk
+        }
+    }
+
     /// Whether the job must run alone, since it asked to or nobody knows what
     /// it needs.
     pub fn alone(&self) -> bool {
@@ -326,6 +339,7 @@ impl Request {
             expected_cpus: 0,
             expected_memory: 0,
             expected_vram: 0,
+            expected_disk: 0,
             ..*self
         }
     }
@@ -378,6 +392,7 @@ impl Request {
             "expected-cpus" => self.expected_cpus = value.parse()?,
             "expected-memory" => self.expected_memory = size(value)?,
             "expected-vram" => self.expected_vram = size(value)?,
+            "expected-disk" => self.expected_disk = size(value)?,
             "vram" => {
                 self.vram = size(value)?;
                 self.gpu = true;
@@ -407,6 +422,7 @@ impl Request {
             ("expected-cpus", self.expected_cpus as u64),
             ("expected-memory", self.expected_memory),
             ("expected-vram", self.expected_vram),
+            ("expected-disk", self.expected_disk),
         ] {
             if n > 0 {
                 header.push_str(&format!(" {key}={n}"));

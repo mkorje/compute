@@ -42,6 +42,8 @@ struct Run {
     memory: Option<u64>,
     /// Apart from the memory, since the worker keeps room for it apart too.
     vram: Option<u64>,
+    /// The disk space its files took beyond its inputs.
+    disk: Option<u64>,
 }
 
 impl Run {
@@ -68,6 +70,7 @@ impl Run {
                 held
             },
             vram: number(jobs::PEAK_VRAM),
+            disk: number(jobs::TOOK),
         };
         (run.cpu.is_some() || run.memory.is_some()).then_some(run)
     }
@@ -80,6 +83,7 @@ impl Run {
             cpu: cpu.parse().ok(),
             memory: memory.parse().ok(),
             vram: fields.next().and_then(|vram| vram.parse().ok()),
+            disk: fields.next().and_then(|disk| disk.parse().ok()),
         })
     }
 }
@@ -88,7 +92,10 @@ impl std::fmt::Display for Run {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), |n| n.to_string());
         write!(f, "{} {} {}", self.id, text(self.cpu), text(self.memory))?;
-        self.vram.map_or(Ok(()), |vram| write!(f, " {vram}"))
+        if self.vram.is_some() || self.disk.is_some() {
+            write!(f, " {}", text(self.vram))?;
+        }
+        self.disk.map_or(Ok(()), |disk| write!(f, " {disk}"))
     }
 }
 
@@ -232,9 +239,10 @@ fn append(file: &Path, numbers: &str, run: &str, keep: usize) -> Result<()> {
 /// Fill in what JOB will probably use, if it requests no CPUs or no memory
 /// and earlier runs tell both. They may tell its VRAM as well. Its own
 /// command's runs count first, and then those of commands that differ only in
-/// their numbers, if they agree.
+/// their numbers, if they agree. The same goes for the disk space of a job
+/// without --disk, whatever else it requests.
 pub fn expect(root: &Path, job: &mut Submission) {
-    if !job.request.alone() {
+    if job.request.disk > 0 && !job.request.alone() {
         return;
     }
     let runs = runs(&file(root, job));
@@ -258,6 +266,14 @@ pub fn expect(root: &Path, job: &mut Submission) {
         let agree = |least, most| most <= resources::with_headroom(least);
         sweep(used, agree, Some(CHANCE))
     };
+    if job.request.disk == 0 {
+        let disk = own(|run| run.disk).or_else(|| bytes(|run| run.disk));
+        // Sweeps differ by chance, and any run can grow a little.
+        job.request.expected_disk = disk.map_or(0, |disk| disk.saturating_add(disk / 4));
+    }
+    if !job.request.alone() {
+        return;
+    }
     let memory = own(|run| run.memory).or_else(|| bytes(|run| run.memory));
     let mut request = job.request;
     if request.cpus == 0
@@ -406,6 +422,35 @@ mod tests {
             .unwrap();
         expire(&root.0).unwrap();
         assert_eq!(root.expected(&run), (0, 0));
+    }
+
+    #[test]
+    fn disk_space_is_expected_whatever_else_a_job_requests() {
+        let root = Root::new("disk");
+        let run = ["--", "render", "a"];
+        let disk = |mib| [&used(100, 400)[..], &[("disk_bytes", mib * MIB)]].concat();
+        root.finish(1, &run, &disk(4000));
+        root.finish(2, &run, &disk(2000));
+        let expected = |args: &[&str], run: &[&str]| {
+            let mut job = submission(&[args, run].concat());
+            expect(&root.0, &mut job);
+            (job.request.expected_disk / MIB, job.request.expected_memory)
+        };
+        assert_eq!(expected(&[], &run), (5000, 628 * MIB));
+        assert_eq!(
+            expected(&["--cpus", "2", "--memory", "1G"], &run),
+            (5000, 0)
+        );
+        assert_eq!(expected(&["--alone"], &run).0, 5000);
+        assert_eq!(expected(&["--disk", "1G"], &run), (0, 628 * MIB));
+        assert_eq!(expected(&[], &["--", "render", "b"]), (0, 0));
+        // Runs from before this say nothing about it.
+        assert_eq!(Run::parse("q 1 2 3").unwrap().disk, None);
+        let line = "q 1 2 - 4";
+        let parsed = Run::parse(line).unwrap();
+        assert_eq!((parsed.vram, parsed.disk), (None, Some(4)));
+        assert_eq!(parsed.to_string(), line);
+        assert_eq!(Run::parse("q 1 2").unwrap().to_string(), "q 1 2");
     }
 
     #[test]

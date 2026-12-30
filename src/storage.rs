@@ -126,8 +126,8 @@ fn margin(path: &Path, margins: &[String]) -> Option<String> {
 pub struct Space {
     /// What it cannot start without, as far as its submitter told.
     pub firm: u64,
-    /// What to keep for it beside other jobs. This counts images as large as
-    /// its earlier runs suggest.
+    /// What to keep for it beside other jobs. This counts files and images as
+    /// large as its earlier runs suggest.
     pub likely: u64,
 }
 
@@ -177,7 +177,7 @@ pub fn space(job: &Submission, kept: &Request, previous: u64) -> Space {
         } else {
             image.saturating_mul(3)
         };
-        job.request.disk.saturating_add(images)
+        request.scratch().saturating_add(images)
     };
     Space {
         firm: needed(&job.request.requested()),

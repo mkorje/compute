@@ -59,9 +59,9 @@ outgrowing the size that earlier runs suggested.
 
 ## Jobs without requests
 
-compute remembers how much CPU and memory each command used, so a job that
-omits `--cpus` or `--memory` runs alone only the first time, or the first
-three times in a [sweep](#sweeps):
+compute remembers how much CPU, memory and [disk space](#disk-space) each
+command used, so a job that omits `--cpus` or `--memory` runs alone only the
+first time, or the first three times in a [sweep](#sweeps):
 
 ```sh
 compute submit --input . -- ./simulate   # alone, and measured
@@ -282,11 +282,25 @@ before each dump the worker also checks the last image's size. Actual use
 depends on compression, the job's writes and changed snapshot extents.
 `--disk` is an admission request, not an enforced limit.
 
+For a job without `--disk`, compute expects what [earlier
+runs](#jobs-without-requests) of its command took, and a quarter more. That is
+the most that the files of any of them took when it completed, without the
+inputs that it left alone. An input that it changed counts in full. It
+includes what the last checkpoints and the tree that the last restore replaced
+still kept of files that the job had rewritten, which their snapshots do not
+share. On a filesystem without snapshots or reflinks, those are copies of the
+whole tree, inputs included, and count in full. `compute inspect` shows the
+total as `disk_bytes`, for choosing `--disk`, and what a job was expected to
+take as `expected_disk_bytes`. Files that a job removes before it ends do not
+count, nor does what checkpoints kept if that takes more than ten seconds to
+tell. If the job's own files take that long too, compute learns nothing from
+the run. While a job runs, what it has written already no longer counts.
+
 For a job without `--memory`, the images count as large as the size that
 [earlier runs](#jobs-without-requests) suggest, or as what the job has grown
 to. VRAM that this or an earlier run of a GPU job was seen to use counts as
-well. Like the expected size, this only decides what runs beside the job. An
-idle worker takes it with less space, and no dump is skipped for it. A
+well. Like the expected size, both only decide what runs beside the job. An
+idle worker takes it with less space, and no dump is skipped for them. A
 stopped job with a checkpoint needs only room for another as large to go on,
 unless writing one has failed since. A job that nobody has measured runs
 alone, with no space kept for its images.

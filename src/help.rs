@@ -178,7 +178,8 @@ most memory the job needed, for choosing --memory, while peak_bytes also
 counts its files' page cache. peak_vram_bytes is the most VRAM it occupied.
 peak_cpu_percent is the CPU use of its busiest ten seconds, where 100 is one
 CPU. cpu_energy_j and gpu_energy_j are the energy it used in joules, if the
-worker can measure that. --json prints one record for scripts.",
+worker can measure that. disk_bytes is the space that its own files took, for
+choosing --disk. --json prints one record for scripts.",
     },
     Page {
         name: "logs",

@@ -878,6 +878,7 @@ pkgs.testers.runNixOSTest {
             t.assertEqual((record["state"], record["expected_cpus"]), ("running", 1))
             t.assertGreater(record["expected_bytes"], 128 << 20)
             t.assertLess(record["expected_bytes"], 256 << 20)
+            t.assertGreater(record["expected_disk_bytes"], 0)
             worker2.succeed(f"touch {queue}/{job}/work/finish")
         alice(f"compute wait {' '.join(pair)}")
 

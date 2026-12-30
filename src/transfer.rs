@@ -486,6 +486,7 @@ pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
             "--include=peak_held_bytes",
             "--include=peak_vram_bytes",
             "--include=peak_cpu_percent",
+            "--include=disk_bytes",
             "--include=cpu_starved_ms",
             "--include=cpu_energy_j",
             "--include=gpu_energy_j",

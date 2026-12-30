@@ -67,6 +67,14 @@ All client jobs go through one scheduler.
   src/sweep.rs says when runs of commands that differ only in numbers tell
   the size of another. Keep that strict: a small run must not put a large job
   beside others.
+- src/footprint.rs measures what a completed job's files took on disk, for
+  `history` to expect of later runs. It asks the filesystem where the data
+  lies, so that what checkpoints share with the working tree counts once.
+  Expected disk space follows the rules for an expected size: it keeps space
+  beside other jobs, but never a job off an idle worker. A thread of the
+  drain notes what a running job has written, so that it does not count
+  twice. A worker keeps the expectation in a file beside the job's command,
+  since a drain from before an upgrade reads the commands of all queued jobs.
 - The scheduler holds jobs until a worker probed by src/select.rs can
   start them. Never reassign a job with an assignment record, unless the
   worker reports it withdrawn: while draining, after failed starts, or at

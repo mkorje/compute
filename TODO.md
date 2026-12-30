@@ -545,8 +545,13 @@ including when both roles share a filesystem.
   alone. See `src/room.rs`. The SSH VM holds an upload halfway.
 - [x] Estimate only missing Nix paths instead of the full closure. The
   receiving host says how much of a closure its store lacks.
-- [ ] Refine estimates for unspecified requests, changed reflink extents and
-  actual checkpoint growth. Consider per-job quotas alongside the worker cap.
+- [x] Expect the disk space of a job without `--disk` from earlier runs of its
+  command. What a run took includes the extents that its last checkpoints
+  keep of files it has rewritten. See `src/footprint.rs`. The Btrfs VM
+  rewrites a file after a checkpoint.
+- [ ] Refine the estimate of checkpoint growth, which goes by the memory of a
+  job rather than by the images that its command has written. Consider
+  per-job quotas alongside the worker cap.
 - [x] Inject exhaustion mid-dump. DMTCP ended the job, which compute then
   recorded as failed, and the drain exited on the quota error. The job now
   resumes from the surviving pair once there is room, as `nix/vm-test.nix`

@@ -124,6 +124,20 @@ let
     $out/static 1
     $out/dated 1
   '';
+  # Writes two files of 8 MiB, and later one of them again in place.
+  rewriter = pkgs.writeText "rewriter.py" ''
+    import os, time
+    def write(name, mode):
+        with open(name, mode) as out:
+            out.write(os.urandom(8 << 20))
+    write("steady", "wb")
+    write("changing", "wb")
+    os.sync()
+    open("written", "w").close()
+    while not os.path.exists("again"):
+        time.sleep(0.1)
+    write("changing", "r+b")
+  '';
   probe = pkgs.writeText "probe.py" ''
     import os, socket, sys
     print("interfaces", *sorted(name for _, name in socket.if_nameindex()))
@@ -539,6 +553,8 @@ pkgs.testers.runNixOSTest {
         t.assertGreater(record["peak_cpu_percent"], 40)
         t.assertLess(record["peak_cpu_percent"], 120)
         t.assertEqual(record["held_bytes"], 0)
+        t.assertGreaterEqual(record["disk_bytes"], 60 << 20)
+        t.assertLess(record["disk_bytes"], 62 << 20)
         # The cache it leaves behind takes nothing from the next job.
         shared = "/sys/fs/cgroup/compute.slice"
         limit, used = (int(worker.succeed(f"cat {shared}/memory.{name}")) for name in ["max", "current"])
@@ -579,6 +595,21 @@ pkgs.testers.runNixOSTest {
         for job in jobs:
             schedule(f"clean {job}")
         worker.succeed(f"rm -r {hub}")
+
+    with subtest("a job's disk use counts what a checkpoint keeps of a rewritten file"):
+        rewriting = as_tester("compute worker submit -- ${python} ${rewriter}").strip()
+        worker.wait_until_succeeds(f"test -e {queue}/{rewriting}/work/written", timeout=60)
+        as_tester(f"compute worker checkpoint {rewriting}")
+        worker.wait_until_succeeds(
+            f"grep -q 'manual checkpoint complete' {queue}/{rewriting}/log", timeout=60
+        )
+        as_tester(f"touch {queue}/{rewriting}/work/again")
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{rewriting}/result", timeout=60)
+        took = json.loads(as_tester(f"compute worker inspect {rewriting} --json"))["disk_bytes"]
+        # Both files, and the old version of one, but the other only once.
+        t.assertGreaterEqual(took, 24 << 20)
+        t.assertLess(took, 26 << 20)
+        as_tester(f"compute worker clean {rewriting}")
 
     with subtest("a checkpointed job cannot write its records"):
         probed = as_tester(f"compute worker submit -- ${python} ${probe} {queue}").strip()

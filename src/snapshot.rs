@@ -37,11 +37,14 @@ pub fn save_work(source: &Path, target: &Path) -> io::Result<()> {
     sync_tree(target)
 }
 
+/// The working tree that the last restore replaced.
+pub const INTERRUPTED: &str = "interrupted";
+
 pub fn restore_work(dir: &Path, work: &Path) -> io::Result<()> {
     let current = dir.join("current");
     let restored = dir.join("restored");
     clone_tree(&current.join("work"), &restored, false)?;
-    let previous = dir.join("interrupted");
+    let previous = dir.join(INTERRUPTED);
     if work.try_exists()? {
         if previous.try_exists()? {
             crate::btrfs::remove(&previous)?;

@@ -1026,6 +1026,32 @@ fn a_draining_worker_finishes_started_jobs_and_returns_the_rest() {
 }
 
 #[test]
+fn a_command_says_nothing_that_an_older_drain_does_not_know() {
+    use std::io::Write;
+    let q = Queue::new("older-drain");
+    let id = "q-00000000000000000042";
+    let token = "c".repeat(32);
+    fs::create_dir(q.0.join(format!(".upload-{token}"))).unwrap();
+    let mut deliver = q
+        .compute(&["queue-deliver", id, &token])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let data = b"0 expected-disk=5000\0true\0";
+    let mut stdin = deliver.stdin.take().unwrap();
+    stdin.write_all(&(data.len() as u64).to_be_bytes()).unwrap();
+    stdin.write_all(data).unwrap();
+    drop(stdin);
+    assert!(deliver.wait().unwrap().success());
+    assert_eq!(
+        fs::read(q.0.join(id).join("command")).unwrap(),
+        b"0\0true\0"
+    );
+    let info = String::from_utf8(q.run(&["inspect", "--json", id]).stdout).unwrap();
+    assert!(info.contains(r#""expected_disk_bytes":5000"#), "{info}");
+}
+
+#[test]
 fn a_job_that_ended_just_before_its_drain_gets_its_result() {
     let q = Queue::new("ended");
     let (_, plain) = q.submit(&["--no-checkpoint", "--", "touch", "again"]);
