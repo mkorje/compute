@@ -676,6 +676,9 @@ fn a_job_that_outgrows_its_expected_size_goes_on_alone() {
     let (_, third) = submit();
     let full = load();
     assert!(full.contains(" free_cpus=0 free_memory=0 "), "{full}");
+    // As the worker marks a job to free memory, which this one cannot do.
+    fs::write(first.join("evict"), "").unwrap();
+    wait_for("the answer", || read(&first.join("evict")) == "suspended");
     sleep(Duration::from_secs(2));
     finish(&second);
     wait_for("the job that outgrew its size", || {

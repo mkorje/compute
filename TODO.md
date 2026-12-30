@@ -594,7 +594,7 @@ including when both roles share a filesystem.
   the same slot. The CRIU VM test does so for both engines, and the VM test
   kills a DMTCP job for memory during a dump, after which it goes on from its
   last checkpoint. Its record then no longer says that it ran out of memory.
-- [ ] If the worker chooses a job that is already suspended because it
+- [x] If the worker chooses a job that is already suspended because it
   outgrew its size and could not be saved, stop counting its memory as about
   to be freed.
 

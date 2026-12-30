@@ -2285,15 +2285,16 @@ fn pause_running(
     };
     supervise::signal_all(supervise::SIGSTOP)?;
     note(dir, "suspended in memory");
-    if evicting {
-        // Suspension frees nothing, so the worker chooses other jobs too.
-        publish(dir, EVICT, b"suspended")?;
-    }
     // A job held for the sake of others loses none of its time limit.
     let waiting = outgrown(dir).then(Instant::now);
     let mut retry = Instant::now() + Duration::from_secs(5);
     // ExecStop needs a running job to checkpoint it.
     while pause_wanted(root, dir) && (!gpu || gpu_pause(root)) && !crate::shutdown::stopping() {
+        // Suspension frees nothing, so the worker chooses other jobs too. It
+        // can also choose one that was suspended for another reason before.
+        if fs::read(dir.join(EVICT)).is_ok_and(|mark| mark.is_empty()) {
+            publish(dir, EVICT, b"suspended")?;
+        }
         if outgrown(dir)
             && let Err(err) = let_go(root, dir)
         {
