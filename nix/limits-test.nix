@@ -1,0 +1,137 @@
+{ pkgs, module }:
+let
+  inherit (pkgs) lib;
+  # Counts until its working tree holds a file named finish.
+  counter = pkgs.writeText "counter.py" ''
+    import os
+    import time
+
+    step = 0
+    while not os.path.exists("finish"):
+        step += 1
+        print(step, flush=True)
+        time.sleep(0.2)
+  '';
+  count = "${lib.getExe pkgs.python3} ${counter}";
+in
+pkgs.testers.runNixOSTest {
+  name = "compute-limits";
+  nodes.machine = {
+    imports = [ module ];
+    time.timeZone = "Europe/Berlin";
+    virtualisation = {
+      additionalPaths = [ counter ];
+      cores = 4;
+      memorySize = 2048;
+    };
+    services.compute.worker = {
+      enable = true;
+      automatic = {
+        enable = true;
+        hours = [
+          "Mon-Fri 22:00-07:00"
+          "Sat,Sun 00:00-24:00"
+        ];
+        # Only the limits under test should pause jobs.
+        cpu = null;
+        io = null;
+        memory = null;
+        busy = 100;
+        cooldown = 1;
+      };
+    };
+  };
+
+  testScript = ''
+    queue = "/var/lib/compute-queue"
+
+
+    def compute(args):
+        return machine.succeed(f"runuser -u compute-worker -- compute worker {args}").strip()
+
+
+    def monitored(text, timeout=90):
+        machine.wait_until_succeeds(
+            f"grep -q '{text}' /run/compute-pressure/state", timeout=timeout
+        )
+
+
+    def said(job, text):
+        machine.wait_until_succeeds(f"grep -qF '{text}' {queue}/{job}/log", timeout=60)
+
+
+    def steps(job):
+        # A job that has not started has no log.
+        lines = machine.succeed(f"cat {queue}/{job}/log 2>/dev/null || true").splitlines()
+        return max([int(line) for line in lines if line.isdigit()], default=0)
+
+
+    def counts_on(job):
+        # The whole line, since other lines of the log hold numbers too.
+        target = steps(job) + 5
+        machine.wait_until_succeeds(f"grep -qx {target} {queue}/{job}/log", timeout=60)
+
+
+    def runtime(job):
+        return int(machine.succeed(f"cat {queue}/{job}/runtime_ms"))
+
+
+    def hours(windows):
+        machine.succeed(f"sed -i 's/^hours=.*/hours={windows}/' /etc/compute/capacity")
+
+
+    machine.wait_for_unit("multi-user.target")
+    machine.wait_for_unit("compute-pressure.service")
+
+    with subtest("no job starts before the worker's hours"):
+        # A Wednesday, by the worker's own time zone. The clock moves only
+        # before there are jobs, since the monitor's last report looks old
+        # after a jump, and that pauses them too.
+        machine.succeed("date -s '2026-12-30 21:59'", "rm -f /run/compute-pressure/state")
+        monitored("action=hold mode=background reason=outside-hours ")
+        saved = compute("submit --cpus 1 --memory 256M --interval 3600 -- ${count}")
+        t.assertIn("paused (monitor: outside hours)", compute(f"status {saved}"))
+        machine.sleep(5)
+        machine.fail(f"test -e {queue}/{saved}/started")
+
+    with subtest("jobs start once its hours begin"):
+        monitored("action=run ")
+        t.assertEqual("22:00", machine.succeed("date +%H:%M").strip())
+        counts_on(saved)
+        held = compute("submit --cpus 1 --memory 256M --no-checkpoint -- ${count}")
+        counts_on(held)
+
+    with subtest("its hours end with a checkpoint, or a job suspended in memory"):
+        end = machine.succeed("date -d '2 minutes' +%H:%M").strip()
+        hours(f"Mon-Fri 22:00-{end}")
+        counts_on(held)
+        machine.fail(f"grep -q -e paused -e suspended {queue}/{saved}/log {queue}/{held}/log")
+        monitored("reason=outside-hours ", 150)
+        t.assertEqual(end, machine.succeed("date +%H:%M").strip())
+        said(saved, "paused after a checkpoint")
+        said(held, "suspended in memory")
+        before = steps(held)
+        ran = runtime(held)
+        machine.sleep(30)
+        t.assertEqual(before, steps(held))
+
+    with subtest("unlimited mode overrides the hours"):
+        compute("mode unlimited")
+        monitored("action=run mode=unlimited ")
+        counts_on(held)
+        # A time limit counts none of the wait.
+        t.assertLess(runtime(held) - ran, 25000)
+        counts_on(saved)
+        compute("mode default")
+        monitored("reason=outside-hours ")
+
+    with subtest("jobs go on when its hours come around again"):
+        hours("Mon-Fri 22:00-07:00;Sat,Sun 00:00-24:00")
+        monitored("action=run ")
+        counts_on(held)
+        counts_on(saved)
+        for job in [held, saved]:
+            machine.succeed(f"touch {queue}/{job}/work/finish")
+            machine.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=60)
+  '';
+}

@@ -1,4 +1,5 @@
 //! One durable FIFO per worker. A pending link survives until the result is durable.
+use std::cell::Cell;
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
@@ -2605,11 +2606,20 @@ fn pause_running(
     };
     supervise::signal_all(supervise::SIGSTOP)?;
     note(dir, "suspended in memory");
-    // A job held for the sake of others loses none of its time limit.
-    let waiting = outgrown(dir).then(Instant::now);
+    // A job held for the sake of others, or until the worker's hours come
+    // around, loses none of its time limit.
+    let (checked, spared) = (Cell::new(Instant::now()), Cell::new(Duration::ZERO));
+    let spare = || {
+        let now = Instant::now();
+        let since = checked.replace(now);
+        if outgrown(dir) || crate::pressure::outside_hours() {
+            spared.set(spared.get() + (now - since));
+        }
+    };
     let mut retry = Instant::now() + Duration::from_secs(5);
     // ExecStop needs a running job to checkpoint it.
     while pause_wanted(root, dir) && (!gpu || gpu_pause(root)) && !crate::shutdown::stopping() {
+        spare();
         // Suspension frees nothing, so the worker chooses other jobs too. It
         // can also choose one that was suspended for another reason before.
         if fs::read(dir.join(EVICT)).is_ok_and(|mark| mark.is_empty()) {
@@ -2621,6 +2631,7 @@ fn pause_running(
             eprintln!("compute: cannot tell whether a job can run alone: {err}");
         }
         if dir.join("cancel").exists() {
+            usage.waited(spared.get());
             let _ = fs::remove_file(dir.join(GPU_HELD));
             return cancel_running(dir, child).map(Some);
         }
@@ -2632,9 +2643,6 @@ fn pause_running(
             supervise::signal_all(supervise::SIGSTOP)?;
         }
         std::thread::sleep(Duration::from_millis(500));
-    }
-    if let Some(since) = waiting {
-        usage.waited(since.elapsed());
     }
     let _ = fs::remove_file(dir.join(GPU_HELD));
     let _ = fs::remove_file(dir.join(EVICT));
@@ -2656,10 +2664,14 @@ fn pause_running(
             };
             let _ = supervise::signal_all(signal);
         },
-        || pause_wanted(root, dir).then(|| "paused".to_owned()),
+        || {
+            spare();
+            pause_wanted(root, dir).then(|| "paused".to_owned())
+        },
         || dir.join("cancel").exists() || crate::shutdown::stopping(),
         |why| crate::criu::report_wait(dir, why),
     );
+    usage.waited(spared.get());
     match restored {
         Ok(true) => note(dir, "resumed"),
         Ok(false) if dir.join("cancel").exists() => return cancel_running(dir, child).map(Some),

@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::hours::Hours;
 use crate::queue;
 use crate::resources::SLICE;
 
@@ -187,6 +188,21 @@ pub fn reason() -> Option<String> {
     Some(reason.into())
 }
 
+/// The hours in which this worker runs jobs, if anything limits them now.
+/// Unlimited mode overrides them.
+pub fn hours() -> Option<Hours> {
+    (enabled() && profile() != "unlimited")
+        .then(Hours::configured)
+        .flatten()
+}
+
+const OUTSIDE_HOURS: &str = "outside-hours";
+
+/// Whether jobs wait for the worker's hours to come around.
+pub fn outside_hours() -> bool {
+    reason().as_deref() == Some(OUTSIDE_HOURS)
+}
+
 fn memory_only(reason: &str) -> bool {
     matches!(reason, "memory-reserve" | "memory-pressure")
 }
@@ -324,6 +340,7 @@ struct Sample {
     available: Option<f64>,
     idle: bool,
     game: bool,
+    closed: bool,
 }
 
 fn sample(activity: &mut Activity, mode: &str, names: &[String]) -> Sample {
@@ -346,6 +363,7 @@ fn sample(activity: &mut Activity, mode: &str, names: &[String]) -> Sample {
         }),
         idle: mode != "idle-only" || seat_idle(),
         game: foreground(names),
+        closed: hours().is_some_and(|hours| !hours.open()),
     }
 }
 
@@ -408,6 +426,10 @@ fn besides_memory(s: &Sample, l: &Limits, mode: &str) -> Response {
     let high = |i: usize, fraction: f64| high(s, l, i, fraction);
     if mode == "disabled" {
         return Response(Hold, "disabled");
+    }
+    // First, since the time limit of a job leaves out only this wait.
+    if s.closed && mode != "unlimited" {
+        return Response(Hold, OUTSIDE_HOURS);
     }
     if l.temperature
         .is_some_and(|max| s.temp.is_none_or(|t| t >= max))
@@ -573,6 +595,18 @@ mod tests {
         s.temp = Some(40.);
         s.available = Some(500.);
         assert_eq!(decide(&s, &l, "unlimited", Response::default()).0, Hold);
+        // The worker's hours stop everything but unlimited mode.
+        s.available = Some(2048.);
+        s.closed = true;
+        let none = Response::default();
+        assert_eq!(
+            decide(&s, &l, "background", none),
+            Response(Hold, "outside-hours")
+        );
+        assert_eq!(decide(&s, &l, "unlimited", none).0, Run);
+        s.temp = Some(90.);
+        assert_eq!(decide(&s, &l, "background", none).1, "outside-hours");
+        assert_eq!(decide(&s, &l, "unlimited", none).1, "cpu-temperature");
         assert_eq!(pct("quiet", Run), 25);
         assert_eq!(pct("quiet", Throttle), 10);
     }

@@ -25,6 +25,14 @@ let
       inherit default;
       description = "Pause when ${resource} stalls any top-level cgroup outside compute.slice for this percentage of the last 10 seconds. Null disables the check.";
     };
+  # A window such as "Mon-Fri 22:00-07:00", as src/hours.rs reads it.
+  hoursType =
+    let
+      day = "(Mon|Tue|Wed|Thu|Fri|Sat|Sun)";
+      days = "${day}(-${day})?";
+      time = "([01][0-9]|2[0-3]):[0-5][0-9]";
+    in
+    types.strMatching "(${days}(,${days})* )?${time}-(${time}|24:00)";
   # With the monitor, compute may fill most of RAM: it keeps a reserve free,
   # pauses under pressure, and the OOM killer takes its jobs first.
   automaticMemory = hasQueue && policy.enable;
@@ -116,6 +124,21 @@ in
         ];
         default = "background";
         description = "Initial mode until a compute mode override is set.";
+      };
+      hours = mkOption {
+        type = types.listOf hoursType;
+        default = [ ];
+        example = [
+          "Mon-Fri 22:00-07:00"
+          "Sat,Sun 00:00-24:00"
+        ];
+        description = ''
+          Windows in which this worker runs jobs, by its own clock and
+          `time.timeZone`. A window that ends no later than it starts ends on
+          the next day, and its days say when it starts. Outside them the
+          worker pauses its queue, except in unlimited mode. Without any, it
+          runs jobs at all hours.
+        '';
       };
       busy = mkOption {
         type = types.ints.between 1 100;
@@ -311,6 +334,10 @@ in
         message = "Automatic resource management requires a queue user.";
       }
       {
+        assertion = policy.hours == [ ] || policy.enable;
+        message = "worker.automatic.hours requires worker.automatic.enable.";
+      }
+      {
         assertion = !cfg.worker.returnToSleep.enable || hasQueue;
         message = "worker.returnToSleep requires worker.enable.";
       }
@@ -365,6 +392,7 @@ in
         cpuReserve=${toString policy.reserveCpuPercent}
         maxJobs=${toString cfg.worker.maxJobs}
         mode=${policy.mode}
+        hours=${lib.concatStringsSep ";" policy.hours}
         gpu=${if cfg.worker.gpu.enable then "1" else "0"}
         criu=${if cfg.worker.criu.enable then "1" else "0"}
         memoryHigh=${cfg.memoryHigh}

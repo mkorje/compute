@@ -490,6 +490,9 @@ All client jobs go through one scheduler.
   worker: the module defaults every threshold, and src/resources.rs
   derives the RAM and VRAM reserves from the host's totals at runtime.
   Admission and the monitor share those reserves.
+- src/hours.rs limits a worker to times of the week, by its own clock and
+  time zone. The monitor turns that into a pause like any other, which
+  unlimited mode overrides.
 - src/power.rs returns a worker that compute woke to the state it left. A
   systemd-sleep hook and a shutdown unit record that state as root in
   /var/lib/compute-power, with suspend-then-hibernate's phase. src/wake.rs

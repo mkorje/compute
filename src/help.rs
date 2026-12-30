@@ -386,7 +386,7 @@ persist until set to default:
   quiet       Use a quarter of the assigned CPUs, less under other load
   idle-only   Run only while the local seat is idle
   disabled    Pause queued work
-  unlimited   Ignore CPU, I/O and foreground load
+  unlimited   Ignore the worker's hours and CPU, I/O and foreground load
   default     Return to the configured mode
 
 Workers need services.compute.worker.automatic.enable.",

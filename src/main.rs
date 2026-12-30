@@ -15,6 +15,7 @@ mod footprint;
 mod gate;
 mod help;
 mod history;
+mod hours;
 mod jobs;
 mod keeper;
 mod landlock;

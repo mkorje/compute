@@ -79,6 +79,10 @@
           inherit pkgs;
           module = self.nixosModules.default;
         };
+        limits = import ./nix/limits-test.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+        };
         notify = import ./nix/notify-test.nix {
           inherit pkgs;
           module = self.nixosModules.default;

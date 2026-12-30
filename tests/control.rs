@@ -272,6 +272,50 @@ if [ "$1" = suspend ]; then echo "$2"; fi
 }
 
 #[test]
+fn time_outside_the_workers_hours_never_ends_a_job() {
+    let q = Queue::new("hours");
+    let monitor = q.0.with_extension("monitor");
+    fs::create_dir_all(&monitor).unwrap();
+    let state = |line: &str| fs::write(monitor.join("state"), line).unwrap();
+    state("action=run reason=clear cpu_pct=100");
+    let job = [
+        "--time-limit",
+        "5",
+        "--no-checkpoint",
+        "--",
+        "sh",
+        "-c",
+        "touch started; while ! test -f finish; do sleep 0.1; done",
+    ];
+    let (_, dir) = q.submit(&job);
+    let drain = q
+        .compute(&["queue-drain"])
+        .env("COMPUTE_CAPACITY", "automatic=1")
+        .env("COMPUTE_PRESSURE_DIR", &monitor)
+        .spawn()
+        .unwrap();
+    wait_for("the job", || dir.join("work/started").exists());
+    // Parked for its GPU first, it then waits for the hours elsewhere.
+    q.run(&["pause", "--gpu"]);
+    wait_for("the pause", || {
+        read(&dir.join("log")).contains("suspended in memory")
+    });
+    state("action=hold reason=outside-hours cpu_pct=100");
+    std::thread::sleep(Duration::from_secs(6));
+    q.run(&["resume"]);
+    state("action=run reason=clear cpu_pct=100");
+    wait_for("the job to go on", || {
+        read(&dir.join("log")).contains("resumed")
+    });
+    // The worker compares its running time with the limit once it goes on.
+    std::thread::sleep(Duration::from_secs(1));
+    fs::write(dir.join("work/finish"), "").unwrap();
+    exits(drain);
+    assert_eq!(read(&dir.join("result")), "completed");
+    fs::remove_dir_all(&monitor).unwrap();
+}
+
+#[test]
 fn a_job_whose_state_stayed_on_the_gpu_resumes_without_more_vram() {
     use std::os::unix::fs::PermissionsExt;
     let queue = Queue::new("gpu-held");

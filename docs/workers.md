@@ -134,6 +134,7 @@ under shared memory limits. The monitor adds:
 | `gpuProcesses` | `[ ]` | Programs that always park GPU jobs |
 | `cooldown` | 30 | Seconds of relief before resuming |
 | `mode` | `"background"` | The mode until `compute mode` overrides it |
+| `hours` | `[ ]` | [Windows](#hours) in which the worker runs jobs |
 
 Override any of them, or set a threshold to null to turn it off. Name
 games or other programs that should always park GPU work:
@@ -203,7 +204,7 @@ and the temperature and memory safeguards.
 | quiet | 25% of assigned CPUs | Throttle to 10% |
 | idle-only | Background policy while the local seat is idle | Pause while the seat is active or unreadable |
 | disabled | Pause queued work | Stay paused |
-| unlimited | All spare CPU | Ignore CPU, I/O and foreground load |
+| unlimited | All spare CPU | Ignore the worker's [hours](#hours) and CPU, I/O and foreground load |
 
 CPU quotas apply to each job's assigned or expected CPUs, so a four-CPU
 job at 25% gets one CPU's worth of time across its four.
@@ -224,6 +225,38 @@ up](jobs.md#statistics).
 Memory, disks, fans and losses in the power supply are left out, so a meter at
 the wall shows more. Virtual machines and most ARM boards have no such counter.
 Readings are averages over about a second.
+
+### Hours
+
+`hours` limits a worker to some times of the day, such as when power is
+cheap or nobody hears its fans:
+
+```nix
+services.compute.worker.automatic.hours = [
+  "Mon-Fri 22:00-07:00"
+  "Sat,Sun 00:00-24:00"
+];
+```
+
+Each window has an optional list of days and a start and end time. The days
+say when it starts, and one that ends no later than it starts ends on the
+next day, so the first example lasts until Saturday at 07:00. Windows add up.
+They follow the worker's own clock and `time.timeZone`, not the client's or
+the scheduler's. When daylight saving starts or ends, a window keeps its
+wall-clock times: that night is an hour shorter or longer, a window within
+the skipped hour does not open, and one that starts or ends within the
+repeated hour opens twice.
+
+Outside its hours a worker is `paused (monitor: outside hours)` and starts
+nothing. A running job pauses as for `compute pause`: with checkpoints it
+saves one and stops, which frees its memory, and otherwise it stays suspended
+in memory until the next window. That wait does not count towards
+`--time-limit`. The worker resumes after the usual `cooldown`. To use it at
+another time, set `compute mode --host WORKER unlimited`, and `default` to
+return to its hours.
+
+The scheduler places jobs on other workers meanwhile. A worker that compute
+woke stays up while it holds unfinished jobs, also outside its hours.
 
 ### Yielding the GPU
 

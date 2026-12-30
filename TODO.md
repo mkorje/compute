@@ -378,7 +378,9 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   a lock screen that only restarts the cooldown, but in an unlocked
   session it counts as use and keeps the machine up.
 - [x] Offer idle-only execution based on the local seat's logind idle hint.
-- [ ] Add overnight scheduling windows.
+- [x] Add overnight scheduling windows. `worker.automatic.hours` limits a
+  worker to times of the week by its own clock. Outside them it pauses its
+  jobs. The `limits` VM test runs jobs across both ends of a window.
 
 ## 7. Checkpointing and recovery · medium–high
 

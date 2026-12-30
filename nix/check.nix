@@ -20,6 +20,10 @@ let
             enable = true;
             cpu = 30;
             gpuProcesses = [ "example" ];
+            hours = [
+              "Mon-Thu,Sun 22:00-07:00"
+              "Sat 00:00-24:00"
+            ];
           };
           worker.snapshotWork = true;
           storage.reserveMiBAt = {
@@ -60,6 +64,9 @@ assert nixpkgs.lib.hasInfix ''
   diskReserveAt=20480 /nix
   diskReserveAt=auto /srv/with space
 '' host.config.environment.etc."compute/capacity".text;
+assert
+  builtins.match ".*\nhours=Mon-Thu,Sun 22:00-07:00;Sat 00:00-24:00\n.*"
+    host.config.environment.etc."compute/capacity".text != null;
 assert host.config.systemd.sockets.compute-offer.socketConfig.ListenStream == "/run/compute-offer";
 assert services."compute-offer@".serviceConfig.User == "tester";
 pkgs.runCommand "compute-module-check" { } ''
