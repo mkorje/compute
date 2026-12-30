@@ -270,6 +270,16 @@ All client jobs go through one scheduler.
   internal queue-task verb. Every job goes through the queue, so compute
   never runs one outside the worker sandbox. DMTCP syncs compressed
   images, but compute must sync its own job metadata before launch.
+- src/program.rs looks at a job's program before the job starts, from the
+  sandbox of a job without checkpoints, since the job names the files and
+  brings the loader. The drain then records another engine for the job, CRIU
+  or none, in a file that the job cannot write. Read a job on its worker
+  with queue::load, which applies that, rather than decode its submission.
+  Only a job that has yet to run may change its engine.
+- Choose none only for a program that cannot start with DMTCP. A static one
+  may launch another that DMTCP saves, since that inherits the environment.
+  When in doubt, find nothing, so that no job loses checkpoints that would
+  have worked.
 - src/hook.c, loaded into every process of a DMTCP job, puts each
   checkpoint's images in a generation directory, since image names
   persist and an exited child's image would otherwise look live. DMTCP

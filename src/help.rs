@@ -26,6 +26,8 @@ The scheduler stores the job and returns its ID at once, then holds it
 until a worker can start it. COMMAND runs on the worker in the job's own
 working directory, with no network and no standard input. Its output goes
 to the job's log. Checkpointed jobs survive stops, reboots and power loss.
+DMTCP takes the checkpoints. CRIU does for GPU jobs and, on workers that
+offer it, for programs that DMTCP cannot save, such as static ones.
 
 Placement:
   --host WORKER          Run only on WORKER instead of choosing automatically

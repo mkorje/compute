@@ -162,10 +162,7 @@ fn worker(root: &Path, uptime: Duration) -> Result<Vec<String>> {
             continue;
         }
         // The scheduler may be delivering it, or removing it again.
-        let Some(job) = queue::read_job_file(&dir.join("command"))
-            .ok()
-            .and_then(|data| queue::decode(&data).ok())
-        else {
+        let Ok(job) = queue::load(&dir) else {
             continue;
         };
         let (bytes, saved) = jobs::checkpoint(&dir);
@@ -174,6 +171,7 @@ fn worker(root: &Path, uptime: Duration) -> Result<Vec<String>> {
             ("phase", jobs::phase(&dir, job.request.gpu).to_owned()),
             ("status", jobs::state(&dir, job.request.gpu)),
             ("priority", read(&dir, "priority")),
+            ("engine", job.engine().to_owned()),
         ];
         fields.extend(figures(&dir));
         if let Some(saved) = saved {
@@ -300,12 +298,8 @@ fn job(dir: &Path) -> Option<Job> {
     let job = queue::decode(&queue::read_job_file(&dir.join("command")).ok()?).ok()?;
     Some(Job {
         name: crate::events::title(&job),
+        engine: job.engine(),
         description: job.meta.description,
-        engine: match (job.criu, job.interval) {
-            (true, _) => "criu",
-            (false, 0) => "none",
-            (false, _) => "dmtcp",
-        },
         gpu: job.request.gpu,
     })
 }
@@ -381,7 +375,11 @@ fn central(
             ("id", id.clone()),
             ("name", job.name.clone()),
             ("description", job.description.clone()),
-            ("engine", job.engine.to_owned()),
+            // A worker may change it, which the result shows too.
+            (
+                "engine",
+                queue::engine(&dir).unwrap_or(job.engine).to_owned(),
+            ),
             ("host", jobs::host(&dir)),
             ("priority", read(&dir, "priority")),
             ("phase", jobs::phase(&dir, job.gpu).to_owned()),
@@ -451,7 +449,9 @@ mod tests {
         job(2, &[route, assigned, told]);
         job(3, &[route, ("priority", "low")]);
         job(4, &[route, ("priority", "high")]);
-        job(5, &[assigned, ("result", "completed"), ("runtime_ms", "7")]);
+        let changed = (queue::ENGINE, "criu\nit is static");
+        let result = ("result", "completed");
+        job(5, &[assigned, result, ("runtime_ms", "7"), changed]);
         // Not submitted completely.
         job(6, &[]);
         let live = |n: u32| {
@@ -498,6 +498,10 @@ mod tests {
         assert_eq!(order, [1, 2, 4, 3, 5].map(id));
         assert_eq!(jobs[0]["phase"], "running");
         assert_eq!(jobs[0]["name"], "sim");
+        assert_eq!(
+            (&jobs[1]["engine"][..], &jobs[4]["engine"][..]),
+            ("none", "criu")
+        );
         assert_eq!(jobs[4]["phase"], "completed");
         assert_eq!(jobs[4]["runtime_ms"], "7");
     }

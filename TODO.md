@@ -381,7 +381,14 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   to read its image, fails with a preflight result. Any restore it survives
   counts. The VM tests cover a passing and a failing DMTCP job and a
   passing CRIU job.
-- [ ] Check executable compatibility beyond the current CPU/GPU choice in `--checkpoint auto` and offer `--require-checkpoint`.
+- [x] Check executable compatibility beyond the CPU/GPU choice in
+  `--checkpoint auto`. DMTCP preloads a library, which keeps a program with an
+  older glibc from starting, and which a static one ignores, so that it runs
+  on unsaved. The worker now examines the program first. It uses CRIU where
+  it offers that. Otherwise it runs the first kind without checkpoints, and
+  leaves the second to DMTCP, since it may launch another program. The VM
+  tests cover both on workers with and without CRIU.
+- [ ] Offer `--require-checkpoint` for jobs that must not run unsaved.
 - [x] Retain multiple generations and fall back on corruption. Both
   engines keep the checkpoint before the newest, which placement budgets
   for. A restore falls back to it, with its paired files, when the newest

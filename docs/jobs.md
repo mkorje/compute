@@ -31,9 +31,11 @@ files, a [Nix environment](nix.md) for its programs, and
 [security model](security.md#the-job-sandbox) describes the sandbox.
 
 Checkpoints are on by default, once an hour. `--interval SECONDS` changes
-that, and `--no-checkpoint` turns them off. A job without checkpoints that
-is interrupted is marked `interrupted` rather than run again. See
-[checkpoints and recovery](checkpoints.md).
+that, and `--no-checkpoint` turns them off. Some programs, such as static
+ones, [need CRIU](checkpoints.md#programs-that-dmtcp-cannot-save), which not
+every worker offers. A job without checkpoints that is interrupted is
+marked `interrupted` rather than run again. See [checkpoints and
+recovery](checkpoints.md).
 
 Resource requests such as `--cpus`, `--memory` and `--gpu` decide where
 and beside what a job runs. See [resources and placement](resources.md).
@@ -166,6 +168,7 @@ JSON also has:
 | `start_error` | Why compute last failed to start the job, or null |
 | `progress` | The last line the job reported, or null |
 | `preflight` | Whether a restore from the job's checkpoint has worked: `pending`, `testing`, `passed` or `failed`, why it could not be tested, `off`, or `none` without checkpoints |
+| `checkpoint`, `checkpoint_reason` | What saves the job: `dmtcp`, `criu` or `none`, and why the worker chose another than usual, or null. See [programs that DMTCP cannot save](checkpoints.md#programs-that-dmtcp-cannot-save) |
 | `checkpoints` | The checkpoints that `compute restore` can go back to, oldest first, each with its `number`, `taken_at`, `bytes`, whether it holds `files`, and whether the job went back past it, as `aside` |
 | `waiting` | For a held job, each worker's unmet condition, with `lasting` set for those that will not change by themselves |
 | `dependencies`, `array_index`, `array_id` | See [arrays and dependencies](#arrays) |

@@ -749,7 +749,8 @@ pub fn record(dir: &Path, id: &str) -> Result<String> {
 }
 
 fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
-    let job = queue::decode(&queue::read_job_file(&d.join("command"))?)?;
+    let job = queue::load(d)?;
+    let engine = job.engine();
     let meta = job.meta;
     let (bytes, written) = checkpoint(d);
     let age = written.and_then(|t| t.elapsed().ok()).map(|t| t.as_secs());
@@ -792,15 +793,10 @@ fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
         ("started_at", json_number(d, "started_at")),
         ("finished_at", json_number(d, "finished_at")),
         ("priority", quote(&read(d, "priority"))),
+        ("checkpoint", quote(engine)),
         (
-            "checkpoint",
-            quote(if job.criu {
-                "criu"
-            } else if job.interval == 0 {
-                "none"
-            } else {
-                "dmtcp"
-            }),
+            "checkpoint_reason",
+            json_text(queue::engine_reason(d).unwrap_or_default()),
         ),
         (
             "checkpoint_age_s",
@@ -1151,13 +1147,13 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
             }
         }
         "restore" => {
-            let job = queue::decode(&queue::read_job_file(&d.join("command"))?)?;
+            let job = queue::load(&d)?;
             let wanted = extra.map(str::parse).transpose()?;
             crate::rollback::command(&d, &job, wanted)?;
         }
         "priority" => publish(&d, "priority", extra.ok_or("missing priority")?.as_bytes())?,
         "checkpoint" => {
-            let job = queue::decode(&queue::read_job_file(&d.join("command"))?)?;
+            let job = queue::load(&d)?;
             if job.interval == 0
                 || !d.join("started").exists()
                 || phase(&d, job.request.gpu) == "paused"

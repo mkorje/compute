@@ -94,6 +94,36 @@ let
             out.write(bytes(1 << 20))
     time.sleep(1)
   '';
+  # Counts for a tenth of a second per step, or runs another program in its
+  # place. There is a static build, which DMTCP cannot enter, and one with its
+  # own copy of glibc. That copy lacks a version of symbols that DMTCP needs,
+  # like an older glibc, so build for a C standard whose atoi does without it.
+  foreign = pkgs.runCommandCC "foreign" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
+    cat > count.c <<EOF
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <unistd.h>
+    int main(int argc, char **argv) {
+        if (argc > 2)
+            return execv(argv[1], argv + 1);
+        for (int i = 0; i < atoi(argv[1]); i++) {
+            printf("%d\\n", i);
+            fflush(stdout);
+            usleep(100000);
+        }
+        return 0;
+    }
+    EOF
+    mkdir $out
+    cc -std=gnu17 -O2 -static -L${pkgs.glibc.static}/lib count.c -o $out/static
+    cc -std=gnu17 -O2 count.c -o $out/dated
+    cp -L ${pkgs.glibc}/lib/{libc.so.6,ld-linux-x86-64.so.2} $out
+    chmod u+w $out/*
+    LC_ALL=C sed -i 's/GLIBC_2\.38/GLIBC_2.X8/g' $out/libc.so.6
+    patchelf --set-interpreter $out/ld-linux-x86-64.so.2 --set-rpath $out $out/dated
+    $out/static 1
+    $out/dated 1
+  '';
   probe = pkgs.writeText "probe.py" ''
     import os, socket, sys
     print("interfaces", *sorted(name for _, name in socket.if_nameindex()))
@@ -161,6 +191,7 @@ pkgs.testers.runNixOSTest {
       additionalPaths = [
         queued
         probe
+        foreign
       ];
       memorySize = 2048;
       cores = 2;
@@ -583,6 +614,36 @@ pkgs.testers.runNixOSTest {
         t.assertIn("failed (restore preflight", worker.succeed(f"cat {queue}/{broken}/result"))
         t.assertIn("would not survive a stop or reboot", worker.succeed(f"cat {queue}/{broken}/log"))
         t.assertIn('"preflight":"failed"', as_tester(f"compute worker inspect {broken} --json"))
+
+    with subtest("a program that cannot start with DMTCP runs without checkpoints"):
+        why = "DMTCP cannot save ${foreign}/dated, which uses a glibc too old for DMTCP"
+        dated = as_tester("compute worker submit --preflight 3s -- ${foreign}/dated 80").strip()
+        worker.wait_until_succeeds(f"grep -qs 'runs without checkpoints' {queue}/{dated}/fault", timeout=60)
+        t.assertIn(why, worker.succeed(f"cat {queue}/{dated}/log"))
+        record = json.loads(as_tester(f"compute worker inspect {dated} --json"))
+        t.assertEqual((record["checkpoint"], record["checkpoint_reason"]), ("none", why))
+        worker.wait_until_succeeds(f"test -e {queue}/{dated}/result", timeout=60)
+        t.assertEqual(worker.succeed(f"cat {queue}/{dated}/result"), "completed")
+
+    with subtest("a crash reruns such a job if it may be retried"):
+        lost = [
+            as_tester(f"compute worker submit {retries} -- ${foreign}/dated 50").strip()
+            for retries in ["--retries 0", "--retries 1"]
+        ]
+        for id in lost:
+            worker.wait_until_succeeds(f"grep -qx 5 {queue}/{id}/log", timeout=60)
+            worker.succeed("systemctl kill -s KILL compute-queue.service")
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{lost[1]}/result", timeout=60)
+        t.assertIn("interrupted", worker.succeed(f"cat {queue}/{lost[0]}/result"))
+
+    with subtest("DMTCP saves what a static program starts in its place"):
+        launched = as_tester(
+            "compute worker submit --preflight 3s -- ${foreign}/static ${python} ${counter}"
+        ).strip()
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{launched}/result", timeout=120)
+        report = worker.succeed(f"cat {queue}/{launched}/log")
+        t.assertIn("which is statically linked, and this worker offers no CRIU", report)
+        t.assertIn("the job survived a restore", report)
 
     with subtest("a damaged checkpoint falls back to the pair before it"):
         kept = as_tester("compute worker submit --interval 2 -- ${python} ${counter}").strip()

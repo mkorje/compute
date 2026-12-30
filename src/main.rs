@@ -22,6 +22,7 @@ mod offer;
 mod params;
 mod power;
 mod pressure;
+mod program;
 mod queue;
 mod reclaim;
 mod resources;
@@ -276,6 +277,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     if first == "scheduler" || first == "worker" {
         client::manage(args.collect(), false)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if first == "queue-examine" {
+        let (path, program) = (args.next().ok_or(INVALID)?, args.next().ok_or(INVALID)?);
+        if let Some(obstacle) = program::obstacle(&program, &path) {
+            println!("{}", obstacle.encode());
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-task" {

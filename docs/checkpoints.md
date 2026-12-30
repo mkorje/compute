@@ -32,6 +32,31 @@ DMTCP job that namespace sits inside a user namespace of the job's own,
 so files owned by other users, such as root, appear to belong to
 `nobody`. Wall-clock time follows the host.
 
+## Programs that DMTCP cannot save
+
+DMTCP works from a library that it loads into each process, and not every
+program takes that:
+
+- One whose glibc is older than the one DMTCP was built with, or that uses
+  musl, cannot start with it.
+- One that is statically linked, or built for 32 bits, runs on without it,
+  and DMTCP cannot save it. If it only launches another program in its own
+  place, DMTCP saves that one.
+
+So the worker looks at the program before a job starts, or at the
+interpreter if it is a script. If it finds one of these, and
+`worker.criu.enable` is set, CRIU saves the job instead. Elsewhere the first
+kind runs without checkpoints, as if submitted with `--no-checkpoint`, but
+if a crash interrupts it, `--retries` still applies. After ten minutes such
+a job has a [checkpoint error](#when-a-checkpoint-fails). The second kind
+runs with DMTCP, and the [restore test](#testing-a-restore-early) finds out.
+The job's log explains either, and inspect has `checkpoint_reason` for a job
+whose engine the worker changed.
+
+The worker looks only at the command itself, not at what else it starts,
+such as a static program in a shell script. DMTCP takes no checkpoint until
+that has ended. Submit such a job with `--criu`.
+
 ## Testing a restore early
 
 Ten minutes into a checkpointed job, the worker takes a checkpoint, stops

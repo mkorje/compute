@@ -64,6 +64,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/resources.rs`, `src/storage.rs`, `src/reclaim.rs`, `src/btrfs.rs` | Admission, disk budgets, cleanup and job trees |
 | `src/snapshot.rs`, `src/hook.c`, `src/shutdown.rs` | DMTCP checkpoints, their paired files and planned stops |
 | `src/rollback.rs` | Going back to a checkpoint that the user chose |
+| `src/program.rs` | Whether DMTCP can save a job's program |
 | `src/criu.rs`, `src/cuda.c` | CRIU checkpoints and CUDA state |
 | `src/clock.rs`, `src/compat.rs`, `src/stall.rs` | A restored job's clocks, what changed on its host, and restores that hang |
 | `src/bin/compute-keeper.rs`, `src/keeper.rs`, `src/caps.rs` | The CRIU helper that holds capabilities |
@@ -123,8 +124,8 @@ NixOS virtual machines with KVM. Run one alone with
 
 | Check | Covers |
 |---|---|
-| `vm` | A queue on Btrfs: path activation, planned stops, failed snapshots and checkpoints, a job killed for memory during a dump, crashes, reboots, disk quotas, multi-process jobs, CPU and memory measurements, the job sandbox, restore tests, restores that fail or hang, falling back to an older checkpoint and going back to a chosen one |
-| `criu` | CRIU jobs without a GPU, with Yama's `ptrace_scope` at 1: capabilities, stops, crashes, reboots, pause, cancel, tampered images and records, falling back to an older checkpoint when a restore fails or hangs, going back to a chosen one, and under both engines a job in the slot of one that could not be saved and then ran out of memory |
+| `vm` | A queue on Btrfs: path activation, planned stops, failed snapshots and checkpoints, a job killed for memory during a dump, crashes, reboots, disk quotas, multi-process jobs, CPU and memory measurements, the job sandbox, restore tests, restores that fail or hang, falling back to an older checkpoint, going back to a chosen one, and programs that DMTCP cannot save or that launch others |
+| `criu` | CRIU jobs without a GPU, with Yama's `ptrace_scope` at 1: capabilities, stops, crashes, reboots, pause, cancel, tampered images and records, falling back to an older checkpoint when a restore fails or hangs, going back to a chosen one, saving a program that DMTCP cannot, and under both engines a job in the slot of one that could not be saved and then ran out of memory |
 | `gpu` | The GPU queue with real CRIU and a test double for the CUDA driver, including automatic parking, a stop without disk space for the parked state and recovery after a fresh boot |
 | `pressure` | A worker beside other work: load inside compute, a desktop and a system service together, a cgroup that appears at runtime, and CPU, I/O and memory pressure at once |
 | `ssh` | A client and two workers, one of them also the scheduler, over real OpenSSH and rsync: staging, shared and offered inputs, results fetched from the local worker, unchanged inputs in results and the space they save, the space kept for an upload, snapshots, arrays, dependencies, placement, jobs sized from earlier runs or kept alone, draining, lost connections, a full disk, events, checkpoint errors, key restrictions and a signed Nix package |

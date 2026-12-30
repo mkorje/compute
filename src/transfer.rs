@@ -497,6 +497,7 @@ pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
             "--include=finished_at",
             "--include=start_error",
             "--include=report",
+            "--include=engine",
             "--exclude=*",
             "--",
         ])

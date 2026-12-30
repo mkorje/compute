@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::{storage::Space, supervise};
+use crate::{program::Obstacle, storage::Space, supervise};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -389,6 +389,15 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
 }
 
 impl Submission {
+    /// What saves the job.
+    pub fn engine(&self) -> &'static str {
+        match (self.criu, self.interval) {
+            (true, _) => CRIU,
+            (false, 0) => NO_ENGINE,
+            (false, _) => "dmtcp",
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut data = format!(
             "{}{}{}{}{}\0",
@@ -408,6 +417,39 @@ impl Submission {
         }
         data
     }
+}
+
+/// The engine that this worker runs a job under, in place of the one that its
+/// submission implies, and why on the next line. Only the drain writes it.
+pub const ENGINE: &str = "engine";
+const CRIU: &str = "criu";
+const NO_ENGINE: &str = "none";
+
+/// The other engine that the job in DIR runs under, if its worker chose one.
+pub fn engine(dir: &Path) -> Option<&'static str> {
+    match crate::jobs::read(dir, ENGINE).lines().next() {
+        Some(CRIU) => Some(CRIU),
+        Some(NO_ENGINE) => Some(NO_ENGINE),
+        _ => None,
+    }
+}
+
+/// Why the worker runs the job in DIR under another engine, if it does.
+pub fn engine_reason(dir: &Path) -> Option<String> {
+    let chosen = crate::jobs::read(dir, ENGINE);
+    Some(chosen.split_once('\n')?.1.to_owned())
+}
+
+/// The job in DIR as this worker runs it, which is not as submitted if
+/// DMTCP cannot save its program.
+pub fn load(dir: &Path) -> Result<Submission> {
+    let mut job = decode(&read_job_file(&dir.join("command"))?)?;
+    match engine(dir) {
+        Some(CRIU) => job.criu = true,
+        Some(_) => job.interval = 0,
+        None => {}
+    }
+    Ok(job)
 }
 
 /// The most a submission may hold, far more than a command line can.
@@ -859,7 +901,7 @@ fn choose_victims(root: &Path, shortfall: u64) -> Result<()> {
         if !dir.join("cores").exists() || dir.join("paused").exists() {
             continue;
         }
-        let job = decode(&read_job_file(&dir.join("command"))?)?;
+        let job = load(&dir)?;
         let measured = crate::jobs::read(&dir, crate::jobs::HELD)
             .parse()
             .unwrap_or(0);
@@ -1614,17 +1656,6 @@ fn prepare(
     dir: &Path,
     cores: &[usize],
 ) -> Result<std::result::Result<Launch, Outcome>> {
-    let Submission {
-        interval,
-        request,
-        criu,
-        environment,
-        mut args,
-        meta,
-    } = decode(&read_job_file(&dir.join("command"))?)?;
-    if let Some(env) = environment {
-        crate::nix::wrap(dir, &env, &mut args);
-    }
     // Tools keep caches and settings here across restores and retries.
     let home = dir.join("home");
     match fs::DirBuilder::new().mode(0o700).create(&home) {
@@ -1636,6 +1667,20 @@ fn prepare(
         return Err("the job's home is not a directory".into());
     }
     let state = dir.join("compute/jobs/task");
+    if !state.exists() && !dir.join("started").exists() {
+        choose_engine(dir)?;
+    }
+    let Submission {
+        interval,
+        request,
+        criu,
+        environment,
+        mut args,
+        meta,
+    } = load(dir)?;
+    if let Some(env) = environment {
+        crate::nix::wrap(dir, &env, &mut args);
+    }
     if let Some(number) = crate::rollback::take(dir)? {
         note(
             dir,
@@ -1647,9 +1692,13 @@ fn prepare(
     }
     let mut command = if interval == 0 {
         if dir.join("started").exists() {
-            return Ok(Err(Outcome::Finished(
-                "interrupted (checkpointing disabled)".into(),
-            )));
+            // The submitter wanted checkpoints, and counts on the retries.
+            let result = if engine_reason(dir).is_some() && meta.retries > 0 {
+                "failed (interrupted without a checkpoint)"
+            } else {
+                "interrupted (checkpointing disabled)"
+            };
+            return Ok(Err(Outcome::Finished(result.into())));
         }
         let mut cmd = Command::new("nice");
         cmd.args(["-n", "19"]).args(args);
@@ -1759,12 +1808,94 @@ fn prepare(
         contained: request.may_outgrow(),
         limit: meta.limit,
         restoring: state.exists(),
-        preflight: match meta.preflight.unwrap_or(DEFAULT_PREFLIGHT) {
-            0 => None,
-            _ if interval == 0 => None,
-            seconds => Some(Duration::from_secs(seconds)),
-        },
+        preflight: match (interval, meta.preflight) {
+            // The drain then reports what keeps it from having checkpoints.
+            (0, seconds) => {
+                engine_reason(dir).map(|_| seconds.filter(|s| *s > 0).unwrap_or(DEFAULT_PREFLIGHT))
+            }
+            (_, Some(0)) => None,
+            (_, seconds) => Some(seconds.unwrap_or(DEFAULT_PREFLIGHT)),
+        }
+        .map(Duration::from_secs),
     }))
+}
+
+/// Choose the engine for the job in DIR, which has not run yet or runs anew.
+/// If DMTCP cannot save its program, CRIU can, where the worker offers it.
+/// Elsewhere a program that DMTCP keeps from starting runs without
+/// checkpoints. DMTCP keeps any other, which may start one that it can save.
+fn choose_engine(dir: &Path) -> Result<()> {
+    let job = decode(&read_job_file(&dir.join("command"))?)?;
+    let obstacle = if job.interval == 0 || job.criu {
+        None
+    } else {
+        examine(dir, &job).unwrap_or_else(|err| {
+            note(dir, &format!("cannot examine the job's program: {err}"));
+            None
+        })
+    };
+    let engine = obstacle.and_then(|Obstacle { why, fatal }| {
+        if crate::criu::keeper() {
+            note(dir, &format!("{why}, so CRIU saves the job instead"));
+            return Some((CRIU, why));
+        }
+        let rest = if fatal {
+            "The job runs without checkpoints, so a stop or reboot ends it"
+        } else {
+            "Unless it starts one that DMTCP can save, a stop or reboot ends the job"
+        };
+        note(
+            dir,
+            &format!("{why}, and this worker offers no CRIU. {rest}"),
+        );
+        fatal.then_some((NO_ENGINE, why))
+    });
+    match engine {
+        Some((engine, why)) => publish(dir, ENGINE, format!("{engine}\n{why}").as_bytes())?,
+        None => match fs::remove_file(dir.join(ENGINE)) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        },
+    }
+    Ok(())
+}
+
+/// What keeps DMTCP from saving the program of JOB in DIR, if that is certain.
+/// The job can name any file and brings its own loader, so look from inside
+/// the sandbox that a job without checkpoints gets.
+fn examine(dir: &Path, job: &Submission) -> Result<Option<Obstacle>> {
+    let mut path = OsString::new();
+    match job.environment.as_deref().and_then(|e| e.split_once('=')) {
+        Some(("package", package)) => path.push(format!("{package}/bin:")),
+        Some(("devshell", _)) => {
+            let script = read_job_text(&dir.join("environment.bash"))?;
+            let variable = |name| crate::program::shell_variable(&script, name);
+            // The program may find other libraries than its loader says.
+            if variable("LD_LIBRARY_PATH").is_some() {
+                return Ok(None);
+            }
+            if let Some(shell) = variable("PATH") {
+                path.push(shell + ":");
+            }
+        }
+        _ => {}
+    }
+    path.push(env::var_os("PATH").unwrap_or_default());
+    let mut command = Command::new(env::current_exe()?);
+    command
+        .arg("queue-examine")
+        .args([&path, &job.args[0]])
+        .current_dir(dir.join("work"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let sandbox = confine(dir, Confined::Plain)?;
+    // SAFETY: enter only makes system calls.
+    unsafe { command.pre_exec(move || sandbox.enter()) };
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(output.status.to_string().into());
+    }
+    Ok(Obstacle::decode(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Namespaces that continue a restored DMTCP job's clocks from the record
@@ -1891,6 +2022,16 @@ fn watch(
                 )));
             }
             return Ok(finished(status));
+        }
+        if !checkpointed
+            && preflight
+                .after
+                .is_some_and(|after| preflight.since.elapsed() >= after)
+        {
+            preflight.after = None;
+            if let Some(why) = engine_reason(dir) {
+                crate::faults::record(dir, &format!("{why}, so it runs without checkpoints"));
+            }
         }
         if usage.tick(false) {
             supervise::kill_all(child)?;
@@ -2649,7 +2790,7 @@ fn queued(root: &Path) -> Result<Vec<Queued>> {
     for id in ids(&root.join("pending"))? {
         let dir = root.join(&id);
         let lock = File::open(&dir)?;
-        let job = decode(&read_job_file(&dir.join("command"))?)?;
+        let job = load(&dir)?;
         let lock = match lock.try_lock() {
             Ok(()) => Some(lock),
             // Not a drain, but someone who only looks at the job.
@@ -2983,7 +3124,7 @@ fn settle(root: &Path, id: &str, result: &str) -> Result<()> {
         let retries = crate::jobs::read(&dir, "retries")
             .parse::<u32>()
             .unwrap_or(0);
-        let job = decode(&read_job_file(&dir.join("command"))?)?;
+        let job = load(&dir)?;
         if retries < job.meta.retries {
             publish(&dir, "retries", (retries + 1).to_string().as_bytes())?;
             let state = dir.join("compute");
@@ -3151,7 +3292,7 @@ pub fn status(name: Option<&str>) -> Result<()> {
             }
             continue;
         }
-        let command = decode(&read_job_file(&dir.join("command"))?)?;
+        let command = load(&dir)?;
         let result = crate::jobs::state(&dir, command.request.gpu);
         let label = if command.meta.name.is_empty() {
             format!("{:?}", command.args[0])

@@ -21,6 +21,23 @@ let
         i += 1
         time.sleep(0.1)
   '';
+  # Counts like counting.py, but as a static program, which DMTCP cannot enter.
+  static = pkgs.runCommandCC "static" { buildInputs = [ pkgs.glibc.static ]; } ''
+    cat > count.c <<EOF
+    #include <stdio.h>
+    #include <unistd.h>
+    int main(int argc, char **argv) {
+        for (int i = 0; access(argv[argc - 1], F_OK) != 0; i++) {
+            FILE *numbers = fopen("numbers", "a");
+            fprintf(numbers, "%d\\n", i);
+            fclose(numbers);
+            usleep(100000);
+        }
+        return 0;
+    }
+    EOF
+    cc -O2 -static count.c -o $out
+  '';
   # Flips a byte in the middle of each file, as a failing disk might.
   damage = pkgs.writeText "damage.py" ''
     import sys
@@ -61,6 +78,7 @@ pkgs.testers.runNixOSTest {
     virtualisation = {
       additionalPaths = [
         counting
+        static
         flip
         growing
       ];
@@ -421,6 +439,21 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"touch {queue}/{tested}/work/stop")
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{tested}/result", timeout=60)
         counted = [int(n) for n in worker.succeed(f"cat {queue}/{tested}/work/numbers").split()]
+        t.assertEqual(counted, list(range(len(counted))))
+        only_keepers_hold_capabilities()
+
+    with subtest("CRIU saves a program that DMTCP cannot"):
+        odd = as_tester("compute worker submit --preflight 3s -- ${static} stop").strip()
+        worker.wait_until_succeeds(
+            f"grep -q 'survived a restore from its checkpoint' {queue}/{odd}/log", timeout=90
+        )
+        t.assertIn("is statically linked, so CRIU saves the job", worker.succeed(f"cat {queue}/{odd}/log"))
+        record = json.loads(as_tester(f"compute worker inspect {odd} --json"))
+        t.assertEqual(record["checkpoint"], "criu")
+        t.assertIn("DMTCP cannot save", record["checkpoint_reason"])
+        worker.succeed(f"touch {queue}/{odd}/work/stop")
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{odd}/result", timeout=60)
+        counted = [int(n) for n in worker.succeed(f"cat {queue}/{odd}/work/numbers").split()]
         t.assertEqual(counted, list(range(len(counted))))
         only_keepers_hold_capabilities()
 
