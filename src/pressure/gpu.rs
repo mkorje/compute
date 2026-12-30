@@ -3,7 +3,14 @@
 use super::{Level, Response, limit, metric};
 use std::collections::VecDeque;
 use std::fs;
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// External activity is averaged over this many samples.
 const WINDOW: usize = 5;
@@ -11,6 +18,10 @@ const WINDOW: usize = 5;
 /// from a desktop compositor, parks no job whatever the rest of the desktop
 /// does.
 const SUSTAINED: usize = 2;
+/// How often to look for a sudden loss of VRAM between two samples.
+const GLANCE: Duration = Duration::from_millis(50);
+/// Readings of one process's VRAM can differ this much, in MiB.
+const SLACK: f64 = 64.;
 
 #[derive(Clone, Default)]
 struct Processes {
@@ -60,9 +71,22 @@ fn processes(text: &str, ours: &str) -> Option<Processes> {
     Some(p)
 }
 
-fn smi(args: &[&str]) -> Option<String> {
+/// The VRAM in MiB that the driver's list of APPS gives for the processes
+/// OURS, unless it lists none of them or cannot tell for one.
+fn held_in(apps: &str, ours: &str) -> Option<f64> {
+    let mut listed = apps
+        .lines()
+        .filter_map(|line| line.split_once(','))
+        .filter(|(pid, _)| ours.split_whitespace().any(|p| p == pid.trim()))
+        .map(|(_, mib)| mib.trim().parse::<f64>().ok())
+        .peekable();
+    listed.peek()?;
+    listed.sum()
+}
+
+fn smi(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new("timeout")
-        .args(["-k", "1", "4", "/run/current-system/sw/bin/nvidia-smi"])
+        .args(["-k", "1", "4", program])
         .args(args)
         .output()
         .ok()?;
@@ -72,7 +96,69 @@ fn smi(args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+/// Follows the device's free VRAM while a job runs. Another program can take
+/// all of it within a fraction of the time that one sample needs.
+#[derive(Default)]
+struct Watch {
+    /// The last reading in MiB, and when it came.
+    latest: Arc<Mutex<Option<(Instant, f64)>>>,
+    wanted: Arc<AtomicBool>,
+    reader: Option<(Instant, JoinHandle<()>)>,
+}
+
+impl Watch {
+    /// Start or stop reading from PROGRAM. Without readings, only the samples tell how
+    /// much VRAM is free.
+    fn follow(&mut self, program: &str, wanted: bool) {
+        self.wanted.store(wanted, Ordering::Relaxed);
+        let recent = Duration::from_secs(10);
+        if !wanted
+            || self.reader.as_ref().is_some_and(|(started, reader)| {
+                !reader.is_finished() || started.elapsed() < recent
+            })
+        {
+            return;
+        }
+        let child = Command::new(program)
+            .args([
+                "--id=0",
+                "--query-gpu=memory.free",
+                "--format=csv,noheader,nounits",
+                "--loop-ms=250",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let (latest, wanted) = (self.latest.clone(), self.wanted.clone());
+        let reader = thread::spawn(move || {
+            let Ok(mut child) = child else {
+                return;
+            };
+            let lines = child.stdout.take().map(BufReader::new);
+            for line in lines.into_iter().flat_map(BufRead::lines) {
+                let free = line.ok().and_then(|line| line.trim().parse().ok());
+                *latest.lock().unwrap() = free.map(|free| (Instant::now(), free));
+                if !wanted.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            *latest.lock().unwrap() = None;
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        self.reader = Some((Instant::now(), reader));
+    }
+
+    /// The VRAM free now, in MiB, if a reading came after SINCE and is not old.
+    fn free(&self, since: Option<Instant>) -> Option<f64> {
+        let (at, free) = (*self.latest.lock().unwrap())?;
+        (Some(at) > since && at.elapsed() < Duration::from_secs(1)).then_some(free)
+    }
+}
+
 /// What a sample says about the device as a whole.
+#[derive(Clone, Copy, Default)]
 struct Device {
     free: Option<f64>,
     load: Option<f64>,
@@ -80,6 +166,8 @@ struct Device {
     temp: Option<f64>,
     enc: Option<f64>,
     dec: Option<f64>,
+    /// Its VRAM in bytes.
+    total: Option<u64>,
 }
 
 impl Device {
@@ -100,6 +188,7 @@ impl Device {
             temp: value(),
             enc: value(),
             dec: value(),
+            total: value().map(|mib| (mib as u64) << 20),
         }
     }
 }
@@ -145,13 +234,46 @@ impl Demand {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Monitor {
+    // nvidia-smi, and the cgroup that holds the job's processes.
+    program: String,
+    workload: PathBuf,
     // Once a job is parked its memory looks free. Retain the pre-park
     // footprint until resume or the end of the service workload.
     parked_mib: f64,
     // Recent external SM and video engine percentages.
     recent: VecDeque<(f64, f64)>,
+    // The last sample.
+    device: Device,
+    processes: Option<Processes>,
+    // What the job held on the device just before that, if known, and when
+    // the device answered.
+    held: Option<f64>,
+    sampled: Option<Instant>,
+    watch: Watch,
+    // The free VRAM below which a running job has to park. Nothing has to
+    // happen before the next sample without one.
+    alarm: Option<f64>,
+    // The VRAM still free after other programs suddenly took much of it.
+    loss: Option<f64>,
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        Self {
+            program: "/run/current-system/sw/bin/nvidia-smi".into(),
+            workload: Path::new(crate::resources::SLICE).join("compute-gpu.service/workload"),
+            parked_mib: 0.,
+            recent: VecDeque::new(),
+            device: Device::default(),
+            processes: None,
+            held: None,
+            sampled: None,
+            watch: Watch::default(),
+            alarm: None,
+            loss: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -167,60 +289,152 @@ impl Monitor {
         if std::env::var_os("COMPUTE_GPU_MONITOR").is_none() {
             return Reading::default();
         }
+        self.decide(mode, |total| {
+            Limits::config(crate::resources::vram_reserve(total))
+        })
+    }
+
+    /// Decide by a new sample, or by two if the monitor has just started and
+    /// cannot tell a spike from a game yet. The monitor before it may have
+    /// parked a job for that game, which must not return meanwhile. LIMITS
+    /// apply to a device with this many bytes of VRAM.
+    fn decide(&mut self, mode: &str, limits: impl Fn(Option<u64>) -> Limits) -> Reading {
         let first = self.recent.is_empty();
-        let reading = self.sample(mode);
-        // A monitor that has just started cannot tell a spike from a game
-        // yet. The one before it may have parked a job for that game, which
-        // must not return meanwhile.
+        let reading = self.sample(mode, &limits);
         if first && reading.demand == Some(Demand::Spike) {
-            return self.sample(mode);
+            return self.sample(mode, &limits);
         }
         reading
     }
 
-    fn sample(&mut self, mode: &str) -> Reading {
+    /// Take a sample and decide by it, or at once if other programs suddenly
+    /// take VRAM.
+    fn sample(&mut self, mode: &str, limits: impl Fn(Option<u64>) -> Limits) -> Reading {
         const QUERY: &str = concat!(
             "--query-gpu=memory.free,utilization.gpu,power.draw,",
             "temperature.gpu,utilization.encoder,utilization.decoder,memory.total"
         );
-        let values = smi(&["--id=0", QUERY, "--format=csv,noheader,nounits"]).unwrap_or_default();
-        let total = values
-            .trim()
-            .split(',')
-            .nth(6)
-            .and_then(|mib| mib.trim().parse::<u64>().ok())
-            .map(|mib| mib << 20);
-        let tasks = smi(&["pmon", "-i", "0", "-c", "1", "-s", "um"]).unwrap_or_default();
-        let ours = fs::read_to_string(format!(
-            "{}/compute-gpu.service/workload/cgroup.procs",
-            crate::resources::SLICE
-        ))
-        .unwrap_or_default();
-        self.evaluate(
-            &values,
-            processes(&tasks, &ours),
-            !ours.is_empty(),
-            mode,
-            Limits::config(crate::resources::vram_reserve(total)),
-        )
+        if let Some(free) = self.loss.take() {
+            return self.yield_vram(free, mode, limits(self.device.total));
+        }
+        let before = self.held();
+        let args = ["--id=0", QUERY, "--format=csv,noheader,nounits"];
+        let device = Device::parse(&smi(&self.program, &args).unwrap_or_default());
+        // The job can have grown or shrunk in between. The smaller reading
+        // makes it seem to grow more until the next, and others less.
+        let held = before.and_then(|before| Some(before.min(self.held()?)));
+        let answered = Instant::now();
+        // Counting the processes' use takes the driver about a second.
+        let (done, sampling) = mpsc::channel();
+        let program = self.program.clone();
+        thread::spawn(move || {
+            let _ = done.send(smi(&program, &["pmon", "-i", "0", "-c", "1", "-s", "um"]));
+        });
+        let limits = limits(device.total);
+        let tasks = loop {
+            match sampling.recv_timeout(GLANCE) {
+                Err(RecvTimeoutError::Timeout) => {}
+                tasks => break tasks.ok().flatten().unwrap_or_default(),
+            }
+            // Drop this sample then. It may hold what the job had on the
+            // device before it parks.
+            if let Some(free) = self.lost() {
+                return self.yield_vram(free, mode, limits);
+            }
+        };
+        let ours = self.ours();
+        let running = !ours.is_empty();
+        let reading = self.evaluate(device, processes(&tasks, &ours), running, mode, limits);
+        (self.held, self.sampled) = (held, Some(answered));
+        self.watch.follow(&self.program, running);
+        reading
+    }
+
+    /// Wait for TIME, or until other programs suddenly take VRAM.
+    pub fn wait(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            self.loss = self.lost();
+            if self.loss.is_some() {
+                return;
+            }
+            // Nothing sets the alarm meanwhile.
+            thread::sleep(self.alarm.map_or(left, |_| left.min(GLANCE)));
+        }
+    }
+
+    /// The job's processes.
+    fn ours(&self) -> String {
+        fs::read_to_string(self.workload.join("cgroup.procs")).unwrap_or_default()
+    }
+
+    /// The VRAM that a running job holds now, in MiB, if the driver tells.
+    fn held(&self) -> Option<f64> {
+        let ours = self.ours();
+        if ours.is_empty() {
+            return None;
+        }
+        let args = [
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ];
+        held_in(&smi(&self.program, &args)?, &ours)
+    }
+
+    /// The VRAM still free if other programs have taken so much since the
+    /// last sample that the running job has to park. What the job took itself
+    /// can wait for the next sample, or its short peaks would now park it.
+    fn lost(&mut self) -> Option<f64> {
+        let alarm = self.alarm?;
+        let before = self.watch.free(self.sampled).filter(|&n| n < alarm)?;
+        let own = self.held();
+        // The job may have been at a peak that has passed by now.
+        let asked = Instant::now();
+        let free = loop {
+            if let Some(free) = self.watch.free(Some(asked)) {
+                break free.max(before);
+            }
+            if asked.elapsed() >= Duration::from_secs(1) {
+                return None;
+            }
+            thread::sleep(GLANCE);
+        };
+        // Whatever this finds, the next sample decides again.
+        self.alarm = None;
+        (free < alarm && self.taken(free, own, alarm)).then_some(free)
+    }
+
+    /// Whether other programs took so much VRAM since the last sample that
+    /// this alone would leave less than ALARM, given what is FREE now and what
+    /// the job's OWN processes hold. If nobody can tell, leave it to the next
+    /// sample. A job that returns to the device takes much by itself.
+    fn taken(&self, free: f64, own: Option<f64>, alarm: f64) -> bool {
+        self.device
+            .free
+            .zip(self.held)
+            .zip(own)
+            .is_some_and(|((was, held), own)| {
+                let theirs = was - free - (own - held);
+                theirs > SLACK && was - theirs < alarm
+            })
+    }
+
+    /// Decide by the last sample, but for the VRAM still FREE.
+    fn yield_vram(&mut self, free: f64, mode: &str, limits: Limits) -> Reading {
+        self.device.free = Some(free);
+        self.respond(true, mode, limits)
     }
 
     fn evaluate(
         &mut self,
-        csv: &str,
+        device: Device,
         processes: Option<Processes>,
         running: bool,
         mode: &str,
         limits: Limits,
     ) -> Reading {
-        let Device {
-            free,
-            load,
-            power,
-            temp,
-            enc,
-            dec,
-        } = Device::parse(csv);
+        self.device = device;
+        let Device { load, enc, dec, .. } = device;
         if let Some(p) = &processes {
             if self.recent.len() == WINDOW {
                 self.recent.pop_front();
@@ -235,7 +449,22 @@ impl Monitor {
             };
             self.recent.push_back((sm, video));
         }
-        let p = processes.as_ref();
+        self.processes = processes;
+        self.respond(running, mode, limits)
+    }
+
+    /// Decide by the last sample.
+    fn respond(&mut self, running: bool, mode: &str, limits: Limits) -> Reading {
+        let Device {
+            free,
+            load,
+            power,
+            temp,
+            enc,
+            dec,
+            ..
+        } = self.device;
+        let p = self.processes.as_ref();
         let judge = |pick: fn(&(f64, f64)) -> f64, threshold| match p {
             Some(_) => Demand::judge(self.recent.iter().map(pick), threshold),
             None => Demand::judge([].into_iter(), threshold),
@@ -264,14 +493,12 @@ impl Monitor {
         let high = |value: Option<f64>, threshold: Option<f64>| {
             threshold.is_some_and(|max| value.is_none_or(|n| n >= max))
         };
+        let least = limits.reserve.map(|min| min + required);
         let response = if high(temp, limits.temp) {
             Response(Level::Hold, "gpu-temperature")
         } else if high(power, limits.power) {
             Response(Level::Park, "gpu-power")
-        } else if limits
-            .reserve
-            .is_some_and(|min| free.is_none_or(|n| n < min + required))
-        {
+        } else if least.is_some_and(|least| free.is_none_or(|n| n < least)) {
             Response(Level::Park, "vram-reserve")
         } else if mode == "unlimited" {
             Response::default()
@@ -287,6 +514,7 @@ impl Monitor {
         } else if own > 0. {
             self.parked_mib = 0.;
         }
+        self.alarm = least.filter(|_| running && response == Response::default());
         if p.is_none() {
             summary.push_str(" pmon=unavailable");
         }
@@ -327,7 +555,7 @@ mod tests {
         let mut sample = |csv| {
             monitor
                 .evaluate(
-                    csv,
+                    Device::parse(csv),
                     None,
                     true,
                     "unlimited",
@@ -363,8 +591,15 @@ mod tests {
         };
         let csv = "100,100,90.7,51.84,75,97";
         let mut monitor = Monitor::default();
-        let mut sample =
-            |limits| monitor.evaluate(csv, Some(p.clone()), true, "background", limits);
+        let mut sample = |limits| {
+            monitor.evaluate(
+                Device::parse(csv),
+                Some(p.clone()),
+                true,
+                "background",
+                limits,
+            )
+        };
         let r = sample(limits());
         assert_eq!(r.response, Response::default());
         assert!(r.summary.contains("gpu_c=51.8"));
@@ -379,7 +614,7 @@ mod tests {
         let mut sample = |sm| {
             monitor
                 .evaluate(
-                    "4000,100,100,60,0,0",
+                    Device::parse("4000,100,100,60,0,0"),
                     Some(Processes {
                         external: 1,
                         sm,
@@ -424,7 +659,7 @@ mod tests {
         let mut sample = |csv| {
             monitor
                 .evaluate(
-                    csv,
+                    Device::parse(csv),
                     Some(Processes {
                         external: 9,
                         sm: 46.,
@@ -465,7 +700,7 @@ mod tests {
         let mut m = Monitor::default();
         let mut sample = |free: &str, own_mib| {
             m.evaluate(
-                free,
+                Device::parse(free),
                 Some(Processes {
                     own_mib,
                     ..Default::default()
@@ -483,5 +718,197 @@ mod tests {
         assert_eq!(sample("500", 4096.), Level::Park);
         assert_eq!(sample("4596", 0.), Level::Park);
         assert_eq!(sample("5120", 0.), Level::Run);
+    }
+
+    /// A monitor of a job that holds VRAM on a test double of the device.
+    struct Desk(PathBuf, Monitor);
+    impl Desk {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("compute-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("cgroup.procs"), "11\n").unwrap();
+            // Its state is the free VRAM and what the job holds. A reading of
+            // the processes makes it the next one, and then takes a while. One
+            // of what the job holds can come just after or before a peak ends.
+            let script = r##"#!/bin/sh
+                cd "${0%/*}"
+                read -r free own < state
+                case "$*" in
+                    *--loop-ms*)
+                        while read -r free own < state && echo "$free"; do sleep 0.02; done;;
+                    *compute-apps*)
+                        test -e after && mv after state && read -r free own < state
+                        echo "11, $own"
+                        if test -e fall; then mv fall state; fi;;
+                    pmon*)
+                        test -e next && mv next state && sleep 3
+                        read -r free own < state
+                        echo "# gpu pid type sm mem enc dec jpg ofa fb ccpm command"
+                        echo "0 11 C 50 - - - - - $own 0 train"
+                        for busy in spike game; do
+                            if test -e $busy; then echo "0 22 G 90 - - - - - 0 0 $busy"; fi
+                        done
+                        rm -f spike;;
+                    *) echo "$free, 50, 100, 50, 0, 0, 8192";;
+                esac
+            "##;
+            fs::write(dir.join("text"), script).unwrap();
+            // A child of another test could still hold a file open that this
+            // process wrote, and nobody could run it then.
+            let copied = Command::new("install")
+                .args(["-m", "755", "text", "nvidia-smi"])
+                .current_dir(&dir)
+                .status();
+            assert!(copied.unwrap().success());
+            let monitor = Monitor {
+                program: dir.join("nvidia-smi").to_str().unwrap().into(),
+                workload: dir.clone(),
+                ..Default::default()
+            };
+            let mut desk = Self(dir, monitor);
+            desk.put("state", 6000, 1000);
+            assert_eq!(desk.sample(), Response::default());
+            // The first readings must arrive before anything happens.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while desk.1.watch.free(None).is_none() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            desk
+        }
+        fn put(&self, name: &str, free: u32, own: u32) {
+            fs::write(self.0.join("new"), format!("{free} {own}\n")).unwrap();
+            fs::rename(self.0.join("new"), self.0.join(name)).unwrap();
+        }
+        fn sample(&mut self) -> Response {
+            let limits = |_| Limits {
+                reserve: Some(1024.),
+                sm: Some(30.),
+                ..Default::default()
+            };
+            self.1.decide("background", limits).response
+        }
+    }
+    impl Drop for Desk {
+        fn drop(&mut self) {
+            let program = self.1.program.clone();
+            self.1.watch.follow(&program, false);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let reader = |desk: &Self| desk.1.watch.reader.as_ref().unwrap().1.is_finished();
+            while !reader(self) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    const SHORT: Response = Response(Level::Park, "vram-reserve");
+
+    #[test]
+    fn vram_that_others_take_parks_a_job_between_samples() {
+        let mut desk = Desk::new("vram-taken");
+        desk.put("state", 500, 1000);
+        desk.1.wait(Duration::from_secs(60));
+        assert_eq!(desk.1.loss, Some(500.));
+        assert_eq!(desk.sample(), SHORT);
+        // Once is enough.
+        assert_eq!((desk.1.loss, desk.1.alarm), (None, None));
+        // What the job leaves is no room for others, nor for the job.
+        desk.put("state", 1500, 0);
+        assert_eq!(desk.sample(), SHORT);
+        assert_eq!(desk.1.parked_mib, 1000.);
+        desk.put("state", 2024, 0);
+        assert_eq!(desk.sample(), Response::default());
+    }
+    #[test]
+    fn vram_that_others_take_parks_a_job_during_a_sample() {
+        let mut desk = Desk::new("vram-sampled");
+        // The sample itself still found enough.
+        desk.put("next", 500, 1000);
+        assert_eq!(desk.sample(), SHORT);
+        assert_eq!(desk.1.parked_mib, 1000.);
+    }
+    #[test]
+    fn vram_that_the_job_takes_waits_for_the_next_sample() {
+        let mut desk = Desk::new("vram-grown");
+        let began = Instant::now();
+        desk.put("state", 500, 6500);
+        desk.1.wait(Duration::from_millis(500));
+        assert_eq!(desk.1.loss, None);
+        assert!(began.elapsed() >= Duration::from_millis(500));
+        assert_eq!(desk.sample(), SHORT);
+        // A peak can pass before the driver says what the job holds.
+        desk.put("state", 6000, 1000);
+        desk.1.parked_mib = 0.;
+        assert_eq!(desk.sample(), Response::default());
+        desk.put("after", 6000, 1000);
+        desk.put("state", 500, 6500);
+        desk.1.wait(Duration::from_millis(500));
+        assert_eq!(desk.1.loss, None);
+        // So can one that is under way as the sample begins.
+        desk.put("fall", 6000, 1000);
+        desk.put("state", 500, 6500);
+        assert_eq!(desk.sample(), Response::default());
+        assert_eq!(desk.1.held, Some(1000.));
+        // It also waits if the job grows while a sample is under way.
+        assert_eq!(desk.sample(), Response::default());
+        desk.put("next", 500, 6500);
+        assert_eq!(desk.sample(), Response::default());
+        desk.1.wait(Duration::from_millis(500));
+        assert_eq!(desk.1.loss, None);
+    }
+    #[test]
+    fn a_monitor_that_starts_during_a_game_leaves_the_job_parked() {
+        let mut desk = Desk::new("vram-game");
+        let start = |desk: &mut Desk| {
+            let (program, workload) = (desk.1.program.clone(), desk.0.clone());
+            desk.1.watch.follow(&program, false);
+            let watch = std::mem::take(&mut desk.1.watch);
+            desk.1 = Monitor {
+                program,
+                workload,
+                watch,
+                ..Default::default()
+            };
+        };
+        desk.put("game", 0, 0);
+        start(&mut desk);
+        assert_eq!(desk.sample(), Response(Level::Park, "external-gpu"));
+        // A single spike just then still parks nothing.
+        fs::remove_file(desk.0.join("game")).unwrap();
+        desk.put("spike", 0, 0);
+        start(&mut desk);
+        assert_eq!(desk.sample(), Response::default());
+        assert_eq!(desk.1.recent.len(), 2);
+    }
+    #[test]
+    fn a_job_that_returns_to_the_device_is_not_parked_for_what_it_takes() {
+        let mut desk = Desk::new("vram-returned");
+        desk.put("state", 500, 4000);
+        assert_eq!(desk.sample(), SHORT);
+        desk.put("state", 5500, 0);
+        assert_eq!(desk.sample(), Response::default());
+        // Someone else takes a little at the same time.
+        desk.put("state", 1400, 4000);
+        desk.1.wait(Duration::from_millis(500));
+        assert_eq!(desk.1.loss, None);
+        assert_eq!(desk.sample(), Response::default());
+    }
+    #[test]
+    fn nothing_parks_early_if_nobody_can_tell_who_took_the_vram() {
+        let m = Monitor {
+            device: Device::parse("6000"),
+            held: Some(1000.),
+            ..Default::default()
+        };
+        assert!(m.taken(500., Some(1000.), 1024.));
+        assert!(m.taken(500., Some(1500.), 1024.));
+        assert!(!m.taken(500., Some(6480.), 1024.));
+        // Without what the job took, enough would be left.
+        assert!(!m.taken(500., Some(3000.), 1024.));
+        assert!(!m.taken(500., None, 1024.));
+        assert_eq!(held_in("7, 50\n11, 100\n12, 20\n", "11\n12\n"), Some(120.));
+        assert_eq!(held_in("7, 50\n11, 100\n12, [N/A]\n", "11\n12\n"), None);
+        assert_eq!(held_in("7, 50\n", "11\n12\n"), None);
     }
 }

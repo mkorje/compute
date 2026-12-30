@@ -402,6 +402,11 @@ All client jobs go through one scheduler.
   exclude our own tasks from pmon. It was sampled on a real desktop GPU.
   nix/gpu-test.nix tests the full control loop with simulated encoder
   pressure.
+- One sample of the processes' GPU use takes about a second. Between two of
+  them the monitor follows only the free VRAM, and parks a job at once if
+  other programs took it below the reserve. Never park early for what the job
+  took itself, or its own short peaks would stop it. An early decision keeps
+  the last sample and the job's footprint in it.
 - Everything outside compute.slice has priority, and compute's own stalls
   never pause it. worker.automatic.enable alone should give a sensible
   worker: the module defaults every threshold, and src/resources.rs

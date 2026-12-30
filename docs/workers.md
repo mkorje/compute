@@ -215,9 +215,12 @@ in `compute mode` calls the current use `baseline`, a `spike` or
 `sustained`, of which only the last parks a job, or `unknown` if `pmon`
 fails.
 
-Free VRAM below `gpu.reserveMiB` parks GPU work, and `gpu.maxWatts` does
-too, while `gpu.maxTempC` checkpoints and pauses everything. These and the
-VRAM reserve stay active in unlimited mode. If `pmon` fails, an enabled
+Free VRAM below `gpu.reserveMiB` parks GPU work. While a GPU job runs, the
+monitor reads the free VRAM four times a second, so that it need not wait
+for the next sample when other programs suddenly take VRAM. A job that grows
+by itself waits for that sample. `gpu.maxWatts` parks GPU work too, while
+`gpu.maxTempC` checkpoints and pauses everything. These and the VRAM
+reserve stay active in unlimited mode. If `pmon` fails, an enabled
 external threshold parks GPU work. A CPU job can keep running while the
 GPU job is parked.
 

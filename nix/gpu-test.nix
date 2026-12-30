@@ -98,6 +98,8 @@ pkgs.testers.runNixOSTest {
               echo "0 4242 C 1 - 85 - - - 400 0 camera"
             fi
             ;;
+          # Follows the free VRAM, which only this reports as lost.
+          *--loop-ms*) while cat /etc/compute-test-loss 2>/dev/null || echo 8192; do sleep 0.2; done;;
           *compute-apps*) cat /etc/compute-test-apps 2>/dev/null || true;;
           *uuid*) echo "GPU-test, $(cat /etc/compute-test-free 2>/dev/null || echo 8192)";;
           *) echo "8192, 98, 90.25, 61.5, 85, 0";;
@@ -161,6 +163,18 @@ pkgs.testers.runNixOSTest {
           worker.succeed("rm /run/video")
           wait(f"grep -qx {before[-1]+5} {job}/log")
           worker.fail(f"test -e {task}/current")
+
+      with subtest("VRAM that others take at once parks a GPU job before the next sample"):
+          worker.wait_until_succeeds("pgrep -f '[n]vidia-smi .*--loop-ms'", timeout=60)
+          # What the job holds stays the same, so others took the rest.
+          worker.succeed(f"echo '{pid}, 100' > /etc/compute-test-apps")
+          prior = int(worker.succeed(f"grep -c 'suspended in memory' {job}/log"))
+          worker.succeed("echo 100 > /etc/compute-test-loss")
+          wait("grep -q 'reason=vram-reserve' /run/compute-pressure/state")
+          wait(f"test $(grep -c 'suspended in memory' {job}/log) -gt {prior}")
+          before = progress()
+          worker.succeed("rm /etc/compute-test-loss /etc/compute-test-apps")
+          wait(f"grep -qx {before[-1]+5} {job}/log")
     ''}
     prior = int(worker.succeed(f"grep -c 'suspended in memory' {job}/log || true"))
     with subtest("foreground activity parks the GPU without a disk image"):

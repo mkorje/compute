@@ -597,8 +597,12 @@ including when both roles share a filesystem.
 
 ### 8.5. GPU coexistence
 
-- [ ] Distinguish baseline activity, brief spikes and sustained external
-  demand. React to sudden VRAM loss before the next averaged decision.
+- [x] Distinguish baseline activity, brief spikes and sustained external
+  demand. React to sudden VRAM loss before the next averaged decision. A
+  single high sample no longer parks a job on top of a busy desktop. While a
+  job runs, `nvidia-smi --loop-ms` reports the free VRAM four times a second.
+  Only a test double for it has run so far. If a real one held its readings
+  back, the samples would decide alone, as before.
 - [ ] Handle missing or misleading per-process readings. Test a decoder
   busy at the device level while individual process counters report zero.
   Avoid pausing a job solely because of its own utilization. On one desktop,

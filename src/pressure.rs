@@ -516,7 +516,7 @@ pub fn monitor() -> io::Result<()> {
             }
             last_action = Some((level, reason, quota));
         }
-        std::thread::sleep(Duration::from_secs(1));
+        gpu.wait(Duration::from_secs(1));
     }
 }
 
