@@ -22,6 +22,8 @@ use crate::{jobs, queue, rollback, shutdown};
 /// the epoch, as in `Record`, and what went wrong. In the unit's runtime
 /// directory, only that.
 const FAULT: &str = "fault";
+/// The same in the runtime directory while the drain records it.
+const TAKEN: &str = "fault-taken";
 /// A fault begins a new run if checkpoints have worked for this long.
 pub const CALM: Duration = Duration::from_secs(6 * 3600);
 /// So do checkpoints that worked once more and have then failed for this
@@ -137,9 +139,17 @@ pub fn leave(why: &str) {
 pub fn leave_at_stop(runtime: &Path, why: &str) {
     leave(why);
     let left = Instant::now();
-    while runtime.join(FAULT).exists() && left.elapsed() < Duration::from_secs(3) {
+    while uncollected(runtime) && left.elapsed() < Duration::from_secs(3) {
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Whether the drain has yet to record what is left in RUNTIME.
+fn uncollected(runtime: &Path) -> bool {
+    // In the order in which it moves.
+    [FAULT, TAKEN]
+        .iter()
+        .any(|name| runtime.join(name).symlink_metadata().is_ok())
 }
 
 /// Record what another process of this unit left about the job in DIR.
@@ -150,18 +160,21 @@ pub fn collect(dir: &Path) {
 }
 
 fn collect_from(runtime: &Path, dir: &Path) {
-    let path = runtime.join(FAULT);
-    if path.symlink_metadata().is_err() {
+    // Take it away before reading it, or removing it could remove a newer one
+    // that nobody has read.
+    let path = runtime.join(TAKEN);
+    if fs::rename(runtime.join(FAULT), &path).is_err() {
         return;
     }
     // The job can write here too, so bound what the drain reads.
     let mut why = Vec::new();
     let read = queue::open_job_file(&path, OpenOptions::new().read(true))
         .and_then(|file| file.take(4096).read_to_end(&mut why));
-    // Remove it first, or it would be recorded again on every pass.
-    if fs::remove_file(&path).is_ok() && read.is_ok_and(|bytes| bytes > 0) {
+    if read.is_ok_and(|bytes| bytes > 0) {
         record(dir, &String::from_utf8_lossy(&why));
     }
+    // Only now, since a stop may end this process once it is gone.
+    let _ = fs::remove_file(&path);
 }
 
 /// The line that tells a scheduler of the last fault of the job in DIR, if
@@ -317,6 +330,32 @@ mod tests {
         collect_from(&runtime, &dir);
         assert!(Record::read(&dir).is_none());
         assert!(runtime.join(FAULT).symlink_metadata().is_err());
+        fs::remove_dir_all(runtime).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_fault_is_on_record_once_it_is_collected() {
+        let runtime = scratch("faults-stopping");
+        let dir = scratch("faults-stopped");
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(|| {
+                for n in 0..100 {
+                    // The second follows the first at once, as ExecStop's does
+                    // that of a failed dump.
+                    for why in ["the dump failed".to_owned(), format!("stop {n}")] {
+                        queue::publish(&runtime, FAULT, why.as_bytes()).unwrap();
+                    }
+                    while uncollected(&runtime) {
+                        std::hint::spin_loop();
+                    }
+                    assert_eq!(Record::read(&dir).unwrap().why, format!("stop {n}"));
+                }
+            });
+            while !stop.is_finished() {
+                collect_from(&runtime, &dir);
+            }
+        });
         fs::remove_dir_all(runtime).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
