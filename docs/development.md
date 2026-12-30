@@ -113,7 +113,7 @@ NixOS virtual machines with KVM. Run one alone with
 
 | Check | Covers |
 |---|---|
-| `vm` | A queue on Btrfs: path activation, planned stops, failed snapshots and checkpoints, crashes, reboots, disk quotas, multi-process jobs, memory measurements, the job sandbox, restore tests, restores that fail or hang, falling back to an older checkpoint and going back to a chosen one |
+| `vm` | A queue on Btrfs: path activation, planned stops, failed snapshots and checkpoints, crashes, reboots, disk quotas, multi-process jobs, CPU and memory measurements, the job sandbox, restore tests, restores that fail or hang, falling back to an older checkpoint and going back to a chosen one |
 | `criu` | CRIU jobs without a GPU, with Yama's `ptrace_scope` at 1: capabilities, stops, crashes, reboots, pause, cancel, tampered images and records, falling back to an older checkpoint when a restore fails or hangs, and going back to a chosen one |
 | `gpu` | The GPU queue with real CRIU and a test double for the CUDA driver, including automatic parking and recovery after a fresh boot |
 | `ssh` | A client and two workers, one of them also the scheduler, over real OpenSSH and rsync: staging, shared and offered inputs, results fetched from the local worker, unchanged inputs in results and the space they save, snapshots, arrays, dependencies, placement, draining, lost connections, a full disk, events, key restrictions and a signed Nix package |

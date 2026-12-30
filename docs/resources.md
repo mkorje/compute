@@ -32,7 +32,8 @@ To choose a size, run the job once and read `peak_held_bytes` from
 `compute inspect`, then add some headroom. The job's `peak_bytes` says
 little about what it needs. It includes the page cache of files the job
 reads and writes, which grows up to the limit and is given back when
-something else needs the memory.
+something else needs the memory. `peak_cpu_percent` is the CPU use of its
+busiest ten seconds, so 390 suggests `--cpus 4`.
 
 ## Running jobs side by side
 

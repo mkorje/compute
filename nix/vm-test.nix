@@ -81,14 +81,18 @@ let
             print(i, file=out)
         time.sleep(0.5)
   '';
-  # Holds 40 MiB while the page cache of its file takes 60 MiB more.
+  # Keeps one CPU busy, then holds 40 MiB while the page cache of its file
+  # takes 60 MiB more.
   holder = pkgs.writeText "holder.py" ''
     import time
+    start = time.monotonic()
     held = bytearray(b"x") * (40 << 20)
+    while time.monotonic() < start + 4:
+        pass
     with open("file", "wb") as out:
         for _ in range(60):
             out.write(bytes(1 << 20))
-    time.sleep(4)
+    time.sleep(1)
   '';
   probe = pkgs.writeText "probe.py" ''
     import os, socket, sys
@@ -467,13 +471,15 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"grep -qx cached {queue}/{probed}/home/.cache/probe/entry")
         worker.succeed(f"test ! -e {queue}/mode")
 
-    with subtest("a job's memory is reported with and without its page cache"):
+    with subtest("a job's CPU use is reported, and its memory with and without page cache"):
         holding = as_tester("compute worker submit --memory 256M --no-checkpoint -- ${python} ${holder}").strip()
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{holding}/result", timeout=60)
         record = json.loads(as_tester(f"compute worker inspect {holding} --json"))
         t.assertGreaterEqual(record["peak_bytes"], 100 << 20)
         t.assertGreaterEqual(record["peak_held_bytes"], 40 << 20)
         t.assertLess(record["peak_held_bytes"], 60 << 20)
+        t.assertGreater(record["peak_cpu_percent"], 40)
+        t.assertLess(record["peak_cpu_percent"], 120)
         t.assertEqual(record["held_bytes"], 0)
         # The cache it leaves behind takes nothing from the next job.
         shared = "/sys/fs/cgroup/compute.slice"
@@ -483,6 +489,14 @@ pkgs.testers.runNixOSTest {
         free = next(int(field.split("=")[1]) for field in report if field.startswith("free_memory="))
         t.assertGreater(free, limit - (30 << 20))
         as_tester(f"compute worker clean {holding}")
+        # Six neighbours leave it less than half of a CPU.
+        for n in range(6):
+            worker.succeed(f"systemd-run --unit hog{n} --slice compute.slice -- sh -c 'while :; do :; done & while :; do :; done'")
+        crowded = as_tester("compute worker submit --memory 256M --no-checkpoint -- ${python} ${holder}").strip()
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{crowded}/result", timeout=120)
+        worker.succeed("systemctl stop 'hog*'")
+        t.assertGreater(json.loads(as_tester(f"compute worker inspect {crowded} --json"))["cpu_starved_ms"], 1000)
+        as_tester(f"compute worker clean {crowded}")
 
     with subtest("a checkpointed job cannot write its records"):
         probed = as_tester(f"compute worker submit -- ${python} ${probe} {queue}").strip()

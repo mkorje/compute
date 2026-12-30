@@ -156,6 +156,23 @@ impl Budget {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
+    /// Whether the monitor holds back the job's CPU use.
+    pub fn throttled(&self) -> bool {
+        self.applied.get() < 100
+    }
+
+    /// For how many microseconds so far some process of the job was ready to
+    /// run and had to wait for a CPU, if the kernel tells.
+    pub fn queued_for_cpu(&self) -> u64 {
+        fs::read_to_string(self.path.join("cpu.pressure"))
+            .ok()
+            .and_then(|pressure| {
+                let (_, total) = pressure.lines().next()?.split_once("total=")?;
+                total.parse().ok()
+            })
+            .unwrap_or(0)
+    }
+
     pub fn refresh(&self) -> io::Result<()> {
         let percent = crate::pressure::quota().clamp(1, 100);
         if self.applied.get() == percent {

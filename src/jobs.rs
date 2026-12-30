@@ -213,6 +213,37 @@ pub fn changed(dir: &Path) -> u64 {
 /// The memory a running job holds, without page cache. The kernel lets that
 /// cache grow up to the job's limit and takes it back when others need it.
 pub const HELD: &str = "held_bytes";
+/// The most memory it held, in the same terms.
+pub const PEAK_HELD: &str = "peak_held_bytes";
+/// The CPU time a job used in its busiest stretch, as a percentage of one
+/// CPU. An average over its whole run would hide a busy phase.
+pub const PEAK_CPU: &str = "peak_cpu_percent";
+/// The length of a stretch in milliseconds. A job that ends sooner counts
+/// as one.
+const STRETCH: u64 = 10_000;
+
+/// The CPU use since the stretch that began at SINCE, if it ends now, at NOW
+/// or with the job. Both are times in milliseconds with the CPU time used by
+/// then in microseconds.
+fn stretch(since: (u64, u64), now: (u64, u64), ends: bool) -> Option<u64> {
+    let ms = now.0.saturating_sub(since.0);
+    let first = since.0 == 0 && ends && ms > 0;
+    (ms >= STRETCH || first).then(|| now.1.saturating_sub(since.1) / (ms * 10))
+}
+
+/// How long a job got less CPU time than it wanted, in milliseconds, counted
+/// in stretches. Its CPU use then says little about what it needs.
+pub const STARVED: &str = "cpu_starved_ms";
+
+/// Whether a job on a machine with CORES was kept from the CPU for a stretch
+/// of MS milliseconds, in which it kept BUSY percent of a CPU busy and some
+/// process waited its turn for WAITED microseconds. Brief waits are normal,
+/// and one that has the whole machine waits for itself.
+fn starved(ms: u64, busy: u64, waited: u64, cores: usize) -> bool {
+    // Half of the time that one busy process ran, however many there are.
+    let long = busy.min(100) * ms * 5;
+    waited > long.max(ms * 200) && busy < cores as u64 * 90
+}
 
 pub struct Usage<'a> {
     dir: &'a Path,
@@ -221,6 +252,10 @@ pub struct Usage<'a> {
     previous: u64,
     cpu: u64,
     last: u64,
+    /// When the current stretch began, and the CPU time used by then.
+    stretch: (u64, u64),
+    /// How long processes had waited for a CPU by then.
+    queued: u64,
     pub limit: u64,
     /// When to measure a GPU job's VRAM next, in milliseconds.
     gpu: Option<u64>,
@@ -243,6 +278,8 @@ impl<'a> Usage<'a> {
             previous: number(dir, "runtime_ms"),
             cpu: number(dir, "cpu_us"),
             last: 0,
+            stretch: (0, 0),
+            queued: 0,
             limit,
             gpu: gpu.then_some(0),
         }
@@ -266,6 +303,18 @@ impl<'a> Usage<'a> {
                     .find_map(|l| l.strip_prefix("usage_usec ")?.parse::<u64>().ok())
                     .unwrap_or(0);
                 put(self.dir, "cpu_us", self.cpu + cpu);
+                if let Some(busy) = stretch(self.stretch, (ms, cpu), force) {
+                    let time = ms - self.stretch.0;
+                    self.stretch = (ms, cpu);
+                    put(self.dir, PEAK_CPU, busy.max(number(self.dir, PEAK_CPU)));
+                    let queued = g.queued_for_cpu();
+                    let waited = queued.saturating_sub(self.queued);
+                    self.queued = queued;
+                    let cores = thread::available_parallelism().map_or(1, |n| n.get());
+                    if g.throttled() || starved(time, busy, waited, cores) {
+                        put(self.dir, STARVED, number(self.dir, STARVED) + time);
+                    }
+                }
                 put(self.dir, "memory_bytes", number(&g.path, "memory.current"));
                 put(
                     self.dir,
@@ -275,11 +324,7 @@ impl<'a> Usage<'a> {
                 // The kernel keeps no peak of this, so a sample can miss one.
                 let held = g.held();
                 put(self.dir, HELD, held);
-                put(
-                    self.dir,
-                    "peak_held_bytes",
-                    held.max(number(self.dir, "peak_held_bytes")),
-                );
+                put(self.dir, PEAK_HELD, held.max(number(self.dir, PEAK_HELD)));
                 if self.gpu.is_some_and(|next| !force && ms >= next) {
                     self.gpu = Some(ms + 2000);
                     self.sample_gpu();
@@ -691,7 +736,7 @@ fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
         fields.push((key, number(d, key).to_string()));
     }
     // Workers measure these only for jobs in a cgroup of their own.
-    for key in [HELD, "peak_held_bytes"] {
+    for key in [HELD, PEAK_HELD, PEAK_CPU, STARVED] {
         fields.push((key, json_number(d, key)));
     }
     let waiting: Vec<_> = waiting(d)
@@ -1004,6 +1049,30 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_phase_shows_in_the_cpu_use() {
+        // Nothing to report until a stretch is over.
+        assert_eq!(stretch((0, 0), (9_999, 500_000), false), None);
+        assert_eq!(stretch((0, 0), (10_000, 25_000_000), false), Some(250));
+        assert_eq!(stretch((10_000, 0), (20_000, 100_000), false), Some(1));
+        // A short job counts as a whole, but not a longer one's last moments.
+        assert_eq!(stretch((0, 0), (2_000, 3_000_000), true), Some(150));
+        assert_eq!(stretch((10_000, 0), (10_100, 400_000), true), None);
+        assert_eq!(stretch((0, 0), (0, 5), true), None);
+    }
+
+    #[test]
+    fn a_job_that_others_keep_from_the_cpu_is_starved() {
+        // Two of eight CPUs, while something waited most of the time.
+        assert!(starved(10_000, 200, 6_000_000, 8));
+        assert!(!starved(10_000, 200, 4_000_000, 8));
+        // A process that got a tenth of a CPU, and one that seldom ran.
+        assert!(starved(10_000, 10, 4_000_000, 8));
+        assert!(!starved(10_000, 10, 1_000_000, 8));
+        // With more threads than CPUs, it only competes with itself.
+        assert!(!starved(10_000, 790, 9_900_000, 8));
+    }
 
     #[test]
     fn only_files_changed_since_the_job_arrived_count() {

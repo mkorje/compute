@@ -156,6 +156,8 @@ JSON also has:
 | `oom` | `{"scope":"limit","limit_bytes":N}` or `{"scope":"host"}` after an out-of-memory kill, or null |
 | `memory_bytes`, `peak_bytes` | The job's memory now and at its peak, including the page cache of its files, which can fill its limit |
 | `held_bytes`, `peak_held_bytes` | The same without page cache, for [choosing `--memory`](resources.md#requests), or null if not measured |
+| `peak_cpu_percent` | The CPU use of the job's busiest ten seconds, or of a shorter job's whole run, for [choosing `--cpus`](resources.md#requests), or null if not measured. 100 is one CPU |
+| `cpu_starved_ms` | How long other work kept the job from CPU time that it wanted, so that `peak_cpu_percent` may be too low, or null |
 | `started`, `host` | Whether the job ever started, and the worker it was assigned to |
 | `submitted_at`, `started_at`, `finished_at` | Unix times in seconds, or null |
 | `start_error` | Why compute last failed to start the job, or null |
