@@ -61,7 +61,11 @@ All client jobs go through one scheduler.
   removes an unstarted job from its queue under the pending lock before
   answering a poll, and the scheduler clears the assignment only after
   that answer. A job held for five minutes reserves a worker by counting
-  its request there in each pass.
+  its request there in each pass. A later job may use what is kept only if
+  its time limit ends before those of running jobs free enough. A running
+  job without a limit never counts as ending, so the holder's start can
+  only move earlier as short jobs come and go. Its files outlast it, so it
+  never takes disk space that is kept.
 - A worker voids a delivery that never reached its queue, under the
   pending lock, only when its staged input or a partial copy proves the
   delivery came. Otherwise a lost receipt requires investigation. The SSH

@@ -67,10 +67,13 @@ submission order, and smaller jobs may start beside one that waits. Once
 a job has waited five minutes, it reserves the eligible worker with the
 most free CPUs, then RAM. Its request then counts against that worker in
 every pass, so later jobs cannot take what it waits for, while jobs that
-fit in the rest still start. Its status adds `held for this job`, and
-other jobs show `kept free for ID`. A job still unstarted two minutes
-after delivery, while another worker could start it, is withdrawn and
-placed again. Workers also check every request when a job arrives.
+fit in the rest still start. So do jobs whose `--time-limit` ends before
+the running jobs' own limits free enough for the waiting job, if disk
+space is left beside it. If those end early, a short job delays it by
+its own limit at most. Its status adds `held for this job`, and other
+jobs show `kept free for ID`. A job still unstarted two minutes after
+delivery, while another worker could start it, is withdrawn and placed
+again. Workers also check every request when a job arrives.
 
 `--host WORKER` limits a job to one worker. If every worker lacks enough
 CPUs, a GPU or CRIU, status says that no worker can run the job, and it

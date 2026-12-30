@@ -67,7 +67,8 @@ Bookkeeping:
   --name NAME            Name the job, for --after and status listings
   --description TEXT     Describe the job
   --priority LEVEL       high, normal (default) or low
-  --time-limit DURATION  Stop the job after this much running time
+  --time-limit DURATION  Stop the job after this much running time. A
+                         short job may start ahead of a large one
   --retries N            Rerun a failed job up to N times in the same tree
   --notify               Ask for a notification when the job or array ends
 

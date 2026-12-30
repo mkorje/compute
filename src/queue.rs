@@ -1878,7 +1878,7 @@ const LAST_START: &str = "last-start";
 /// What running jobs leave free for the next job on this worker. Claims and
 /// the scheduler's probes share this calculation, and a claim repeats it
 /// under the pending lock because a probe can go stale.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Capacity {
     /// Cores no running job holds.
     pub cpus: usize,
@@ -1895,6 +1895,41 @@ pub struct Capacity {
     /// The worker's monitor holds back compute's CPU use, so only a first
     /// CPU job starts.
     pub limited: bool,
+    /// When jobs with a time limit end at the latest. Running jobs that are
+    /// missing here have none.
+    pub ends: Vec<End>,
+}
+
+/// What a job with a time limit frees when it ends.
+#[derive(Clone, Debug, PartialEq)]
+pub struct End {
+    /// The running time it has left.
+    pub seconds: u64,
+    pub cpus: usize,
+    pub memory: u64,
+    pub gpu: bool,
+}
+
+impl std::fmt::Display for End {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let gpu = u8::from(self.gpu);
+        write!(f, "{}:{}:{}:{gpu}", self.seconds, self.cpus, self.memory)
+    }
+}
+
+impl std::str::FromStr for End {
+    type Err = Box<dyn Error>;
+    fn from_str(text: &str) -> Result<Self> {
+        let [seconds, cpus, memory, gpu] = text.split(':').collect::<Vec<_>>()[..] else {
+            return Err("invalid end of a job".into());
+        };
+        Ok(Self {
+            seconds: seconds.parse()?,
+            cpus: cpus.parse()?,
+            memory: memory.parse()?,
+            gpu: gpu == "1",
+        })
+    }
 }
 
 impl Default for Capacity {
@@ -1908,6 +1943,7 @@ impl Default for Capacity {
             gpu: false,
             slots: usize::MAX,
             limited: false,
+            ends: Vec::new(),
         }
     }
 }
@@ -1989,6 +2025,47 @@ impl Capacity {
         self.cpus = self.cpus.saturating_sub(r.cpus);
         self.memory = self.memory.saturating_sub(r.host_memory());
     }
+
+    /// Note that a job counted here ends within SECONDS. One without
+    /// requests runs alone, so what it frees is unknown and beside the point.
+    pub fn expect(&mut self, r: &crate::resources::Request, seconds: u64) {
+        if r.cpus > 0 && r.memory > 0 {
+            self.ends.push(End {
+                seconds,
+                cpus: r.cpus,
+                memory: r.host_memory(),
+                gpu: r.gpu,
+            });
+        }
+    }
+
+    /// In how many seconds jobs reach the time limits that free enough for a
+    /// job with this request, or None if that alone is not sure to.
+    pub fn opens(&self, r: &crate::resources::Request, needed: u64) -> Option<u64> {
+        let mut later = self.clone();
+        let mut ends = std::mem::take(&mut later.ends);
+        ends.sort_by_key(|end| end.seconds);
+        for end in ends {
+            later.running = later.running.saturating_sub(1);
+            later.cpus += end.cpus;
+            later.memory = later.memory.saturating_add(end.memory);
+            if end.gpu {
+                later.gpu = false;
+            } else {
+                later.slots = later.slots.saturating_add(1);
+            }
+            if later.admits(r, needed) {
+                return Some(end.seconds);
+            }
+        }
+        None
+    }
+}
+
+// The running time that the job in DIR has left, if it has a limit.
+fn time_left(dir: &Path, job: &Submission) -> Option<u64> {
+    let run = crate::jobs::read(dir, "runtime_ms").parse().unwrap_or(0) / 1000;
+    (job.meta.limit > 0).then(|| job.meta.limit.saturating_sub(run))
 }
 
 /// The order in which queued jobs start: high, normal, then low priority.
@@ -2035,6 +2112,7 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
     let mut gpu = false;
     let mut exclusive = false;
     let mut slots = crate::resources::max_jobs();
+    let mut timed = Capacity::default();
     let mut idle = Vec::new();
     for id in ids(&pending)? {
         let dir = root.join(&id);
@@ -2062,6 +2140,9 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
                     slots = slots.saturating_sub(1);
                 }
                 requested += r.host_memory();
+                if let Some(seconds) = time_left(&dir, &job) {
+                    timed.expect(r, seconds);
+                }
                 disk = disk.saturating_sub(needed);
                 for cpu in
                     String::from_utf8_lossy(&read_job_file(&dir.join("cores"))?).split_whitespace()
@@ -2105,6 +2186,7 @@ fn survey(root: &Path) -> Result<(Capacity, Vec<usize>, Vec<Idle>)> {
         gpu,
         slots,
         limited,
+        ends: timed.ends,
     };
     Ok((capacity, cores, idle))
 }
@@ -2131,6 +2213,9 @@ pub fn capacity(root: &Path) -> Result<Capacity> {
     for job in idle {
         if capacity.admits(&job.job.request, job.needed) {
             capacity.commit(&job.job.request, job.needed);
+            if let Some(seconds) = time_left(&root.join(&job.id), &job.job) {
+                capacity.expect(&job.job.request, seconds);
+            }
         }
     }
     Ok(capacity)
@@ -2513,6 +2598,7 @@ mod tests {
             gpu: true,
             slots: 1,
             limited: false,
+            ends: Vec::new(),
         };
         // A running GPU job does not hold back the first CPU job.
         assert!(busy.admits(&cpu.request, 0));
@@ -2529,12 +2615,45 @@ mod tests {
         let limited = Capacity {
             withheld: 3,
             limited: true,
-            ..busy
+            ..busy.clone()
         };
         assert_eq!(
             limited.shortfall(&cpu.request, 0).as_deref(),
             Some("its monitor is limiting CPU use")
         );
+    }
+
+    #[test]
+    fn time_limits_show_when_a_job_could_start() {
+        let end = |seconds, cpus, gpu| End {
+            seconds,
+            cpus,
+            memory: 1 << 30,
+            gpu,
+        };
+        let busy = Capacity {
+            cpus: 1,
+            memory: 1 << 30,
+            disk: 100,
+            running: 3,
+            gpu: true,
+            ends: vec![end(900, 2, true), end(60, 1, false)],
+            ..Capacity::default()
+        };
+        let opens = |args: &[&str]| {
+            let job = submission(&[args, &["--memory", "1G", "--", "true"]].concat()).unwrap();
+            busy.opens(&job.request, 10)
+        };
+        assert_eq!(opens(&["--cpus", "2"]), Some(60));
+        assert_eq!(opens(&["--cpus", "4"]), Some(900));
+        assert_eq!(opens(&["--cpus", "1", "--gpu"]), Some(900));
+        // The third job has no limit, so nobody knows when more is free.
+        assert_eq!(opens(&["--cpus", "5"]), None);
+        assert_eq!(opens(&[]), None);
+        let text = busy.ends[0].to_string();
+        assert_eq!(text, "900:2:1073741824:1");
+        assert_eq!(text.parse::<End>().unwrap(), busy.ends[0]);
+        assert!("900:2:1".parse::<End>().is_err());
     }
 
     #[test]

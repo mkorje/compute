@@ -20,7 +20,7 @@ pub struct Reason {
     pub lasting: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Load {
     queued: usize,
     paused: bool,
@@ -48,6 +48,7 @@ impl Load {
         let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
             (None, None, None, false);
         let (mut withheld, mut slots, mut limited) = (0, usize::MAX, false);
+        let mut ends = Vec::new();
         let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
         for field in line.split_whitespace() {
             match field.split_once('=')? {
@@ -67,6 +68,12 @@ impl Load {
                 ("free_slots", value) => slots = value.parse().ok()?,
                 ("cpu_limited", value) => limited = value == "1",
                 ("free_memory", value) => free_memory = value.parse().ok(),
+                ("ends", value) => {
+                    ends = value
+                        .split(',')
+                        .map(|end| end.parse().ok())
+                        .collect::<Option<_>>()?;
+                }
                 ("gpu_running", value) => gpu_running = value == "1",
                 ("arch", v) => arch = v.into(),
                 ("accelerator", v) => accel = v.into(),
@@ -100,6 +107,7 @@ impl Load {
                     gpu: gpu_running,
                     slots,
                     limited,
+                    ends,
                 })
             })(),
         })
@@ -222,7 +230,23 @@ impl Load {
         if let Some(free) = &mut self.free {
             let needed = crate::storage::budget(job).saturating_add(input);
             free.commit(&job.request, needed);
+            if job.meta.limit > 0 {
+                free.expect(&job.request, job.meta.limit);
+            }
         }
+    }
+
+    /// In how many seconds the time limits of its jobs let this worker start
+    /// a job that it cannot start now. None if none of them is sure to, as
+    /// when the job waits for something outside compute.
+    fn opens(&self, job: &Submission, input: u64) -> Option<u64> {
+        let free = self.free.as_ref()?;
+        // A running GPU job may hold the VRAM that is missing.
+        if job.request.gpu && !free.gpu && self.vram.is_none_or(|n| n < job.request.vram) {
+            return None;
+        }
+        let needed = crate::storage::budget(job).saturating_add(input);
+        free.opens(&job.request, needed)
     }
 }
 
@@ -312,6 +336,10 @@ pub fn report() -> Result<()> {
     if let Some(pause) = pause.filter(|_| paused) {
         extra += &format!(" pause={pause}");
     }
+    if !free.ends.is_empty() {
+        let ends: Vec<_> = free.ends.iter().map(ToString::to_string).collect();
+        extra += &format!(" ends={}", ends.join(","));
+    }
     println!(
         "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={}{extra}",
         // Older schedulers skip a draining worker as paused.
@@ -367,11 +395,46 @@ fn choose<'a>(
 
 /// Worker probes shared by one dispatch pass. Each assignment counts
 /// against its worker until the next pass probes again, as does each
-/// reservation, named by the job that holds it.
+/// reservation.
 #[derive(Default)]
-pub struct Fleet(HashMap<String, Option<Load>>, HashMap<String, String>);
+pub struct Fleet(HashMap<String, Option<Load>>, HashMap<String, Reservation>);
+
+/// A worker kept for a job that has waited long.
+struct Reservation {
+    /// The job that holds it.
+    holder: String,
+    /// In how many seconds the holder could start, going by the time limits
+    /// of the jobs before it, if that is known.
+    opens: Option<u64>,
+    /// The worker's load without the holder's request.
+    open: Load,
+}
+
+impl Reservation {
+    /// Whether the job ends before the holder could start, so that it may
+    /// use what the holder waits for.
+    fn spares(&self, job: &Submission) -> bool {
+        job.meta.limit > 0 && self.opens.is_some_and(|opens| job.meta.limit <= opens)
+    }
+}
 
 impl Fleet {
+    // The load that decides whether HOST can start the job now. Beside a
+    // reservation, a job must fit both now and once the holder has started,
+    // unless it ends before that. Its files stay longer, so it needs disk
+    // space beside the reservation in any case.
+    fn load(&self, host: &str, job: &Submission, input: u64) -> Option<&Load> {
+        let load = self.0.get(host)?.as_ref()?;
+        let needed = crate::storage::budget(job).saturating_add(input);
+        let room = load.free.as_ref().is_some_and(|free| free.disk > needed);
+        match self.1.get(host) {
+            Some(kept) if (kept.spares(job) && room) || !kept.open.startable(job, input) => {
+                Some(&kept.open)
+            }
+            _ => Some(load),
+        }
+    }
+
     fn probe(&mut self, hosts: &[String]) {
         let missing: Vec<String> = hosts
             .iter()
@@ -386,12 +449,25 @@ impl Fleet {
         self.probe(hosts);
         let loads = hosts
             .iter()
-            .filter_map(|h| Some((h.as_str(), self.0.get(h)?.as_ref()?)));
+            .filter_map(|h| Some((h.as_str(), self.load(h, job, input)?)));
         choose(loads, job, input).map(str::to_owned)
     }
 
     /// Count a job assigned to HOST until the next pass.
     pub fn commit(&mut self, host: &str, job: &Submission, input: u64) {
+        if let Some(kept) = self.1.get_mut(host) {
+            kept.open.commit(job, input);
+            if kept.spares(job) {
+                if let Some(Some(Load {
+                    free: Some(free), ..
+                })) = self.0.get_mut(host)
+                {
+                    let needed = crate::storage::budget(job).saturating_add(input);
+                    free.disk = free.disk.saturating_sub(needed);
+                }
+                return;
+            }
+        }
         if let Some(Some(load)) = self.0.get_mut(host) {
             load.commit(job, input);
         }
@@ -408,12 +484,12 @@ impl Fleet {
         hosts
             .iter()
             .filter_map(|h| {
-                let reason = match self.0.get(h) {
-                    Some(Some(load)) => {
+                let reason = match self.load(h, job, input) {
+                    Some(load) => {
                         let reason = load.blocker(job, input)?;
                         match self.1.get(h) {
-                            Some(holder) if !reason.lasting => Reason {
-                                text: format!("kept free for {holder}"),
+                            Some(kept) if !reason.lasting && !kept.spares(job) => Reason {
+                                text: format!("kept free for {}", kept.holder),
                                 lasting: false,
                             },
                             _ => reason,
@@ -432,7 +508,8 @@ impl Fleet {
     /// Reserve for job ID the worker among HOSTS closest to fitting it, if
     /// one could start it once running work ends. Its request counts
     /// against that worker for the rest of the pass, so later jobs cannot
-    /// take what it waits for, while jobs that fit beside it still start.
+    /// take what it waits for, while jobs that fit beside it or end before
+    /// it could start still do.
     pub fn reserve(
         &mut self,
         id: &str,
@@ -452,8 +529,14 @@ impl Fleet {
             })?
             .0
             .clone();
+        let open = self.0.get(&host)?.clone()?;
         self.commit(&host, job, input);
-        self.1.insert(host.clone(), id.into());
+        let kept = Reservation {
+            holder: id.into(),
+            opens: open.opens(job, input),
+            open,
+        };
+        self.1.insert(host.clone(), kept);
         Some(host)
     }
 
@@ -678,7 +761,7 @@ mod tests {
         );
         assert_eq!(Load::parse("queued=2 paused=0 cpus=16"), None);
         assert_eq!(Load::parse("queued=2 paused=0 cpus=0 load=1"), None);
-        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 gpu_running=1 withheld_cpus=2 cpu_limited=1 free_slots=3";
+        let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 gpu_running=1 withheld_cpus=2 cpu_limited=1 free_slots=3 ends=60:1:512:0,90:2:1024:1";
         let free = Capacity {
             cpus: 5,
             withheld: 2,
@@ -688,6 +771,9 @@ mod tests {
             running: 2,
             gpu: true,
             limited: true,
+            ends: ["60:1:512:0", "90:2:1024:1"]
+                .map(|end| end.parse().unwrap())
+                .into(),
         };
         assert_eq!(Load::parse(report).unwrap().free, Some(free));
     }
@@ -880,6 +966,58 @@ mod tests {
         assert_eq!(fleet.place(&small, &hosts, 0).as_deref(), Some("card"));
         let reasons = fleet.explain(&gpu, &hosts, 0);
         assert_eq!(reasons[0].1.text, "kept free for q-gpu");
+    }
+
+    #[test]
+    fn short_jobs_use_what_a_waiting_job_cannot_take_yet() {
+        let job = |args: &[&str]| {
+            submit(&[args, &["--memory", "256M", "--no-checkpoint", "--", "true"]].concat())
+        };
+        let big = job(&["--cpus", "8"]);
+        let brief = |cpus, limit| job(&["--cpus", cpus, "--time-limit", limit]);
+        let hosts = ["a".to_owned()];
+        let fleet = |ends: &[&str]| {
+            let mut busy = worker(1, 1, 4, 0.0);
+            let free = busy.free.as_mut().unwrap();
+            free.ends = ends.iter().map(|end| end.parse().unwrap()).collect();
+            let loads = HashMap::from([("a".to_owned(), Some(busy))]);
+            let mut fleet = Fleet(loads, HashMap::new());
+            assert!(fleet.reserve("q-big", &big, &hosts, 0).is_some());
+            fleet
+        };
+        // The running job holds 4 CPUs for another hour at most.
+        let mut kept = fleet(&["3600:4:268435456:0"]);
+        assert_eq!(kept.place(&brief("1", "2h"), &hosts, 0), None);
+        assert_eq!(kept.place(&job(&["--cpus", "1"]), &hosts, 0), None);
+        let short = brief("3", "1h");
+        assert_eq!(kept.place(&short, &hosts, 0).as_deref(), Some("a"));
+        kept.commit("a", &short, 0);
+        // What it took is gone, for short jobs too.
+        assert_eq!(kept.place(&short, &hosts, 0), None);
+        let reasons = kept.explain(&short, &hosts, 0);
+        assert_eq!(reasons[0].1.text, "1 CPUs free, needs 3");
+        let place = kept.place(&brief("1", "1m"), &hosts, 0);
+        assert_eq!(place.as_deref(), Some("a"));
+        // Its files stay, so they must not take the waiting job's disk space.
+        let mut kept = fleet(&["3600:4:268435456:0"]);
+        kept.0
+            .get_mut("a")
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .free
+            .as_mut()
+            .unwrap()
+            .disk = 100;
+        assert_eq!(kept.place(&short, &hosts, 100), None);
+        assert_eq!(kept.place(&short, &hosts, 60).as_deref(), Some("a"));
+        kept.commit("a", &short, 60);
+        assert_eq!(kept.place(&brief("1", "1m"), &hosts, 60), None);
+        // Without a limit, or if that job frees too little, nobody knows
+        // when the waiting job can start.
+        for ends in [&[][..], &["3600:3:268435456:0"]] {
+            assert_eq!(fleet(ends).place(&brief("1", "1m"), &hosts, 0), None);
+        }
     }
 
     #[test]

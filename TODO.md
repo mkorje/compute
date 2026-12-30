@@ -30,7 +30,7 @@ Checked items track implementation. Hardware validation is tracked separately.
 | 1 | Run CUDA jobs through the deployed keeper, then restore one after a real reboot | §8.6 |
 | 2 | Verify a real return to sleep after a wake | §6 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 4 | Let short jobs backfill a reserved worker | §1 |
+| 4 | Size jobs without requests from measured use | §1 |
 
 The first three need real hardware and someone beside it, so code work can
 continue between them. The scheduler withdraws unstarted jobs and the
@@ -113,8 +113,9 @@ compute nodes
   start next, and `worker.maxJobs`, in what they report free.
 - [x] Keep small jobs from starving a large or exclusive job that waits
   for a whole worker, for example by reserving the next worker to free up.
-- [ ] Let short jobs backfill a reserved worker when `--time-limit` shows
+- [x] Let short jobs backfill a reserved worker when `--time-limit` shows
   they end before running work frees what the reservation waits for.
+  Workers report when their jobs reach their limits and what that frees.
 
 Target output with illustrative capacity after reserves and commitments
 

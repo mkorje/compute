@@ -691,7 +691,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a job that has waited long keeps its worker from later jobs"):
         hold = "sh -c 'while ! test -e finish; do sleep 1; done'"
-        small = alice(f"compute submit --host worker2 --cpus 1 --memory 32M --no-checkpoint -- {hold}").strip()
+        small = alice(f"compute submit --host worker2 --cpus 1 --memory 32M --time-limit 1h --no-checkpoint -- {hold}").strip()
         worker2.wait_until_succeeds(f"test -e {queue}/{small}/started", timeout=45)
         big = alice("compute submit --host worker2 --cpus 4 --memory 32M --no-checkpoint -- echo big").strip()
         worker1.wait_until_succeeds(f"test -e {central}/{big}/held_since", timeout=30)
@@ -701,6 +701,10 @@ pkgs.testers.runNixOSTest {
         worker1.succeed(tick, tick, f"test ! -e {central}/{later}/assigned")
         t.assertIn(f"worker2: kept free for {big}", alice(f"compute status {later}"))
         t.assertIn("held for this job", alice(f"compute status {big}"))
+        # A job that ends before the running one must can start meanwhile.
+        brief = alice("compute submit --host worker2 --cpus 1 --memory 32M --time-limit 5m --no-checkpoint -- echo brief").strip()
+        alice(f"timeout 150 compute wait {brief}")
+        worker1.succeed(f"test ! -e {central}/{big}/assigned", f"test ! -e {central}/{later}/assigned")
         worker2.succeed(f"touch {queue}/{small}/work/finish")
         alice(f"compute wait {big} {later}")
         worker2.succeed(f"test {queue}/{later}/started -nt {queue}/{big}/started")
