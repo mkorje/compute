@@ -1026,6 +1026,24 @@ fn a_draining_worker_finishes_started_jobs_and_returns_the_rest() {
 }
 
 #[test]
+fn a_job_that_ended_just_before_its_drain_gets_its_result() {
+    let q = Queue::new("ended");
+    let (_, plain) = q.submit(&["--no-checkpoint", "--", "touch", "again"]);
+    let (_, saved) = q.submit(&["--", "touch", "again"]);
+    fs::write(plain.join("started"), "").unwrap();
+    fs::write(plain.join("exit"), "0").unwrap();
+    fs::create_dir_all(saved.join("compute/jobs/task")).unwrap();
+    fs::write(saved.join("compute/jobs/task/finished"), "").unwrap();
+    // Although nothing could start now.
+    q.run(&["pause"]);
+    exits(q.drain());
+    for job in [plain, saved] {
+        assert_eq!(read(&job.join("result")), "completed");
+        assert!(!job.join("work/again").exists());
+    }
+}
+
+#[test]
 fn a_job_compute_cannot_start_is_retried_without_using_its_retries() {
     let q = Queue::new("unstartable");
     let key = "c".repeat(32);

@@ -1709,6 +1709,16 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     }
 }
 
+// Whether the job in DIR, with this checkpoint INTERVAL, has completed. Its
+// drain may have ended before it could record the result.
+fn completed(dir: &Path, interval: u32) -> bool {
+    if interval == 0 {
+        dir.join("started").exists() && crate::jobs::read(dir, "exit") == "0"
+    } else {
+        dir.join("compute/jobs/task/finished").exists()
+    }
+}
+
 /// Set up a claimed job and mark it started. An error means that compute
 /// could not start it, so the job never ran in this attempt. Some jobs
 /// finish here instead, without running.
@@ -1765,9 +1775,6 @@ fn prepare(
         cmd.args(["-n", "19"]).args(args);
         cmd
     } else {
-        if state.join("finished").exists() {
-            return Ok(Err(Outcome::Finished("completed".into())));
-        }
         let mut cmd = Command::new(env::current_exe()?);
         cmd.env("XDG_STATE_HOME", dir);
         if state.exists() {
@@ -2298,6 +2305,15 @@ fn failed_dump(dir: &Path, status: ExitStatus) -> Outcome {
     Outcome::Paused
 }
 
+fn no_room(err: &(dyn Error + 'static)) -> bool {
+    err.downcast_ref::<io::Error>().is_some_and(|err| {
+        matches!(
+            err.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        )
+    })
+}
+
 // A job may have used up compute's disk reserve since the last probe, and
 // quota counters lag behind writes. Retry records of how a job ended until
 // there is room, rather than lose them or exit.
@@ -2305,14 +2321,7 @@ fn with_room<T>(dir: &Path, mut attempt: impl FnMut() -> Result<T>) -> Result<T>
     let mut waiting = false;
     loop {
         match attempt() {
-            Err(err)
-                if err.downcast_ref::<io::Error>().is_some_and(|err| {
-                    matches!(
-                        err.kind(),
-                        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-                    )
-                }) && !crate::shutdown::stopping() =>
-            {
+            Err(err) if no_room(&*err) && !crate::shutdown::stopping() => {
                 if !waiting {
                     eprintln!(
                         "compute: waiting for disk space to record {}",
@@ -3131,6 +3140,13 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
         let dir = root.join(&id);
         if dir.join("result").exists() || dir.join("cancel").exists() {
             finish(root, &id, "cancelled")?;
+        } else if completed(&dir, job.interval) {
+            // Never start it again, and record its result once there is room.
+            if let Err(err) = finish(root, &id, "completed")
+                && !no_room(&*err)
+            {
+                return Err(err);
+            }
         } else if ready(&dir, &job, slot, draining)
             && if suspended || (alone && returning) {
                 !outgrown && begun(&dir)
