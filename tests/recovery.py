@@ -536,12 +536,27 @@ def test_unreported_restore(executable, root):
     assert (job / "work/numbers").read_text().splitlines()[-1] == "49", log()
 
 
+def hold_back(root, done):
+    """Let compressors that write below ROOT run for only a moment at a time."""
+    turns = 0
+    while not done.wait(0.02):
+        turns += 1
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                if (proc / "comm").read_text().endswith("gzip\n") and os.readlink(
+                    proc / "fd/1"
+                ).startswith(f"{root}/"):
+                    os.kill(int(proc.name), signal.SIGSTOP if turns % 20 else signal.SIGCONT)
+            except OSError:
+                pass
+
+
 def test_slow_dump(executable, root):
     """A checkpoint takes as long as it needs while DMTCP writes its image."""
     os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_CAPACITY="")
     os.environ.pop("COMPUTE_SNAPSHOT_WORK", None)
     (root / "pending").mkdir()
-    # Random data takes gzip the longest, far longer than the patience.
+    # As with an image too large for the patience.
     workload = "import os; held = os.urandom(400 << 20)" + WORKLOAD.replace("STEPS", "100000")
     job_id = subprocess.check_output(
         [executable, "worker", "submit", "--", sys.executable, "-c", workload], text=True
@@ -550,6 +565,8 @@ def test_slow_dump(executable, root):
     runtime = root / "runtime"
     runtime.mkdir()
     env = dict(os.environ, COMPUTE_RUNTIME=str(runtime), COMPUTE_CHECKPOINT_PATIENCE="4")
+    done = threading.Event()
+    threading.Thread(target=hold_back, args=(root, done), daemon=True).start()
     drain = subprocess.Popen([executable, "queue-drain"], env=env, start_new_session=True)
     try:
         wait("the job", lambda: (job / "work/numbers").exists())
@@ -576,6 +593,7 @@ def test_slow_dump(executable, root):
         assert list((root / limited / "compute/jobs/task").glob("*/*.temp")), "it had no image to write"
         assert int((root / limited / "runtime_ms").read_text()) < 6000 + 1000 * took / 2
     finally:
+        done.set()
         if drain.poll() is None:
             os.killpg(drain.pid, signal.SIGKILL)
         drain.wait()

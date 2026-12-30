@@ -441,7 +441,13 @@ on the original worker for reconciliation. The SSH VM tests both paths.
   worker loses unsaved work once in two weeks, within 15 minutes and four
   hours. Unit tests cover the choice, and `tests/recovery.py` and the CRIU VM
   test the record. The two weeks are a guess.
-- [ ] Explore incremental images and CRIU compression (§8.1 phase 6).
+- [x] Explore incremental images and CRIU compression (§8.1 phase 6).
+  igzip writes DMTCP's images 4 to 19 times as fast as gzip and as small, so
+  compute uses it. CRIU's LZ4 saves up to three quarters of an image but
+  freezes the job up to four times as long, and incremental images save
+  nearly everything or nothing, depending on the job, and need every image
+  before them. Neither is worth it yet. [experiments/images](experiments/images/README.md)
+  has the numbers and when to look again.
 - [x] Pair DMTCP images with optional working-tree reflinks.
 - [x] Continue a restored DMTCP job's monotonic and boot clocks from its
   last image in user and time namespaces.
@@ -524,10 +530,11 @@ Implemented `compute mode` choices are `unlimited`, `background`, `quiet`, `idle
 
 ### 8.1. Disk space · critical
 
-Phases 1–5 are implemented. See [Disk space](docs/resources.md#disk-space)
-for the CLI, defaults and Btrfs prerequisites. Keep the reflink path available
-when upgrading old queues. Phase 6 is future work. Phase 7 has been explored
-and left out, as the notes below the table explain.
+Phases 1–5 are implemented. [Phase 6](experiments/images/README.md) has been
+investigated. See [Disk space](docs/resources.md#disk-space) for the CLI,
+defaults and Btrfs prerequisites. Keep the reflink path available when
+upgrading old queues. Phase 7 has been explored and left out, as the notes
+below the table explain.
 
 | Phase | Deliverable | Verification |
 |---|---|---|

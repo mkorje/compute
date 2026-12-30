@@ -21,7 +21,7 @@
       snapshotPlugin =
         pkgs.runCommand "compute-snapshot.so" { nativeBuildInputs = [ pkgs.stdenv.cc ]; }
           ''
-            cc -shared -fPIC -O2 -I${pkgs.dmtcp}/include ${./src/hook.c} -o "$out"
+            cc -shared -fPIC -O2 -I${dmtcp}/include ${./src/hook.c} -o "$out"
           '';
       # Finds the NVIDIA driver where NixOS installs it, or reports none. The
       # linker wrapper drops search paths outside the store, so add it after.
@@ -29,6 +29,22 @@
         cc -O2 -Wall -Wextra ${./src/cuda.c} -o "$out"
         patchelf --add-rpath ${pkgs.addDriverRunpath.driverLink}/lib "$out"
       '';
+      # DMTCP pipes its images through the first gzip on the job's PATH, while
+      # the job stands still. igzip writes the same format several times as
+      # fast, but must not take libraries from the job's LD_LIBRARY_PATH. A
+      # restored job keeps this path in its memory, so should a new version
+      # have replaced it, fall back to gzip.
+      dmtcp = pkgs.dmtcp.overrideAttrs (old: {
+        postPatch = (old.postPatch or "") + ''
+          substituteInPlace src/ckptserializer.cpp --replace-fail \
+            'if (Util::findExecutable(command, getenv("PATH"), path) == NULL) {' \
+            'if (Util::findExecutable(const_cast<char *>("igzip"), "${pkgs.isa-l}/bin", path) == NULL &&
+                 Util::findExecutable(command, getenv("PATH"), path) == NULL) {' \
+            --replace-fail 'char *ld_preload_str = (char *)getenv("LD_PRELOAD");' \
+              'if (strstr(extcomp_args[0], "igzip")) unsetenv("LD_LIBRARY_PATH");
+               char *ld_preload_str = (char *)getenv("LD_PRELOAD");'
+        '';
+      });
       # CRIU opens the root directory to resolve paths beneath it, and a
       # restored task's root and working directory to change into them.
       # O_PATH descriptors need no Landlock right, so the job that shares
@@ -118,7 +134,7 @@
                 pkgs.lib.makeBinPath [
                   pkgs.bash
                   pkgs.coreutils
-                  pkgs.dmtcp
+                  dmtcp
                   pkgs.gzip
                   pkgs.openssh
                   pkgs.rsync
@@ -151,7 +167,7 @@
           name = "cuda-experiment";
           runtimeInputs = [
             criu
-            pkgs.dmtcp
+            dmtcp
             pkgs.python3
             self.packages.${system}.default
           ];
@@ -161,17 +177,19 @@
       devShells.${system}.default = pkgs.mkShell {
         COMPUTE_DMTCP_PLUGIN = snapshotPlugin;
         RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-        packages = with pkgs; [
+        packages = [
+          dmtcp
+        ]
+        ++ (with pkgs; [
           cargo
           rustc
           rustfmt
           clippy
           rust-analyzer
           python3
-          dmtcp
           rsync
           nixfmt
-        ];
+        ]);
       };
     };
 }

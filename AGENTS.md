@@ -445,6 +445,11 @@ All client jobs go through one scheduler.
 - `compute pause --gpu` parks CUDA state for CRIU and plain jobs. The CRIU
   supervisor serializes this with periodic and shutdown dumps. Keep the
   pause marker independent of the monitor in src/pressure.rs.
+- flake.nix patches DMTCP to compress images with igzip, which writes gzip's
+  format 4 to 19 times as fast, while the job stands still. Restores and
+  checks use gzip, and so do jobs whose image names an igzip that is gone.
+  experiments/images has the measurements, also for CRIU's compression and
+  for incremental images, which compute leaves alone.
 - flake.nix patches CRIU to open some directories with O_PATH, so that the
   job sharing its Landlock domain need not list every directory.
 - DMTCP checkpoints a CUDA process only after the driver moves its state

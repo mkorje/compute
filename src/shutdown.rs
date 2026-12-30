@@ -70,7 +70,7 @@ fn outsider() -> Option<String> {
             || exe(pid) == exe(own)
             || name.starts_with("dmtcp_")
             || name.starts_with("mtcp_")
-            || matches!(name, "nice" | "gzip" | "b2sum" | "cp" | "btrfs");
+            || matches!(name, "nice" | "gzip" | "igzip" | "b2sum" | "cp" | "btrfs");
         let outside = !helper && !maps.is_empty() && !maps.contains("/libdmtcp.so");
         outside.then(|| name.replace(char::is_control, " "))
     })
