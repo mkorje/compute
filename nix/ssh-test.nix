@@ -43,6 +43,23 @@ let
             print("beat", file=output)
         time.sleep(0.2)
   '';
+  # Holds as many MiB as its input says, a little more at a time but not
+  # while a file named wait is there, and ends once one named finish is. It
+  # records each fresh start.
+  grow = pkgs.writeText "grow.py" ''
+    import os, time
+    with open("ran", "a") as output:
+        print("ran", file=output)
+    held = []
+    while os.path.exists("wait"):
+        time.sleep(0.1)
+    while len(held) * 16 < int(open("size").read()):
+        held.append(bytearray(b"x") * (16 << 20))
+        time.sleep(0.2)
+    open("grown", "w").close()
+    while not os.path.exists("finish"):
+        time.sleep(0.2)
+  '';
   # A user who submits through worker1.
   submitter = {
     users.users.alice.isNormalUser = true;
@@ -127,10 +144,12 @@ pkgs.testers.runNixOSTest {
       services.compute.worker.returnToSleep.enable = true;
       # Further jobs need room beside the guest's own activity.
       virtualisation.cores = 4;
+      virtualisation.memorySize = 2048;
       virtualisation.additionalPaths = [
         refuseClean
         faulty
         beats
+        grow
       ];
     };
     client = {
@@ -710,6 +729,135 @@ pkgs.testers.runNixOSTest {
         worker2.succeed(f"test {queue}/{later}/started -nt {queue}/{big}/started")
         worker1.succeed(f"test ! -e {central}/{big}/held_since")
 
+    with subtest("jobs without requests share a worker once one like them has run"):
+        alice(
+            "mkdir small large && echo 16 | tee small/size && echo 640 > large/size"
+            " && cp -r small brief && touch brief/finish"
+        )
+
+        def inspect(job):
+            return json.loads(alice(f"compute inspect --json {job}"))
+
+        def free_mib():
+            records = map(json.loads, alice("compute nodes --json").splitlines())
+            return next(r["free_memory_bytes"] for r in records if r["host"] == "worker2") >> 20
+
+        def tree(name, mib, *files):
+            alice(f"cp -r small {name} && echo {mib} > {name}/size")
+            for file in files:
+                alice(f"touch {name}/{file}")
+
+        def finish(job):
+            worker2.succeed(f"touch {queue}/{job}/work/finish")
+
+        def sized(tree, options):
+            return alice(
+                f"compute submit --host worker2 --input {tree} {options} -- ${python} ${grow}"
+            ).split()
+
+        first = sized("brief", "--no-checkpoint")[0]
+        alice(f"compute wait {first}")
+        t.assertIsNone(inspect(first)["expected_bytes"])
+        pair = sized("small", "--no-checkpoint --array 1-2")
+        for job in pair:
+            worker2.wait_until_succeeds(f"test -e {queue}/{job}/work/grown", timeout=60)
+        for job in pair:
+            record = inspect(job)
+            t.assertEqual((record["state"], record["expected_cpus"]), ("running", 1))
+            t.assertGreater(record["expected_bytes"], 128 << 20)
+            t.assertLess(record["expected_bytes"], 256 << 20)
+            worker2.succeed(f"touch {queue}/{job}/work/finish")
+        alice(f"compute wait {' '.join(pair)}")
+
+    with subtest("a job that outgrows its expected size waits to run alone"):
+        # The flag of each round makes it another command.
+        for options, held in [
+            ("--no-checkpoint", "suspended in memory"),
+            ("--threads 1", "paused after a checkpoint"),
+        ]:
+            alice(f"compute wait {sized('brief', options)[0]}")
+            # The neighbour uses nearly all that it asked for.
+            memory = free_mib() - 448
+            tree(f"beside{len(held)}", memory - 64)
+            other = sized(f"beside{len(held)}", f"--threads 9 --cpus 1 --memory {memory}M --no-checkpoint")[0]
+            worker2.wait_until_succeeds(f"test -e {queue}/{other}/work/grown", timeout=60)
+            large = sized("large", options)[0]
+            output = f"{queue}/{large}/log"
+            worker2.wait_until_succeeds(f"grep -q '{held}' {output}", timeout=90)
+            worker2.succeed(f"grep -q 'so it waits to run alone' {output}", f"test ! -e {queue}/{large}/work/grown")
+            t.assertIn("paused (waiting to run alone)", alice(f"compute status {large}"))
+            # The job that asked for its memory runs on, and nothing joins it.
+            worker2.succeed(f"test ! -e {queue}/{other}/result")
+            record = next(
+                r for r in map(json.loads, alice("compute nodes --json").splitlines()) if r["host"] == "worker2"
+            )
+            t.assertEqual((record["free_cpus"], record["free_memory_bytes"]), (0, 0))
+            finish(other)
+            worker2.wait_until_succeeds(f"test -e {queue}/{large}/work/grown", timeout=90)
+            finish(large)
+            alice(f"compute wait {other} {large}")
+            worker1.succeed(f"test $(grep -c ran {central}/{large}/work/ran) -eq 1")
+            t.assertGreater(inspect(large)["peak_held_bytes"], 600 << 20)
+        # The next run is expected to need as much.
+        last = sized("brief", "--no-checkpoint")[0]
+        alice(f"compute wait {last}")
+        t.assertGreater(inspect(last)["expected_bytes"], 750 << 20)
+
+    with subtest("jobs without checkpoints that outgrow their sizes together all finish"):
+        options = "--no-checkpoint --threads 2"
+        alice(f"compute wait {sized('brief', options)[0]}")
+        # Either fits alone, but not beside half of the other.
+        tree("wide", free_mib() * 64 // 100, "wait", "finish")
+        pair = sized("wide", f"{options} --array 1-2")
+        for job in pair:
+            worker2.wait_until_succeeds(f"test -e {queue}/{job}/work/ran", timeout=60)
+        worker2.succeed(*(f"rm {queue}/{job}/work/wait" for job in pair))
+        alice(f"compute wait {' '.join(pair)}")
+        logs = [worker1.succeed(f"cat {central}/{job}/log") for job in pair]
+        t.assertTrue(any("so it waits to run alone" in output for output in logs), logs)
+
+    with subtest("a newcomer does not pause a job that has grown past its expected size"):
+        options = "--no-checkpoint --threads 3"
+        alice(f"compute wait {sized('brief', options)[0]}")
+        tree("medium", 320)
+        medium = sized("medium", options)[0]
+        worker2.wait_until_succeeds(f"test -e {queue}/{medium}/work/grown", timeout=60)
+        t.assertLess(inspect(medium)["expected_bytes"], 256 << 20)
+        worker2.wait_until_succeeds(f"test $(cat {queue}/{medium}/kept_memory) -gt {400 << 20}")
+        # It takes all that is left, and uses it.
+        memory = free_mib() - 32
+        tree("newcomer", memory - 64)
+        other = sized("newcomer", f"--threads 9 --cpus 1 --memory {memory}M --no-checkpoint")[0]
+        worker2.wait_until_succeeds(f"test -e {queue}/{other}/work/grown", timeout=60)
+        worker2.sleep(3)
+        worker2.succeed(f"test ! -e {queue}/{medium}/outgrown")
+        for job in [medium, other]:
+            finish(job)
+        alice(f"compute wait {medium} {other}")
+
+    with subtest("a job that waits to run alone waits for one whose restore is tested"):
+        options = "--no-checkpoint --threads 4"
+        alice(f"compute wait {sized('brief', options)[0]}")
+        # Compute may use more than this, but the kernel slows it down there.
+        line = free_mib() // 2
+        worker2.succeed(f"systemctl set-property --runtime compute.slice MemoryHigh={line}M")
+        tree("tested", 96)
+        tested = sized("tested", "--threads 9 --cpus 1 --memory 192M --preflight 45")[0]
+        worker2.wait_until_succeeds(f"test -e {queue}/{tested}/work/grown", timeout=60)
+        tree("larger", line - 64)
+        larger = sized("larger", options)[0]
+        output = f"{queue}/{larger}/log"
+        worker2.wait_until_succeeds(f"grep -q 'suspended in memory' {output}", timeout=60)
+        worker2.succeed(f"test ! -e {queue}/{tested}/preflight")
+        worker2.wait_until_succeeds(f"grep -qx passed {queue}/{tested}/preflight", timeout=120)
+        worker2.succeed(f"grep -qx waiting {queue}/{larger}/outgrown", f"test ! -e {queue}/{larger}/work/grown")
+        finish(tested)
+        worker2.wait_until_succeeds(f"test -e {queue}/{larger}/work/grown", timeout=60)
+        finish(larger)
+        alice(f"compute wait {tested} {larger}")
+        worker1.succeed(f"test $(grep -c ran {central}/{tested}/work/ran) -eq 1")
+        worker2.succeed("systemctl set-property --runtime compute.slice MemoryHigh=80%")
+
     with subtest("a remote wait or follower ends once its client goes"):
         hold = "sh -c 'echo waiting; while ! test -e finish; do sleep 1; done; echo finished'"
         job = alice(f"compute submit --host worker2 --cpus 1 --memory 32M --no-checkpoint -- {hold}").strip()
@@ -1002,7 +1150,7 @@ pkgs.testers.runNixOSTest {
         t.assertIn("completed", alice(f"compute status {chosen}"))
         worker2.succeed("runuser -u compute-worker -- compute worker pause")
         # Neither worker can start it now, so the scheduler holds it.
-        chosen = alice("compute submit --no-checkpoint -- true").strip()
+        chosen = alice("compute submit --no-checkpoint -- echo unknown").strip()
         worker1.succeed(tick, tick, f"test ! -e {central}/{chosen}/assigned")
         status = alice(f"compute status {chosen}")
         t.assertIn("waiting for auto (worker1: busy, and a job without", status)

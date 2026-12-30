@@ -245,6 +245,9 @@ fn starved(ms: u64, busy: u64, waited: u64, cores: usize) -> bool {
     waited > long.max(ms * 200) && busy < cores as u64 * 90
 }
 
+/// What the scheduler told the worker that a job would use.
+pub const EXPECTED: &str = "expected";
+
 pub struct Usage<'a> {
     dir: &'a Path,
     group: Option<&'a crate::resources::Budget>,
@@ -751,6 +754,15 @@ fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
     for key in [HELD, PEAK_HELD, PEAK_CPU, STARVED] {
         fields.push((key, json_number(d, key)));
     }
+    // A scheduler's copy of the submission leaves this out.
+    let expected = if queue::scheduling() {
+        read(d, EXPECTED)
+    } else {
+        job.request.expectation()
+    };
+    let (cpus, memory) = expected.split_once(' ').unwrap_or(("null", "null"));
+    fields.push(("expected_cpus", cpus.into()));
+    fields.push(("expected_bytes", memory.into()));
     let waiting: Vec<_> = waiting(d)
         .iter()
         .map(|(host, lasting, reason)| {

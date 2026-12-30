@@ -5,7 +5,8 @@
 //! before answering.
 use crate::{
     events::{self, Contact},
-    jobs::read,
+    history,
+    jobs::{self, read},
     queue::{self, publish},
     select, transfer,
 };
@@ -572,7 +573,8 @@ fn stuck(
         return Ok(None);
     };
     others.retain(|h| h != host);
-    let job = queue::decode(&fs::read(dir.join("command"))?)?;
+    let mut job = queue::decode(&fs::read(dir.join("command"))?)?;
+    history::expect(&queue::root(), &mut job);
     let input = read(dir, "input_bytes").parse().unwrap_or(0);
     let Some(other) = fleet.place(&job, &others, input) else {
         return Ok(None);
@@ -613,6 +615,9 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
         }
         if dir.join("result").exists() {
             announce(id);
+            if let Err(e) = history::learn(&queue::root(), id) {
+                eprintln!("{id}: cannot remember what it used: {e}");
+            }
             crate::roots::release(dir)?;
             if !ssh(host)
                 .args(["queue-ack", id, key])
@@ -654,7 +659,7 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
     job.meta.priority = read(dir, "priority");
     // Workers from before notifications reject the field, and none needs it.
     job.meta.notify = false;
-    let data = job.encode();
+    history::expect(&queue::root(), &mut job);
     let input = read(dir, "input_bytes").parse().unwrap_or(0);
     // Hold the job here until a worker can start it.
     let Some(host) = successor.or_else(|| {
@@ -699,6 +704,14 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
         }
         return Ok(());
     };
+    if !fleet.expects(&host) {
+        job.request = job.request.requested();
+    }
+    let data = job.encode();
+    let expected = job.request.expectation();
+    if read(dir, jobs::EXPECTED) != expected {
+        publish(dir, jobs::EXPECTED, expected.as_bytes())?;
+    }
     if let Some(env) = job.environment {
         let (_, path) = env.split_once('=').ok_or("missing environment")?;
         crate::nix::copy(&host, Path::new(path), true)?;

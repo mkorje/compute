@@ -10,6 +10,7 @@ mod criu;
 mod events;
 mod gate;
 mod help;
+mod history;
 mod jobs;
 mod keeper;
 mod landlock;

@@ -323,6 +323,16 @@ impl Request {
         }
     }
 
+    /// The CPUs and bytes of RAM that the job is expected to use, as the
+    /// scheduler records them, or nothing if it requested both or nobody can
+    /// tell.
+    pub fn expectation(&self) -> String {
+        if self.alone() || (self.cpus > 0 && self.memory > 0) {
+            return String::new();
+        }
+        format!("{} {}", self.cores(), self.ram())
+    }
+
     /// The host memory the job may need: its RAM, and for a GPU job room to
     /// park the VRAM it requested.
     pub fn host_memory(&self) -> u64 {

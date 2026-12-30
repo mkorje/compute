@@ -215,8 +215,8 @@ in
       description = ''
         The most CPU jobs that may run at once, each in its own service.
         A host starts no more of these services than it has CPUs.
-        Admission decides how many actually run: a job without CPU and RAM
-        requests runs alone, and with the automatic policy further jobs
+        Admission decides how many actually run: a job runs alone until its
+        requests or earlier runs tell its size, and with the automatic policy further jobs
         start only beside other work and the CPU reserve.
       '';
     };

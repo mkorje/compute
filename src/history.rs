@@ -1,0 +1,356 @@
+//! What earlier runs of a command used, so that a job without --cpus or
+//! --memory need not run alone.
+use crate::{jobs, queue, queue::Submission, resources};
+use std::{
+    fs, io,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// One file per command in the scheduler's directory. They outlive the jobs.
+const HISTORY: &str = "history";
+/// How many runs a file keeps. The largest counts, so that one small run
+/// does not hide what the others needed, while a program that has changed
+/// is believed in the end.
+const RUNS: usize = 10;
+/// How long to keep a command that no longer runs.
+const RETENTION: Duration = Duration::from_secs(90 * 86400);
+/// Samples miss brief peaks, which matters in runs shorter than this many
+/// milliseconds. The kernel's own peak stands in there. It includes page
+/// cache, so it can only be too high.
+const SAMPLED: u64 = 10_000;
+
+/// What one finished job used. A job's own request says nothing about what
+/// it would use without one, so either can be missing.
+#[derive(Debug, PartialEq)]
+struct Run {
+    id: String,
+    /// In percent of one CPU.
+    cpu: Option<u64>,
+    memory: Option<u64>,
+}
+
+impl Run {
+    /// What the job ID in DIR used, if that tells what others will.
+    fn read(dir: &Path, id: &str, job: &Submission) -> Option<Self> {
+        if jobs::read(dir, "result") != "completed" {
+            return None;
+        }
+        let number = |name: &str| jobs::read(dir, name).parse::<u64>().ok();
+        let brief = number("runtime_ms").is_none_or(|ms| ms < SAMPLED);
+        // A job that others kept from the CPU would have used more.
+        let starved = number(jobs::STARVED).is_some_and(|ms| {
+            number("runtime_ms").is_some_and(|runtime| ms.saturating_mul(4) > runtime)
+        });
+        // Workers that delegate no cgroup measure neither.
+        let held = number(jobs::PEAK_HELD);
+        let run = Self {
+            id: id.to_owned(),
+            // --cpus also holds a job down to them.
+            cpu: number(jobs::PEAK_CPU).filter(|_| job.request.cpus == 0 && !starved),
+            memory: if brief {
+                held.and_then(|held| Some(held.max(number("peak_bytes")?)))
+            } else {
+                held
+            },
+        };
+        (run.cpu.is_some() || run.memory.is_some()).then_some(run)
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let [id, cpu, memory] = line.split(' ').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        Some(Self {
+            id: id.to_owned(),
+            cpu: cpu.parse().ok(),
+            memory: memory.parse().ok(),
+        })
+    }
+}
+
+impl std::fmt::Display for Run {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), |n| n.to_string());
+        write!(f, "{} {} {}", self.id, text(self.cpu), text(self.memory))
+    }
+}
+
+/// ARG without the hashes of its store paths, which change with every build.
+fn unhashed(arg: &[u8]) -> Vec<u8> {
+    const STORE: &[u8] = b"/nix/store/";
+    let mut out = Vec::new();
+    let mut rest = arg;
+    while let Some(&byte) = rest.first() {
+        if let Some(path) = rest.strip_prefix(STORE)
+            && path.get(32) == Some(&b'-')
+            && path[..32].iter().all(u8::is_ascii_alphanumeric)
+        {
+            out.extend(STORE);
+            rest = &path[33..];
+        } else {
+            out.push(byte);
+            rest = &rest[1..];
+        }
+    }
+    out
+}
+
+// The same command, arguments and environment count as the same work, and so
+// do the elements of an array. The inputs do not, since a project that is
+// run again has often changed a little.
+fn file(root: &Path, job: &Submission) -> PathBuf {
+    let request = &job.request;
+    let mut key = format!("{} {}\0", request.gpu, request.threads).into_bytes();
+    key.extend(unhashed(
+        job.environment.as_deref().unwrap_or("").as_bytes(),
+    ));
+    for arg in &job.args {
+        key.push(0);
+        key.extend(unhashed(arg.as_bytes()));
+    }
+    // FNV-1a. Two commands that share a file only expect too much.
+    let hash = key.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    root.join(HISTORY).join(format!("{hash:016x}"))
+}
+
+fn runs(file: &Path) -> Vec<Run> {
+    fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(Run::parse)
+        .collect()
+}
+
+/// Remember what the finished job ID used. A pass can repeat this.
+pub fn learn(root: &Path, id: &str) -> Result<()> {
+    let dir = root.join(id);
+    let job = queue::decode(&queue::read_job_file(&dir.join("command"))?)?;
+    let Some(run) = Run::read(&dir, id, &job) else {
+        return Ok(());
+    };
+    let file = file(root, &job);
+    let mut runs = runs(&file);
+    if runs.contains(&run) {
+        return Ok(());
+    }
+    runs.push(run);
+    let lines: Vec<_> = runs[runs.len().saturating_sub(RUNS)..]
+        .iter()
+        .map(|run| format!("{run}\n"))
+        .collect();
+    let parent = root.join(HISTORY);
+    fs::create_dir_all(&parent)?;
+    let name = file.file_name().and_then(|name| name.to_str());
+    let name = name.ok_or("invalid history file")?;
+    Ok(queue::publish(&parent, name, lines.concat().as_bytes())?)
+}
+
+/// Fill in what JOB will probably use, if it requests no CPUs or no memory
+/// and earlier runs tell both.
+pub fn expect(root: &Path, job: &mut Submission) {
+    if !job.request.alone() {
+        return;
+    }
+    let runs = runs(&file(root, job));
+    let cpu = runs.iter().filter_map(|run| run.cpu).max();
+    let memory = runs.iter().filter_map(|run| run.memory).max();
+    let mut request = job.request;
+    if request.cpus == 0
+        && let Some(percent) = cpu
+    {
+        // Even an idle job needs a core to run on.
+        request.expected_cpus = ((percent as usize + 50) / 100).max(1);
+    }
+    if request.memory == 0
+        && let Some(bytes) = memory
+    {
+        request.expected_memory = resources::with_headroom(bytes);
+    }
+    if !request.alone() {
+        job.request = request;
+    }
+}
+
+/// Forget the commands that have not run for long.
+pub fn expire(root: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(root.join(HISTORY)) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let age = entry.metadata()?.modified()?.elapsed();
+        if age.is_ok_and(|age| age > RETENTION) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn submission(args: &[&str]) -> Submission {
+        let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
+        queue::submit(&args).unwrap().job
+    }
+
+    // A scheduler's directory, removed after the test.
+    struct Root(PathBuf);
+    impl Root {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("compute-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+
+        /// Finish job NUMBER of ARGS, which left these RECORDS.
+        fn finish(&self, number: u32, args: &[&str], records: &[(&str, u64)]) -> PathBuf {
+            let id = format!("q-{number:020}");
+            let dir = self.0.join(&id);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("command"), submission(args).encode()).unwrap();
+            fs::write(dir.join("result"), "completed").unwrap();
+            for (name, value) in records {
+                fs::write(dir.join(name), value.to_string()).unwrap();
+            }
+            learn(&self.0, &id).unwrap();
+            dir
+        }
+
+        /// The CPUs and MiB that a job of ARGS is expected to use.
+        fn expected(&self, args: &[&str]) -> (usize, u64) {
+            let mut job = submission(args);
+            expect(&self.0, &mut job);
+            (job.request.expected_cpus, job.request.expected_memory >> 20)
+        }
+    }
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    fn used(cpu: u64, mib: u64) -> [(&'static str, u64); 3] {
+        [
+            ("runtime_ms", 60_000),
+            ("peak_cpu_percent", cpu),
+            ("peak_held_bytes", mib * MIB),
+        ]
+    }
+
+    #[test]
+    fn a_job_is_expected_to_use_what_earlier_runs_did() {
+        let root = Root::new("expected");
+        let run = ["--", "./simulate", "10"];
+        assert_eq!(root.expected(&run), (0, 0));
+        root.finish(1, &run, &used(390, 400));
+        assert_eq!(root.expected(&run), (4, 628));
+        root.finish(2, &run, &used(120, 800));
+        assert_eq!(root.expected(&run), (4, 1128));
+        // Other work tells nothing.
+        assert_eq!(root.expected(&["--", "./simulate", "20"]), (0, 0));
+        assert_eq!(root.expected(&["--gpu", "--", "./simulate", "10"]), (0, 0));
+        // A name, an array and checkpoints make no difference.
+        let array = ["--name", "x", "--array", "1-9", "--no-checkpoint"];
+        assert_eq!(root.expected(&[&array[..], &run].concat()), (4, 1128));
+        // Requests stay, and only what is missing is filled in.
+        assert_eq!(
+            root.expected(&[&["--cpus", "2"][..], &run].concat()),
+            (0, 1128)
+        );
+        let both = ["--cpus", "2", "--memory", "1G"];
+        assert_eq!(root.expected(&[&both[..], &run].concat()), (0, 0));
+        // Repeating a pass changes nothing, and old runs are forgotten.
+        let file = file(&root.0, &submission(&run));
+        let before = fs::read_to_string(&file).unwrap();
+        learn(&root.0, "q-00000000000000000002").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        for number in 3..13 {
+            root.finish(number, &run, &used(3, 40));
+        }
+        assert_eq!(root.expected(&run), (1, 178));
+        assert_eq!(runs(&file).len(), RUNS);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
+        expire(&root.0).unwrap();
+        assert_eq!(root.expected(&run), (0, 0));
+    }
+
+    #[test]
+    fn only_runs_that_show_what_a_job_needs_count() {
+        let root = Root::new("unfit");
+        // A failed job may have stopped early.
+        let dir = root.0.join("q-00000000000000000001");
+        fs::create_dir(&dir).unwrap();
+        let job = submission(&["--", "a"]);
+        for (name, value) in used(100, 40) {
+            fs::write(dir.join(name), value.to_string()).unwrap();
+        }
+        fs::write(dir.join("result"), "failed (exit status: 1)").unwrap();
+        assert_eq!(Run::read(&dir, "x", &job), None);
+        // An older worker, or one without cgroups, measures too little.
+        root.finish(2, &["--", "b"], &[("runtime_ms", 60_000)]);
+        assert_eq!(root.expected(&["--", "b"]), (0, 0));
+        root.finish(
+            3,
+            &["--", "b"],
+            &[("runtime_ms", 60_000), ("peak_held_bytes", MIB)],
+        );
+        assert_eq!(root.expected(&["--", "b"]), (0, 0));
+        // --cpus limits what a job can use, but --memory only what it may.
+        let capped = ["--cpus", "1", "--memory", "1G", "--", "c"];
+        root.finish(4, &capped, &used(100, 400));
+        assert_eq!(root.expected(&["--", "c"]), (0, 0));
+        assert_eq!(root.expected(&["--cpus", "3", "--", "c"]), (0, 628));
+        // Neither does a run that others kept from the CPU tell how much it
+        // wants, unless that was brief.
+        let starved = |ms| [&used(100, 400)[..], &[("cpu_starved_ms", ms)]].concat();
+        root.finish(6, &["--", "e"], &starved(20_000));
+        assert_eq!(root.expected(&["--", "e"]), (0, 0));
+        assert_eq!(root.expected(&["--cpus", "3", "--", "e"]), (0, 628));
+        root.finish(7, &["--", "e"], &starved(10_000));
+        assert_eq!(root.expected(&["--", "e"]), (1, 628));
+        // A sample every second says little about a short job.
+        let brief = [
+            ("runtime_ms", 900),
+            ("peak_cpu_percent", 80),
+            ("peak_held_bytes", 0),
+            ("peak_bytes", 400 * MIB),
+        ];
+        root.finish(5, &["--", "d"], &brief);
+        assert_eq!(root.expected(&["--", "d"]), (1, 628));
+    }
+
+    #[test]
+    fn a_rebuilt_program_is_the_same_command() {
+        let old = "/nix/store/0c4bn4jrz7rg4bvv9jpnyvyqm9l5a0aq-sim-1.0/bin/sim";
+        let new = "--with=/nix/store/1c4bn4jrz7rg4bvv9jpnyvyqm9l5a0aq-sim-1.0/bin/sim";
+        let name = |arg: &str| String::from_utf8(unhashed(arg.as_bytes())).unwrap();
+        assert_eq!(name(old), "/nix/store/sim-1.0/bin/sim");
+        assert_eq!(name(new), "--with=/nix/store/sim-1.0/bin/sim");
+        for arg in ["/nix/store/short-name", "/nix/store/", "plain é", ""] {
+            assert_eq!(name(arg), arg);
+        }
+        let root = Path::new("/");
+        let key = |args: &[&str]| file(root, &submission(args));
+        assert_eq!(
+            key(&["--", old]),
+            key(&["--", &old.replacen("0c4b", "9z9z", 1)])
+        );
+        assert_ne!(key(&["--", "a", "b"]), key(&["--", "ab"]));
+    }
+}

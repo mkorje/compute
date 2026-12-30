@@ -72,6 +72,10 @@ Bookkeeping:
   --retries N            Rerun a failed job up to N times in the same tree
   --notify               Ask for a notification when the job or array ends
 
+Without --cpus or --memory, a job runs alone until earlier runs of the same
+command tell its size. Several such jobs with --no-checkpoint can run out of
+memory if they outgrow that together. --memory avoids this.
+
 SIZE takes bytes or a K, M, G or T suffix. DURATION takes seconds or an s,
 m, h or d suffix. Write the job's progress to the file named by
 $COMPUTE_PROGRESS to show it in status.

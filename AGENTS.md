@@ -54,6 +54,12 @@ All client jobs go through one scheduler.
   /var/lib/compute-scheduler, the only directory that its sandboxed
   compute-dispatch.service can write. Workers on the same host also use
   receipt-checked SSH under a separate account.
+- src/history.rs keeps what the last completed runs of each command used, in
+  files that outlive the jobs, and fills in what a job without --cpus or
+  --memory is expected to use when it is placed. Workers from before this
+  refuse a submission that says so, so send it only to those whose probe
+  reports `expects`. Learn CPU use only from runs without --cpus that got
+  the CPU time they wanted. Any other would hold later ones down for good.
 - The scheduler holds jobs until a worker probed by src/select.rs can
   start them. Never reassign a job with an assignment record, unless the
   worker reports it withdrawn: while draining, after failed starts, or at

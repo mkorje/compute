@@ -30,9 +30,8 @@ Checked items track implementation. Hardware validation is tracked separately.
 | 1 | Run CUDA jobs through the deployed keeper, then restore one after a real reboot | §8.6 |
 | 2 | Verify a real return to sleep after a wake | §6 |
 | 3 | Measure desktop and server responsiveness, then tune CPU and GPU responses | §8.4–§8.6 |
-| 4 | Size jobs without requests from measured use | §1 |
 
-The first three need real hardware and someone beside it, so code work can
+All of them need real hardware and someone beside it, so code work can
 continue between them. The scheduler withdraws unstarted jobs and the
 worker evicts jobs for memory on its own, and the interruption tests guard
 both against duplicate or lost jobs. Add regression tests with each change.
@@ -96,9 +95,22 @@ compute nodes
   first CPU job and the GPU job start whenever they fit. Memory must fit
   and the monitor must not be throttling or holding work. Start jobs one
   at a time, so each one's pressure shows before the next starts.
-- [ ] Later, size jobs that omit `--cpus` or `--memory` from measured use
-  instead of running them alone, so that a small job does not block others.
-  `peak_held_bytes` now records what a finished job needed.
+- [x] Size jobs that omit `--cpus` or `--memory` from measured use instead
+  of running them alone, so that a small job does not block others. The
+  scheduler remembers what earlier runs of a command used. The size only
+  decides what runs beside a job, and one that outgrows it pauses until it
+  can run alone. Suspended jobs without checkpoints keep their memory, so if
+  several outgrow their sizes at once, the first to go on can run out. In the
+  worst case it gets little more than its own share, such as a fifth of the
+  worker beside seven others. `--memory` or checkpoints avoid
+  that. The SSH VM test runs a pair side by side, makes a plain and a
+  checkpointed job outgrow theirs, and then two at once.
+- [ ] Budget disk for the first checkpoint of a job sized from earlier runs
+  by its expected memory. `storage::image` only knows `--memory`.
+- [ ] Learn VRAM apart from host memory. A dump moves it into host memory,
+  so `peak_held_bytes` can count it, and a later run then keeps it twice.
+- [ ] Expect a size for commands that differ only in their arguments, as in
+  a sweep without `--array`, which run alone now.
 - [x] Explain why a job is waiting, including which request each worker
   cannot satisfy and whether the constraint is temporary.
 - [x] Rank eligible workers by resource fit as well as queue length and load.

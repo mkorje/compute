@@ -478,6 +478,11 @@ impl Fleet {
         choose(loads, job, input).map(str::to_owned)
     }
 
+    /// Whether HOST knows what jobs without requests are expected to use.
+    pub fn expects(&self, host: &str) -> bool {
+        matches!(self.0.get(host), Some(Some(load)) if load.expects)
+    }
+
     /// Count a job assigned to HOST until the next pass.
     pub fn commit(&mut self, host: &str, job: &Submission, input: u64) {
         if let Some(kept) = self.1.get_mut(host) {

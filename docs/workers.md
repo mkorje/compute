@@ -195,8 +195,8 @@ and the temperature and memory safeguards.
 | disabled | Pause queued work | Stay paused |
 | unlimited | All spare CPU | Ignore CPU, I/O and foreground load |
 
-CPU quotas apply to each job's assigned CPUs, so a four-CPU job at 25%
-gets one CPU's worth of time across its four.
+CPU quotas apply to each job's assigned or expected CPUs, so a four-CPU
+job at 25% gets one CPU's worth of time across its four.
 
 ### Yielding the GPU
 

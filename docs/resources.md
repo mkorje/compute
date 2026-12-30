@@ -38,11 +38,11 @@ busiest ten seconds, so 390 suggests `--cpus 4`.
 ## Running jobs side by side
 
 A worker runs as many CPU jobs at once as fit, up to its number of CPUs
-and `worker.maxJobs`. Only jobs with both `--cpus` and `--memory` share a
-worker. A job that omits either runs alone. The worker gives concurrent jobs
-disjoint CPUs. Each running job has its own service, with its own
-`/tmp`, network namespace, cgroup and checkpoint coordinator, so jobs
-cannot reach each other's temporary files.
+and `worker.maxJobs`. A job shares a worker once compute knows its size,
+from `--cpus` and `--memory` or from [earlier runs](#jobs-without-requests).
+Until then it runs alone. Jobs with `--cpus` get disjoint CPUs. Each running
+job has its own service, with its own `/tmp`, network namespace, cgroup and
+checkpoint coordinator, so jobs cannot reach each other's temporary files.
 
 With the [monitor](workers.md#automatic-resource-management) enabled, the
 first CPU job and the GPU job start whenever they fit. A further CPU job
@@ -51,7 +51,57 @@ used and a reserve of `worker.automatic.reserveCpuPercent` of all cores.
 None start while the monitor throttles compute, and starts are at least
 five seconds apart. Outside use counts at once when it rises and fades
 over about half a minute, so a brief lull starts nothing. Running jobs
-are never stopped to make room, though pressure can pause them.
+are never stopped to make room, though pressure can pause them, and so can
+outgrowing the size that earlier runs suggested.
+
+## Jobs without requests
+
+compute remembers how much CPU and memory each command used, so a job that
+omits `--cpus` or `--memory` runs alone only the first time:
+
+```sh
+compute submit --input . -- ./simulate   # alone, and measured
+compute submit --input . -- ./simulate   # beside others
+compute submit --array 1-50 -- ./sample  # side by side once one has finished
+```
+
+Runs count as the same work if their command, arguments, Nix environment,
+`--gpu` and `--threads` agree. Rebuilding a program changes none of that, and
+neither do the inputs, name, checkpoints or array index. The scheduler keeps
+the last ten runs that completed, also after their jobs are cleaned, until
+the command has not run for 90 days. It expects a job to use as many CPUs as
+the busiest ten seconds of any of them, and a quarter more memory than the
+largest held, plus 128 MiB. A run with `--cpus` says nothing about how many a
+job would use without it, and neither does one that other work kept from the
+CPU for a quarter of its time.
+
+That size decides where and beside what the job runs, but it is no limit.
+The job sees every CPU, may use more than expected, and may grow into memory
+that no other job has reserved, which is then kept for it. An idle worker
+takes it whatever its size. If it grows further while other jobs run, the
+kernel first slows it down, then the worker pauses it until those jobs have
+ended, and it goes on alone. A checkpointed job stops meanwhile, which frees
+its memory, and any other is suspended in memory. Its log says so and its
+status reads `paused (waiting to run alone)`. The worker starts nothing new
+before it, and the wait does not count towards `--time-limit`. The next runs
+then expect the larger size.
+
+A job with neither checkpoints nor `--memory` can still fail this way. A
+suspended job keeps the memory it holds, so if several such jobs outgrow
+their sizes at once, the one that goes on has only what the others leave. The
+largest goes first, and the others may outgrow their sizes only while more
+than half of the worker's memory is unclaimed. That leaves the first at least
+half of the worker if their expected sizes are small, but much less if those
+fill the worker already. If eight jobs expected to use an eighth each all
+outgrow that, the first gets about a fifth. If it needs more, it runs out of
+memory and fails, or with the
+[monitor](workers.md#automatic-resource-management) the worker stays paused
+until you cancel a job. To avoid this, give such jobs `--memory` or
+let them have checkpoints.
+
+`compute inspect` shows the size a job was given as `expected_cpus` and
+`expected_bytes`. Workers from before this run such jobs alone. To decide
+yourself, pass both `--cpus` and `--memory`.
 
 ## How the scheduler places jobs
 
@@ -89,8 +139,8 @@ job.
 `compute nodes` probes every worker. FREE-CPUS and FREE-RAM-GiB are what
 running jobs, and the queued jobs a worker would start next, leave free,
 by the same calculation a worker makes before it starts a job: unclaimed
-cores, and RAM after the unused part of running jobs' requests. A job
-without `--cpus` or `--memory` leaves nothing free. RAM is the smaller of
+cores, and RAM after the unused part of running jobs' requests or expected
+sizes. A job of unknown size leaves nothing free. RAM is the smaller of
 available memory and what compute's shared limit still allows. RUNNING
 counts started jobs and QUEUED the rest. Workers check again at launch,
 since a probe can go stale.

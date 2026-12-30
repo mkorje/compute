@@ -158,6 +158,7 @@ JSON also has:
 | `held_bytes`, `peak_held_bytes` | The same without page cache, for [choosing `--memory`](resources.md#requests), or null if not measured |
 | `peak_cpu_percent` | The CPU use of the job's busiest ten seconds, or of a shorter job's whole run, for [choosing `--cpus`](resources.md#requests), or null if not measured. 100 is one CPU |
 | `cpu_starved_ms` | How long other work kept the job from CPU time that it wanted, so that `peak_cpu_percent` may be too low, or null |
+| `expected_cpus`, `expected_bytes` | The size that compute gave a job [without requests](resources.md#jobs-without-requests), or null |
 | `started`, `host` | Whether the job ever started, and the worker it was assigned to |
 | `submitted_at`, `started_at`, `finished_at` | Unix times in seconds, or null |
 | `start_error` | Why compute last failed to start the job, or null |
@@ -246,10 +247,11 @@ compute submit --time-limit 8h --retries 1 --input . -- ./trial
 ```
 
 A time limit counts running time across restores and attempts, including
-time suspended in memory. Enforcement can lag during pauses and
-checkpoints. Durations take seconds or an s, m, h or d suffix. By default
-a job has no time limit and no retries. A short limit can also start a job
-sooner, on a worker [kept for a larger
+time suspended in memory, except while a job waits to [run
+alone](resources.md#jobs-without-requests). Enforcement can lag during
+pauses and checkpoints. Durations take seconds or an s, m, h or d suffix. By
+default a job has no time limit and no retries. A short limit can also
+start a job sooner, on a worker [kept for a larger
 one](resources.md#how-the-scheduler-places-jobs).
 
 `--retries N` reruns a failed command under the same ID, in its existing

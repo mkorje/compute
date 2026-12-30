@@ -57,6 +57,7 @@ pub fn upload_lock(root: &Path) -> io::Result<File> {
 pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
     if scheduler {
         crate::events::expire(root)?;
+        crate::history::expire(root)?;
     }
     // Receivers hold this shared throughout rsync. The pending lock
     // serializes the subsequent upload rename into a job directory.
