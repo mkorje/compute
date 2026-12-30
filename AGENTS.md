@@ -379,6 +379,9 @@ All client jobs go through one scheduler.
   drain goes on measuring meanwhile, and would otherwise take it for the
   job's own memory. For a plain job the drain itself parks, and measures
   nothing meanwhile.
+- A supervisor completes a dump even if whoever asked for the stop gave up
+  meanwhile, and CRIU then ends the job. The drain watches for that answer
+  and starts the job again from the image.
 - The supervisor lists the processes whose state is in host memory until it
   is back on the device. A stop that fails must leave them on that list, or
   nothing would ever return their state. Whoever asked for the stop may want

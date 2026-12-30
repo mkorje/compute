@@ -1744,6 +1744,12 @@ fn watch(
     let _ = fs::remove_file(dir.join(EVICT));
     let _ = fs::remove_file(dir.join(FROZEN));
     let mut freezer = Freezer::default();
+    // The answer to whoever stopped the job before stays too.
+    let runtime = crate::shutdown::runtime().filter(|_| criu);
+    let stopped = runtime.map(|runtime| runtime.join("stopped"));
+    if let Some(stopped) = &stopped {
+        let _ = fs::remove_file(stopped);
+    }
     loop {
         // Nothing else happens to a job while a copy holds it frozen.
         if freezer.follow(dir, usage.group()) {
@@ -1896,6 +1902,17 @@ fn watch(
         }
         if dir.join("cancel").exists() {
             return cancel_running(dir, child);
+        }
+        // Whoever asked the supervisor to save and stop the job has given up
+        // before that was done.
+        if stopped.as_ref().is_some_and(|stopped| stopped.exists()) && !crate::shutdown::stopping()
+        {
+            supervise::kill_all(child)?;
+            note(
+                dir,
+                "stopped by a checkpoint that took too long, resuming from it",
+            );
+            return Ok(Outcome::Paused);
         }
         if checkpointed && let Some(outcome) = preflight.check(dir, child)? {
             return Ok(outcome);

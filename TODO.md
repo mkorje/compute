@@ -569,9 +569,9 @@ including when both roles share a filesystem.
   return. If the driver restores a part and parking that again fails, the
   worker still waits for room for all of it. On a small device, the job then
   waits until the next stop.
-- [ ] Withdraw a stop that took too long. A CRIU job's supervisor completes
-  the dump even after whoever asked gave up, and so ends a job that its
-  drain believes to run. The job goes on only after the next pause or stop.
+- [x] Go on after a stop that took too long. A CRIU job's supervisor completes
+  the dump even after whoever asked gave up, and so ends the job. The drain
+  then starts it again from that checkpoint.
 - [ ] Measure CRIU's and the driver's temporary allocations during a dump
   on real hardware, and test a foreground allocation arriving mid-dump.
 - [ ] Free VRAM for the foreground when parking cannot fit, for example by

@@ -264,6 +264,13 @@ pkgs.testers.runNixOSTest {
         worker.wait_until_succeeds("pgrep -u tester -f ${counting}", timeout=60)
         wait_for_numbers(len(numbers()) + 20)
 
+    with subtest("a job goes on from a dump that took longer than anyone waited"):
+        # Nobody waits for the answer to this request.
+        as_tester(f"sh -c 'echo gone > {runtime}/stop'")
+        wait(f"grep -q 'stopped by a checkpoint that took too long' {job}/log")
+        after = wait_for_numbers(len(numbers()) + 20)
+        t.assertEqual(after, list(range(len(after))))
+
     with subtest("the released job completes"):
         worker.succeed(f"touch {release}")
         worker.wait_until_succeeds(f"grep -qx completed {job}/result", timeout=60)
