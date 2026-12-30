@@ -33,6 +33,15 @@ let
         print(step, flush=True)
         time.sleep(0.1)
   '';
+  # Stands in for GPU state that the driver parks in the job's memory.
+  parked = pkgs.writeText "parked.py" ''
+    import os, sys, time
+    with open(f"{sys.argv[1]}/cgroup.procs", "w") as group:
+        group.write("0")
+    state = bytearray(b"x") * (200 << 20)
+    while os.path.exists("/run/parked"):
+        time.sleep(0.1)
+  '';
   command = if hardware then "${binaries}/counter 300" else "${lib.getExe pkgs.python3} ${counter}";
 in
 pkgs.testers.runNixOSTest {
@@ -192,8 +201,8 @@ pkgs.testers.runNixOSTest {
           # The test driver reports 64 GiB of VRAM for the job, beyond the guest's RAM.
           worker.succeed(f"echo '{pid}, 65536' > {apps}")
           wait(f"grep -qx {65536 * mib} {job}/vram_bytes")
-          limit = "/sys/fs/cgroup/compute.slice/compute-gpu.service/workload/memory.max"
-          worker.succeed(f"grep -qx {(256 + 65536 + 64) * mib} {limit}")
+          group = "/sys/fs/cgroup/compute.slice/compute-gpu.service/workload"
+          worker.succeed(f"grep -qx {(256 + 65536 + 64) * mib} {group}/memory.max")
           t.assertIn("free_memory=0 ", user("load"))
           user("pause --gpu")
           wait(f"grep -q 'GPU state stays on the device: needs 64.0 GiB of host RAM' {job}/log")
@@ -202,10 +211,19 @@ pkgs.testers.runNixOSTest {
           worker.succeed(f"echo '{pid}, 100' > {apps}")
           wait(f"test -e {job}/home/parked-pid")
           worker.fail(f"test -e {job}/gpu_held")
+          # What is parked counts as held now, but not as the job's own.
+          worker.succeed(
+              "touch /run/parked",
+              f"systemd-run --unit=test-parked ${lib.getExe pkgs.python3} ${parked} {group}",
+          )
+          wait(f"test $(cat {job}/held_bytes) -gt {200 * mib}")
+          worker.succeed("rm /run/parked")
+          wait(f"test $(cat {job}/held_bytes) -lt {100 * mib}")
+          worker.succeed(f"test $(cat {job}/peak_held_bytes) -lt {100 * mib}", f"test -e {job}/gpu_parked")
           before = progress()
           user("resume")
           wait(f"grep -qx {before[-1]+5} {job}/log")
-          worker.succeed(f"rm {apps}")
+          worker.succeed(f"rm {apps}", f"test ! -e {job}/gpu_parked")
     ''}
 
     with subtest("CPU load from system services throttles compute"):
@@ -233,6 +251,7 @@ pkgs.testers.runNixOSTest {
         wait(f"grep -qx completed {job}/result")
         t.assertEqual(progress(), list(range(1, 301)))
         worker.fail(f"test -e {job}/home/parked-pid")
+        worker.fail(f"test -e {job}/gpu_parked")
 
     ${lib.optionalString (!hardware) ''
       with subtest("a plain GPU job parks only once host memory can take its state"):

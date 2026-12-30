@@ -194,12 +194,13 @@ Parking a GPU job, or a CRIU dump of one, moves its VRAM into host memory.
 The worker measures each GPU job's VRAM every two seconds and keeps that
 much host RAM, or `--vram` if larger, out of other jobs' admission. A GPU
 job's memory limit grows by the same amount, so its own parked state
-cannot exceed it. Before parking or dumping, the worker checks that the
-host can take the state now. If not, the job's CPU threads stop but its
-state stays on the device, and status shows `paused, GPU state on the
-device` with the shortfall. The worker retries every five seconds while
-the pause lasts. A dump that does not fit is skipped, and a planned stop
-then falls back as for any failed checkpoint.
+cannot exceed it, and `peak_held_bytes` leaves that state out. Before
+parking or dumping, the worker checks that the host can take the state
+now. If not, the job's CPU threads stop but its state stays on the device,
+and status shows `paused, GPU state on the device` with the shortfall. The
+worker retries every five seconds while the pause lasts. A dump that does
+not fit is skipped, and a planned stop then falls back as for any failed
+checkpoint.
 
 Parked state returns to the device only when it has free VRAM for the
 job's footprint. Until then the job stays stopped, and status shows

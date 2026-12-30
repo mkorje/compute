@@ -213,8 +213,22 @@ pub fn changed(dir: &Path) -> u64 {
 /// The memory a running job holds, without page cache. The kernel lets that
 /// cache grow up to the job's limit and takes it back when others need it.
 pub const HELD: &str = "held_bytes";
-/// The most memory it held, in the same terms.
+/// The most memory it held, in the same terms, but without GPU state that was
+/// in host memory at the time.
 pub const PEAK_HELD: &str = "peak_held_bytes";
+
+/// What the job in DIR with cgroup GROUP holds for itself, or None while its
+/// GPU state is in host memory too. The next reading shows what the job added
+/// meanwhile, since its other threads can run on for part of that time.
+pub fn own(dir: &Path, group: &crate::resources::Budget) -> Option<u64> {
+    let parked = || dir.join(queue::GPU_PARKED).exists();
+    if parked() {
+        return None;
+    }
+    let held = group.held();
+    // It could have begun to move meanwhile.
+    (!parked()).then_some(held)
+}
 /// The CPU time a job used in its busiest stretch, as a percentage of one
 /// CPU. An average over its whole run would hide a busy phase.
 pub const PEAK_CPU: &str = "peak_cpu_percent";
@@ -334,10 +348,11 @@ impl<'a> Usage<'a> {
                     "peak_bytes",
                     number(&g.path, "memory.peak").max(number(self.dir, "peak_bytes")),
                 );
+                put(self.dir, HELD, g.held());
                 // The kernel keeps no peak of this, so a sample can miss one.
-                let held = g.held();
-                put(self.dir, HELD, held);
-                put(self.dir, PEAK_HELD, held.max(number(self.dir, PEAK_HELD)));
+                if let Some(own) = own(self.dir, g) {
+                    put(self.dir, PEAK_HELD, own.max(number(self.dir, PEAK_HELD)));
+                }
                 if self.gpu.is_some_and(|next| !force && ms >= next) {
                     self.gpu = Some(ms + 2000);
                     self.sample_gpu();

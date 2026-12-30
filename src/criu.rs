@@ -536,6 +536,20 @@ pub fn report_wait(job: &Path, why: Option<&str>) {
     };
 }
 
+/// Record whether the GPU state of the job whose state is in DIR is in host
+/// memory, or on its way there or back.
+fn mark_parked(dir: &Path, parked: bool) {
+    let Some(job) = dir.ancestors().nth(3) else {
+        return;
+    };
+    // Without the mark the drain only takes the job for larger than it is.
+    let _ = if parked {
+        queue::publish(job, queue::GPU_PARKED, b"")
+    } else {
+        fs::remove_file(job.join(queue::GPU_PARKED))
+    };
+}
+
 fn read_pids(path: &Path) -> Result<Vec<u32>> {
     match queue::read_job_text(path) {
         Ok(text) => Ok(text
@@ -825,9 +839,11 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
     let suspended = if let Some(pids) = parked {
         pids
     } else {
+        mark_parked(dir, true);
         match job_tree().and_then(|pids| cuda("suspend", &pids, Helper::Warden)) {
             Ok(suspended) => suspended,
             Err(err) => {
+                mark_parked(dir, false);
                 crate::btrfs::remove(&partial)?;
                 return Ok(Saved::No(format!("cannot suspend GPU state: {err}")));
             }
@@ -848,10 +864,11 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
     .and_then(|reply| ran(&reply))
     .and_then(|(status, stderr)| explain(status, &stderr, &partial, "dump"));
     // A failed dump leaves the job running.
-    if (keep_running || dumped.is_err())
-        && let Err(err) = cuda("resume", &suspended, Helper::Warden)
-    {
-        return Err(format!("cannot resume GPU state: {err}").into());
+    if keep_running || dumped.is_err() {
+        if let Err(err) = cuda("resume", &suspended, Helper::Warden) {
+            return Err(format!("cannot resume GPU state: {err}").into());
+        }
+        mark_parked(dir, false);
     }
     if let Err(err) = dumped {
         // Keep the log of the last failed dump for diagnosis.
@@ -942,9 +959,12 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
     let park = || match crate::resources::parking_room(footprint()) {
         Ok(()) => {
             held(None);
-            Some(release_gpu(Helper::Warden, |message| {
-                eprintln!("compute: {message}")
-            }))
+            mark_parked(dir, true);
+            let pids = release_gpu(Helper::Warden, |message| eprintln!("compute: {message}"));
+            if pids.is_empty() {
+                mark_parked(dir, false);
+            }
+            Some(pids)
         }
         Err(why) => {
             // Status reads the file, so publish it before the log says so.
@@ -966,7 +986,9 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
     // A restored job waits stopped for room on the device, or for a GPU
     // pause to end. If the unit stops first, it is saved as it is.
     let mut restoring = None;
-    if !restored.is_empty() {
+    if restored.is_empty() {
+        mark_parked(dir, false);
+    } else {
         signal_job("stop");
         let result = return_gpu(
             &restored,
@@ -979,7 +1001,7 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
         );
         signal_job("continue");
         match result {
-            Ok(true) => {}
+            Ok(true) => mark_parked(dir, false),
             Ok(false) => restoring = Some(restored),
             Err(err) => {
                 signal_job("kill");
@@ -1032,7 +1054,10 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
             signal_job("continue");
             due += started.elapsed();
             match restored {
-                Ok(true) => eprintln!("compute: resumed"),
+                Ok(true) => {
+                    mark_parked(dir, false);
+                    eprintln!("compute: resumed");
+                }
                 // State still on the device is suspended by the dump itself.
                 Ok(false) if stop_requested() => {
                     parked = pids;

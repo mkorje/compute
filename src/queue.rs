@@ -72,6 +72,9 @@ pub const VRAM_BYTES: &str = "vram_bytes";
 pub const GPU_HELD: &str = "gpu_held";
 /// Why a GPU job's parked state waits in host memory to return.
 pub const GPU_WAIT: &str = "gpu_wait";
+/// Marks a CRIU job whose GPU state is in host memory or on its way there or
+/// back, so that the drain does not take it for memory of the job's own.
+pub const GPU_PARKED: &str = "gpu_parked";
 /// Marks a running job chosen to free memory. It reads "suspended" once
 /// the job waits in memory, which frees nothing.
 pub const EVICT: &str = "evict";
@@ -873,10 +876,9 @@ fn contain(root: &Path, dir: &Path, group: &crate::resources::Budget) -> Result<
     let room = (!others.is_empty()).then(|| room(&job, &others, unslowed_memory(), held()));
     group.brake(room)?;
     if room.is_none_or(|room| holding < room / 10 * 9) {
-        // Whatever it parks from the GPU is already counted.
-        let grown = with_headroom(holding)
-            .min(room.unwrap_or(u64::MAX))
-            .saturating_sub(job.kept - ram);
+        // Room to park its GPU state is kept beside this.
+        let most = room.unwrap_or(u64::MAX).saturating_sub(job.kept - ram);
+        let grown = crate::jobs::own(dir, group).map_or(0, |own| with_headroom(own).min(most));
         // Publishing syncs the disk, so follow in steps.
         if grown >= ram.saturating_add(16 << 20) {
             publish(dir, KEPT, grown.to_string().as_bytes())?;
@@ -1638,6 +1640,11 @@ fn prepare(
         }
         if !dir.join("started_at").exists() {
             publish(dir, "started_at", timestamp().as_bytes())?;
+        }
+        // CRIU restores GPU state into host memory, and the job's supervisor
+        // then says when it is back on the device.
+        if criu && request.gpu && state.exists() {
+            publish(dir, GPU_PARKED, b"")?;
         }
         publish(dir, "started", b"")?;
         crate::rollback::heed(dir)?;

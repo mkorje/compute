@@ -342,6 +342,11 @@ All client jobs go through one scheduler.
 - The warden records the job's clocks before each dump, and the keeper
   starts a restore's warden in a time namespace that continues them. That
   takes CAP_SYS_ADMIN and CAP_SYS_TIME, which wardens drop.
+- A CRIU job's supervisor marks it as gpu_parked before its VRAM moves into
+  host memory and until it is back, since room for that is kept apart. The
+  drain goes on measuring meanwhile, and would otherwise take it for the
+  job's own memory. For a plain job the drain itself parks, and measures
+  nothing meanwhile.
 - `compute pause --gpu` parks CUDA state for CRIU and plain jobs. The CRIU
   supervisor serializes this with periodic and shutdown dumps. Keep the
   pause marker independent of the monitor in src/pressure.rs.

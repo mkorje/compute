@@ -551,6 +551,10 @@ including when both roles share a filesystem.
 - [x] Keep a job's state on the device when parking cannot fit, stop its
   CPU threads and report that it still holds VRAM. Retry while paused.
   The GPU VM test covers CRIU and plain jobs with a simulated footprint.
+- [ ] Keep the list of parked processes when a CRIU job is asked to stop while
+  its GPU state is parked and the disk has no room for the dump. The
+  supervisor drops it, so the job runs on without its GPU state and stays
+  marked as `gpu_parked`.
 - [ ] Measure CRIU's and the driver's temporary allocations during a dump
   on real hardware, and test a foreground allocation arriving mid-dump.
 - [ ] Free VRAM for the foreground when parking cannot fit, for example by

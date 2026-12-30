@@ -155,7 +155,7 @@ JSON also has:
 | `exit_code`, `signal` | The command's exit status and any signal that ended it, or null |
 | `oom` | `{"scope":"limit","limit_bytes":N}` or `{"scope":"host"}` after an out-of-memory kill, or null |
 | `memory_bytes`, `peak_bytes` | The job's memory now and at its peak, including the page cache of its files, which can fill its limit |
-| `held_bytes`, `peak_held_bytes` | The same without page cache, for [choosing `--memory`](resources.md#requests), or null if not measured |
+| `held_bytes`, `peak_held_bytes` | The same without page cache, for [choosing `--memory`](resources.md#requests), or null if not measured. The peak leaves out [GPU state in host memory](resources.md#gpus) |
 | `peak_cpu_percent` | The CPU use of the job's busiest ten seconds, or of a shorter job's whole run, for [choosing `--cpus`](resources.md#requests), or null if not measured. 100 is one CPU |
 | `cpu_starved_ms` | How long other work kept the job from CPU time that it wanted, so that `peak_cpu_percent` may be too low, or null |
 | `expected_cpus`, `expected_bytes` | The size that compute gave a job [without requests](resources.md#jobs-without-requests), or null |
