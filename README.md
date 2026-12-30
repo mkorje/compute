@@ -37,7 +37,8 @@ compute fetch "$id" ../results
 - **Sandboxed.** Each job sees a read-only system, no network and no other
   users' processes. Landlock confines its writes to its own directory.
 - **Notifications.** Submit with `--notify` to hear on your desktop when a
-  job ends, or run any command of your own for each event.
+  job ends or cannot save a checkpoint, or run any command of your own for
+  each event.
 - **Ordinary tools.** It is a small Rust CLI over SSH, rsync, systemd and
   Nix. Run `compute status` from anywhere you can SSH to the scheduler.
 

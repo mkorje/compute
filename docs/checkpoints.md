@@ -70,6 +70,27 @@ differs, such as a kernel updated since, or CPU features the job may have
 used that this CPU lacks. Such a restore may still work, so compute tries
 it.
 
+## When a checkpoint fails
+
+A job runs on if a checkpoint cannot be saved, for example because the disk
+is too full, but a crash would then cost it more. The worker tries again at
+the next interval. The job's log says each time what went wrong, and the
+scheduler records a `checkpoint-error`
+[event](jobs.md#events-and-notifications), which shows a notification for a
+job submitted with `--notify`. It also does so when a restore has to fall
+back to an older checkpoint, or when a planned stop could not save the job.
+
+Errors that follow each other make one event, however often they repeat, and
+so do checkpoints that fail only now and then. The job gets another event
+for an error after checkpoints have worked for six hours, or once they have
+failed for three hours in a row after one that worked. A job that ends, for
+example since none of its checkpoints can be restored, has the event of a
+finished job instead.
+
+The scheduler asks about this whenever it polls a job. A worker from before
+these events ignores that and reports nothing more, so upgrade workers to
+hear of their jobs' errors.
+
 ## Going back to an older checkpoint
 
 ```sh
@@ -116,7 +137,8 @@ with reflinks, and applies to DMTCP and CRIU jobs alike.
 
 Only the job's working directory rolls back. Its log, files elsewhere and
 network side effects can still reflect later progress. If a snapshot
-fails, the log records it and the previous pair remains.
+fails, the previous pair remains, and the job has a [checkpoint
+error](#when-a-checkpoint-fails).
 
 ## GPU jobs and CRIU
 

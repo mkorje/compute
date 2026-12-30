@@ -325,36 +325,43 @@ fn collect(
     verb: &str,
     contact: &mut Contact,
 ) -> Result<()> {
-    let response = ssh(host).args([verb, id, key]).output()?;
+    let response = ssh(host).args([verb, id, key, faults::ASK]).output()?;
     // SSH's own failures.
     contact.answered(host, response.status.code() != Some(255));
     if !response.status.success() {
         return Err("worker unavailable or receipt missing, keeping assignment".into());
     }
-    if let Some(state) = response.stdout.strip_prefix(b"pending ") {
+    let (reply, fault) = faults::split(&response.stdout);
+    if let Some(state) = reply.strip_prefix(b"pending ") {
         publish(dir, "progress", state.trim_ascii())?;
+        // The job runs on whether or not anyone hears.
+        if let Some(fault) = fault
+            && let Err(e) = events::checkpoint_error(&queue::root(), id, &fault)
+        {
+            eprintln!("{id}: cannot record its checkpoint error: {e}");
+        }
         // Only a started job reports itself running.
         if state.starts_with(b"running") {
             release_input(dir)?;
         }
         return Ok(());
     }
-    if let Some(priority) = response.stdout.strip_prefix(b"withdrawn ") {
+    if let Some(priority) = reply.strip_prefix(b"withdrawn ") {
         return hand_back(dir, id, host, key, priority.trim_ascii(), None);
     }
-    if response.stdout == b"absent\n" {
+    if reply == b"absent\n" {
         // The worker discarded the interrupted delivery, so it cannot start.
         let error = "the delivery did not reach the worker's queue";
         record_failure(dir, host, key, error)?;
         eprintln!("{id}: {host} discarded an interrupted delivery");
         return forget_assignment(dir, id, host);
     }
-    if let Some(reply) = response.stdout.strip_prefix(b"unstartable ") {
+    if let Some(reply) = reply.strip_prefix(b"unstartable ") {
         let reply = String::from_utf8_lossy(reply.trim_ascii());
         let (priority, error) = reply.split_once(' ').unwrap_or((&reply, ""));
         return hand_back(dir, id, host, key, priority.as_bytes(), Some(error));
     }
-    if response.stdout != b"done\n" {
+    if reply != b"done\n" {
         return Err("unexpected worker response".into());
     }
     release_input(dir)?;

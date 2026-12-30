@@ -136,14 +136,14 @@ was cancelled and 1 if its worker failed.",
     Page {
         name: "events",
         group: Group::Jobs,
-        summary: "Show or act on finished jobs and lost workers",
+        summary: "Show or act on finished jobs, errors and lost workers",
         usage: "\
 compute events [--follow] [--json] [--since DURATION|CURSOR]
        compute events --exec COMMAND [ARG...]",
         details: "\
 List what happened over the last 30 days: jobs and arrays that finished,
-and workers that held jobs while out of reach for five minutes, and their
-return.
+checkpoint errors of jobs that run on, and workers that held jobs while out
+of reach for five minutes, and their return.
 
   --follow          Go on with new events until interrupted
   --json            Print one record per event for scripts
@@ -151,12 +151,13 @@ return.
   --since CURSOR    Leave out the event with this cursor and those before it
 
 --exec runs COMMAND on this host for each new event, for ever, as a service
-would. COMPUTE_EVENT holds its kind: finished, array-finished, worker-lost
-or worker-back. COMPUTE_EVENT_TITLE and COMPUTE_EVENT_TEXT describe it, and
-COMPUTE_EVENT_NOTIFY is 1 for jobs submitted with --notify. Its JSON record
-is on standard input. Events that happen while this host is asleep or
-offline follow once it is back. If COMMAND fails, compute exits, and the
-next run starts with that event again.",
+would. COMPUTE_EVENT holds its kind: finished, array-finished,
+checkpoint-error, worker-lost or worker-back. COMPUTE_EVENT_TITLE and
+COMPUTE_EVENT_TEXT describe it, and COMPUTE_EVENT_NOTIFY is 1 for jobs
+submitted with --notify. Its JSON record is on standard input. Events that
+happen while this host is asleep or offline follow once it is back. If
+COMMAND fails, compute exits, and the next run starts with that event
+again.",
     },
     Page {
         name: "fetch",

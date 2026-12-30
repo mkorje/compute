@@ -176,9 +176,11 @@ compute events --since 2h
 compute events --exec ./tell-me
 ```
 
-The scheduler records an event when a job or array finishes. It also
-records when a worker that holds unfinished jobs has been out of reach for
-five minutes, and when that worker is back. Events last 30 days, even if
+The scheduler records an event when a job or array finishes, and when a job
+that runs on has a [checkpoint
+error](checkpoints.md#when-a-checkpoint-fails). It also records when a
+worker that holds unfinished jobs has been out of reach for five minutes,
+and when that worker is back. Events last 30 days, even if
 their jobs are cleaned. `compute events` lists them, `--follow` goes on
 with new ones and `--json` prints one record per line.
 
@@ -194,20 +196,23 @@ COMMAND gets the event's JSON record on standard input and these variables:
 
 | Variable | Value |
 |---|---|
-| `COMPUTE_EVENT` | `finished`, `array-finished`, `worker-lost` or `worker-back` |
+| `COMPUTE_EVENT` | `finished`, `array-finished`, `checkpoint-error`, `worker-lost` or `worker-back` |
 | `COMPUTE_EVENT_TITLE`, `COMPUTE_EVENT_TEXT` | A line to show, such as `render failed`, and its details |
 | `COMPUTE_EVENT_NOTIFY` | 1 if someone asked to be told with `--notify`, otherwise 0 |
 | `COMPUTE_EVENT_TIME`, `COMPUTE_EVENT_CURSOR` | When it was recorded, in Unix seconds, and its position for `--since` |
-| `COMPUTE_EVENT_JOB`, `COMPUTE_EVENT_ARRAY` | The ID of the finished job or array |
+| `COMPUTE_EVENT_JOB`, `COMPUTE_EVENT_ARRAY` | The ID of the job or the finished array |
 | `COMPUTE_EVENT_NAME`, `COMPUTE_EVENT_HOST` | The job's name, if it has one, and the worker |
 | `COMPUTE_EVENT_STATE`, `COMPUTE_EVENT_RESULT` | The job's final `state` and result, such as `failed (exit status: 3)` |
+| `COMPUTE_EVENT_ERROR` | What went wrong with a checkpoint |
 
 Those that do not apply are unset or empty. The JSON record has the event's `job`,
-as `compute inspect` reports it, or its `array` or `worker`.
+as `compute inspect` reports it, or its `array` or `worker`, and the `error`
+of a checkpoint.
 
 `--notify` marks the events of a job that someone wants to hear about, so
 that a queue of small jobs stays quiet. An array is marked once, when its
-last element finishes, and a job that was cancelled is not marked. Events
+last element finishes, and a job that was cancelled is not marked. Of the
+checkpoint errors of an array's elements, only the first is marked. Events
 of a worker are marked while it holds such a job. The Home Manager module
 can show marked events as [desktop
 notifications](setup.md#desktop-notifications).

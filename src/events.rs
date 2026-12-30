@@ -7,6 +7,7 @@
 //! `compute events --exec` runs a command for each, on the client. What
 //! that does, such as showing a desktop notification, is not compute's
 //! concern.
+use crate::faults::Fault;
 use crate::jobs::{self, quote, read};
 use crate::queue::{self, Submission, publish};
 use std::collections::BTreeMap;
@@ -23,6 +24,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const EVENTS: &str = "events";
 /// Marks a finished job whose event is recorded.
 const ANNOUNCED: &str = "announced";
+/// Names the last run of an unfinished job's checkpoint errors that has an
+/// event.
+const FAULTED: &str = "announced_fault";
 /// Holds a file for each worker that did not answer when last asked about a
 /// job it holds. The file says so once an event has.
 const UNREACHABLE: &str = "unreachable";
@@ -217,6 +221,45 @@ pub fn finished(root: &Path, id: &str) -> Result<()> {
         array(root, id, &job)?;
     }
     Ok(publish(&dir, ANNOUNCED, b"")?)
+}
+
+/// Record that a checkpoint of unfinished job ID under ROOT failed, once for
+/// each run of faults. What fails a checkpoint of one element of an array
+/// often fails those of the others, so only the first asks for a
+/// notification.
+pub fn checkpoint_error(root: &Path, id: &str, fault: &Fault) -> Result<()> {
+    let dir = root.join(id);
+    let run = fault.since.to_string();
+    if read(&dir, FAULTED) == run {
+        return Ok(());
+    }
+    let job = submission(&dir)?;
+    let told = !job.meta.group.is_empty()
+        && elements(&job)?.any(|id| root.join(id).join(FAULTED).exists());
+    let host = jobs::host(&dir);
+    let mut text = vec![fault.why.clone()];
+    if !host.is_empty() {
+        text.push(format!("on {host}"));
+    }
+    text.push(id.to_owned());
+    Event {
+        kind: "checkpoint-error",
+        notify: job.meta.notify && !told,
+        title: format!("{} had a checkpoint error", title(&job)),
+        text: text.join(", "),
+        fields: vec![
+            ("job", id.to_owned()),
+            ("name", job.meta.name.clone()),
+            ("host", host),
+            ("error", fault.why.clone()),
+        ],
+        details: vec![
+            ("error", quote(&fault.why)),
+            ("job", jobs::record(&dir, id)?),
+        ],
+    }
+    .record(root)?;
+    Ok(publish(&dir, FAULTED, run.as_bytes())?)
 }
 
 /// Record that the array of JOB has finished, unless an element other than
@@ -814,6 +857,62 @@ mod tests {
         assert_eq!(field(&events[4], "title"), title);
         let text = "1 completed, 1 failed, 1 cancelled, 1 already removed";
         assert_eq!(field(&events[4], "text"), format!("{text}, {}", id(1)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_run_of_checkpoint_errors_is_announced_once() {
+        let root = scratch("faulted");
+        let flags = ["--notify", "--name", "sim"];
+        for n in [1, 2] {
+            // Nobody asked to hear about the second.
+            job(&root, n, "", &flags[usize::from(n == 2)..], 0);
+            let dir = root.join(id(n));
+            fs::remove_file(dir.join("result")).unwrap();
+            fs::write(dir.join("assigned"), "server key").unwrap();
+        }
+        let error = |n, since, why: &str| {
+            let why = why.to_owned();
+            checkpoint_error(&root, &id(n), &Fault { since, why }).unwrap();
+        };
+        error(1, 5, "no space");
+        // A run goes on, whatever fails next.
+        error(1, 5, "no memory");
+        error(2, 5, "no space");
+        assert_eq!(titles(&root).len(), 2);
+        let event = events(&root)[0].clone();
+        assert_eq!(field(&event, "event"), "checkpoint-error");
+        assert_eq!(field(&event, "title"), "sim had a checkpoint error");
+        let text = format!("no space, on server, {}", id(1));
+        assert_eq!(field(&event, "text"), text);
+        assert_eq!(field(&event, "error"), "no space");
+        let json = field(&event, "json");
+        assert!(
+            json.contains(r#","error":"no space","job":{"id":"q-"#),
+            "{json}"
+        );
+        error(1, 9, "no space");
+        let notified: Vec<_> = titles(&root).iter().map(|(_, notify)| *notify).collect();
+        assert_eq!(notified, [true, false, true]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_array_asks_for_one_notification_of_checkpoint_errors() {
+        let root = scratch("faulted-array");
+        for n in 1..=3 {
+            job(&root, n, "", &["--notify", "--name", "sweep"], 3);
+        }
+        let why = "no space".to_owned();
+        let fault = Fault { since: 5, why };
+        for n in [2, 1, 3] {
+            checkpoint_error(&root, &id(n), &fault).unwrap();
+        }
+        let told = |n, notify| (format!("sweep[{n}] had a checkpoint error"), notify);
+        assert_eq!(
+            titles(&root),
+            [told(2, true), told(1, false), told(3, false)]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

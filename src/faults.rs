@@ -33,6 +33,13 @@ const LONGEST: usize = 240;
 /// from before faults ignores it, and a scheduler from before does not ask.
 pub const ASK: &str = "faults";
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fault {
+    /// When its run began, which tells one run from the next.
+    pub since: u64,
+    pub why: String,
+}
+
 /// WHY on one line and not too long. Part of it can come from the job.
 fn brief(why: &str) -> String {
     let line = why.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -156,6 +163,24 @@ pub fn report(dir: &Path) -> Option<String> {
     Some(format!("fault {} {}", record.since, record.why))
 }
 
+/// Part a worker's REPLY from the fault on its last line, if there is one.
+pub fn split(reply: &[u8]) -> (&[u8], Option<Fault>) {
+    let line = reply.trim_ascii_end();
+    let start = line.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
+    let fault = || {
+        let line = std::str::from_utf8(&line[start..]).ok()?;
+        let (since, why) = line.strip_prefix("fault ")?.split_once(' ')?;
+        Some(Fault {
+            since: since.parse().ok()?,
+            why: brief(why),
+        })
+    };
+    match fault() {
+        Some(fault) => (&reply[..start], Some(fault)),
+        None => (reply, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +278,24 @@ mod tests {
         assert!(runtime.join(FAULT).symlink_metadata().is_err());
         fs::remove_dir_all(runtime).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_last_line_of_a_reply_can_be_a_fault() {
+        let reply = b"pending running: 3 of 9\nfault 12 no space left\n";
+        let (rest, fault) = split(reply);
+        assert_eq!(rest, b"pending running: 3 of 9\n");
+        let why = "no space left".to_owned();
+        assert_eq!(fault, Some(Fault { since: 12, why }));
+        // As from a worker that knows of no faults, or a job that has none.
+        for reply in [
+            &b"done\n"[..],
+            b"absent\n",
+            b"pending running: fault 12 x\n",
+            b"pending queued\nfault x y\n",
+            b"",
+        ] {
+            assert_eq!(split(reply), (reply, None));
+        }
     }
 }

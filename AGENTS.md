@@ -122,7 +122,9 @@ All client jobs go through one scheduler.
   job's records once confined, and ExecStop must not follow the links that a
   job can plant, so both leave it in the unit's runtime directory. A busy
   DMTCP is no error. Errors that follow each other form a run that keeps the
-  time of its first.
+  time of its first, and the scheduler announces each run once. Checkpoints
+  that fail now and then must not flood anyone, nor hide it when they later
+  fail for good.
 - The scheduler asks for them with one more argument to queue-poll, which
   workers have always ignored if they do not know it. An answer without that
   argument must stay as it was, since an older scheduler takes all of it for

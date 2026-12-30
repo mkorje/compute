@@ -135,16 +135,16 @@ programs.compute.notifications = {
 };
 ```
 
-This shows a notification when a job submitted with `--notify` ends, and
-when a worker that holds one is lost or back. A user service runs
+This shows a notification when a job submitted with `--notify` ends or has
+a checkpoint error, and when a worker that holds one is lost or back. A user service runs
 `compute events --exec` during the graphical session, with a script around
 `notify-send`. Any daemon for the desktop notification specification, such
 as mako or dunst, shows the result. Failures have critical urgency, which
 most daemons keep on screen until dismissed. What happened while you were
 logged out or asleep follows once you are back.
 
-The icons are `dialog-information`, `dialog-warning` for a lost worker and
-`dialog-error`, which icon themes provide under these names. mako shows
+The icons are `dialog-information`, `dialog-warning` for a lost worker or a
+checkpoint error, and `dialog-error`, which icon themes provide under these names. mako shows
 them only if its `icon-path` names a theme's directory.
 
 `notifications.scheduler` is the SSH alias to use, by default the client's
