@@ -556,10 +556,15 @@ including when both roles share a filesystem.
 - [x] Keep a job's state on the device when parking cannot fit, stop its
   CPU threads and report that it still holds VRAM. Retry while paused.
   The GPU VM test covers CRIU and plain jobs with a simulated footprint.
-- [ ] Keep the list of parked processes when a CRIU job is asked to stop while
-  its GPU state is parked and the disk has no room for the dump. The
-  supervisor drops it, so the job runs on without its GPU state and stays
-  marked as `gpu_parked`.
+- [ ] Report a process that `compute-cuda` leaves parked. If it cannot
+  suspend one of a job's processes, it resumes the others, and says nothing
+  of one that fails to resume, such as when its VRAM was taken meanwhile.
+- [ ] Tell a device with less free VRAM than the reserve from one that says
+  nothing. `resources::gpu` answers neither, so parked state then does not
+  wait for room, and only the driver can refuse it.
+- [ ] Withdraw a stop that took too long. A CRIU job's supervisor completes
+  the dump even after whoever asked gave up, and so ends a job that its
+  drain believes to run. The job goes on only after the next pause or stop.
 - [ ] Measure CRIU's and the driver's temporary allocations during a dump
   on real hardware, and test a foreground allocation arriving mid-dump.
 - [ ] Free VRAM for the foreground when parking cannot fit, for example by

@@ -259,6 +259,10 @@ job's CPU threads stop but its state stays on the device, and status shows
 every five seconds while the pause lasts. A dump that does not fit is
 skipped, and a planned stop then falls back as for any failed checkpoint.
 
+If a stop finds the job's state already parked but cannot save it, for
+example on a full disk, the state stays parked while the job is paused, and
+returns as below once the pause ends.
+
 Parked state returns to the device only when it has free VRAM for the
 job's footprint. Until then the job stays stopped, and status shows
 `GPU state in host memory` with the reason. If the driver runs out of

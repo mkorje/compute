@@ -682,9 +682,15 @@ impl Pause {
     /// reading that misses it would make a GPU pause look like a full one,
     /// which checkpoints and stops the job.
     fn read(root: &Path, dir: &Path) -> Option<Self> {
+        Self::under(dir, manual_pause(root).as_deref())
+    }
+
+    /// The same under the queue-wide MANUAL pause, for a process that cannot
+    /// read the queue.
+    fn under(dir: &Path, manual: Option<&[u8]>) -> Option<Self> {
         Self::decide(
             dir.join("paused").exists() || outgrown(dir),
-            manual_pause(root).as_deref(),
+            manual,
             automatic_pause().as_deref(),
             || dir.join(EVICT).exists(),
         )
@@ -710,6 +716,13 @@ impl Pause {
             evicting,
         })
     }
+}
+
+/// Why the job in DIR should not take the GPU now, under the MANUAL pause that
+/// its drain mirrors.
+pub fn hold(dir: &Path, manual: Option<Vec<u8>>) -> Option<String> {
+    Pause::under(dir, manual.as_deref())
+        .map(|pause| if pause.gpu { "GPU paused" } else { "paused" }.to_owned())
 }
 
 /// A running job that the worker could pause to free memory.
@@ -1879,9 +1892,15 @@ fn watch(
             && !crate::shutdown::stopping()
             // CRIU must serialize the GPU transition with its own periodic dumps.
             && !(criu && pause.gpu)
-            && let Some(outcome) = pause_running(root, dir, child, checkpointed, pause, usage)?
         {
-            return Ok(outcome);
+            // If the job cannot be saved, its supervisor must know of the
+            // pause, or it would return parked state to the GPU.
+            if criu {
+                mirror_pause(root, &mut mirrored)?;
+            }
+            if let Some(outcome) = pause_running(root, dir, child, checkpointed, pause, usage)? {
+                return Ok(outcome);
+            }
         }
         std::thread::sleep(Duration::from_millis(200));
     }

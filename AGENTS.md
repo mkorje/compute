@@ -370,6 +370,11 @@ All client jobs go through one scheduler.
   drain goes on measuring meanwhile, and would otherwise take it for the
   job's own memory. For a plain job the drain itself parks, and measures
   nothing meanwhile.
+- The supervisor lists the processes whose state is in host memory until it
+  is back on the device. A stop that fails must leave them on that list, or
+  nothing would ever return their state. Whoever asked for the stop may want
+  the GPU, and others may use it, so the state returns only once no pause
+  holds the job and the device has room.
 - `compute pause --gpu` parks CUDA state for CRIU and plain jobs. The CRIU
   supervisor serializes this with periodic and shutdown dumps. Keep the
   pause marker independent of the monitor in src/pressure.rs.

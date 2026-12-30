@@ -220,10 +220,23 @@ pkgs.testers.runNixOSTest {
           worker.succeed("rm /run/parked")
           wait(f"test $(cat {job}/held_bytes) -lt {100 * mib}")
           worker.succeed(f"test $(cat {job}/peak_held_bytes) -lt {100 * mib}", f"test -e {job}/gpu_parked")
+
+      with subtest("a stop that the disk has no room for leaves parked state parked until the pause ends"):
           before = progress()
+          # Leave less than the job's 256 MiB image beyond the reserve.
+          size, avail = map(int, worker.succeed(f"df -B1 --output=size,avail {root} | tail -n 1").split())
+          filler = avail - max(size // 20, 64 * mib) - 100 * mib
+          worker.succeed(f"fallocate -l {filler} /var/lib/filler")
+          user("pause")
+          wait(f"grep -q 'cannot checkpoint for pause (insufficient disk space' {job}/log")
+          worker.succeed("sleep 2", f"test $(cat {job}/home/parked-pid) = {pid}", f"test -e {job}/gpu_parked")
+          t.assertEqual(before, progress())
+          worker.succeed("rm /var/lib/filler")
           user("resume")
           wait(f"grep -qx {before[-1]+5} {job}/log")
-          worker.succeed(f"rm {apps}", f"test ! -e {job}/gpu_parked")
+          wait(f"test ! -e {job}/gpu_parked")
+          worker.succeed(f"test ! -e {job}/home/parked-pid", f"rm {apps}")
+          worker.fail(f"test -e {task}/current")
           worker.succeed(f"grep -qx {65536 * mib} {job}/peak_vram_bytes")
     ''}
 

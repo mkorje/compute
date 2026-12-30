@@ -501,10 +501,17 @@ pub fn return_gpu(
         }
         let short = || (!pids.is_empty()).then(|| vram_short(footprint)).flatten();
         let why = match held.clone().or_else(short) {
-            Some(why) => why,
+            Some(why) => {
+                // A pause that ends continues every process below the drain,
+                // also those that were stopped to wait here.
+                run(false);
+                why
+            }
             None if pids.is_empty() => {
-                run(true);
+                // The job's supervisor may have a reason of its own to report
+                // once it goes on.
                 report(None);
+                run(true);
                 return Ok(true);
             }
             None => {
@@ -832,9 +839,12 @@ enum Saved {
     No(String),
 }
 
-/// Write a new image generation and point `current` at it. An error means
-/// the job cannot continue, because its GPU state could not be resumed.
-fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Result<Saved> {
+/// Write a new image generation and point `current` at it. PARKED lists the
+/// processes whose GPU state is in host memory. If it names any, a foreground
+/// app may still own the GPU, so dump them as they are, and leave them parked
+/// if that fails. State that only this dump moved returns at once. An error
+/// means that the job cannot continue, because that failed.
+fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<Saved> {
     let images = dir.join("images");
     fs::create_dir_all(&images)?;
     let number = generations(&images)?.into_iter().max().map_or(0, |n| n + 1);
@@ -843,21 +853,19 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
         crate::btrfs::remove(&partial)?;
     }
     fs::create_dir(&partial)?;
-    // If a foreground app still owns the GPU on shutdown, dump the
-    // already parked contexts without trying to allocate VRAM again.
-    let suspended = if let Some(pids) = parked {
-        pids
-    } else {
+    let borrowed = parked.is_empty();
+    if borrowed {
         mark_parked(dir, true);
         match job_tree().and_then(|pids| cuda("suspend", &pids, Helper::Warden)) {
-            Ok(suspended) => suspended,
+            Ok(suspended) => *parked = suspended,
             Err(err) => {
                 mark_parked(dir, false);
                 crate::btrfs::remove(&partial)?;
                 return Ok(Saved::No(format!("cannot suspend GPU state: {err}")));
             }
         }
-    };
+    }
+    let suspended = parked.clone();
     let paired = dir.join("paired").exists();
     let flag = |on: bool| if on { &b"1"[..] } else { &b"0"[..] };
     // The warden dumps only the job it started or restored.
@@ -873,10 +881,11 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: Option<Vec<u32>>) -> Resul
     .and_then(|reply| ran(&reply))
     .and_then(|(status, stderr)| explain(status, &stderr, &partial, "dump"));
     // A failed dump leaves the job running.
-    if keep_running || dumped.is_err() {
-        if let Err(err) = cuda("resume", &suspended, Helper::Warden) {
+    if borrowed && (keep_running || dumped.is_err()) {
+        if let Err(err) = cuda("resume", parked, Helper::Warden) {
             return Err(format!("cannot resume GPU state: {err}").into());
         }
+        parked.clear();
         mark_parked(dir, false);
     }
     if let Err(err) = dumped {
@@ -938,10 +947,11 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
     let mut due = Instant::now() + interval;
     let mut refused = false;
     // The drain mirrors the queue-wide pause, since the queue is out of reach.
-    let gpu_pause = || {
-        let mirror = runtime.map(|runtime| runtime.join(queue::MIRRORED_PAUSE));
-        queue::gpu_paused(mirror.and_then(|path| queue::read_job_file(&path).ok()))
+    let mirror = || {
+        let path = runtime?.join(queue::MIRRORED_PAUSE);
+        queue::read_job_file(&path).ok()
     };
+    let gpu_pause = || queue::gpu_paused(mirror());
     let stop_requested = || {
         runtime.is_some_and(|runtime| {
             runtime.join("stopping").exists() || runtime.join("stop").exists()
@@ -965,6 +975,11 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
             None => fs::remove_file(job.join(queue::GPU_HELD)),
         };
     };
+    // Why the job's GPU state should stay off the device. After a stop that
+    // was refused, that can be a full pause, which suspends the job as it is.
+    let hold = || queue::hold(job.as_deref()?, mirror());
+    // Returns None while the host has no room for the state, and an empty list
+    // if nothing left the device.
     let park = || match crate::resources::parking_room(footprint()) {
         Ok(()) => {
             held(None);
@@ -992,34 +1007,12 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
             report_wait(job, why);
         }
     };
-    // A restored job waits stopped for room on the device, or for a GPU
-    // pause to end. If the unit stops first, it is saved as it is.
-    let mut restoring = None;
-    if restored.is_empty() {
+    // The processes whose GPU state is in host memory. It stays there through
+    // a stop that fails, and returns once nothing holds the job any more.
+    let mut parked = restored;
+    let mut restoring = !parked.is_empty();
+    if !restoring {
         mark_parked(dir, false);
-    } else {
-        signal_job("stop");
-        let result = return_gpu(
-            &restored,
-            Helper::Warden,
-            footprint(),
-            run_or_stop,
-            || gpu_pause().then(|| "GPU paused".to_owned()),
-            stop_requested,
-            report,
-        );
-        signal_job("continue");
-        match result {
-            Ok(true) => mark_parked(dir, false),
-            Ok(false) => restoring = Some(restored),
-            Err(err) => {
-                signal_job("kill");
-                shutdown::unregister();
-                return Err(err);
-            }
-        }
-    }
-    if restoring.is_none() {
         crate::snapshot::restored(dir);
     }
     loop {
@@ -1027,86 +1020,107 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
             shutdown::unregister();
             return Ok(status);
         }
-        // ExecStop marks the unit as stopping. Pausing asks with "stop".
-        let mut parked = restoring.take();
-        if !stop_requested() && gpu_pause() {
-            let mut pids = park();
-            signal_job("stop");
-            eprintln!("compute: suspended in memory");
+        // ExecStop marks the unit as stopping. Pausing asks with "stop". A job
+        // with parked state is then saved as it is.
+        if !stop_requested() && (!parked.is_empty() || gpu_pause()) {
+            refused = false;
             let started = Instant::now();
+            let mut short = false;
+            if parked.is_empty() {
+                let pids = park();
+                short = pids.is_none();
+                parked = pids.unwrap_or_default();
+                signal_job("stop");
+                eprintln!("compute: suspended in memory");
+            } else {
+                signal_job("stop");
+            }
             let mut retry = Instant::now() + Duration::from_secs(5);
             while gpu_pause() && !stop_requested() {
                 std::thread::sleep(Duration::from_millis(200));
-                if pids.is_none() && Instant::now() >= retry {
+                if short && Instant::now() >= retry {
                     retry = Instant::now() + Duration::from_secs(5);
                     // The driver needs the job's threads to answer.
                     signal_job("continue");
-                    pids = park();
+                    let pids = park();
+                    short = pids.is_none();
+                    parked = pids.unwrap_or_default();
                     signal_job("stop");
                 }
             }
             held(None);
             // Parked state waits stopped in host memory until the device
             // has room, unless the unit stops first.
-            let restored = match &pids {
-                Some(parked) if !stop_requested() => return_gpu(
-                    parked,
+            if !parked.is_empty() {
+                match return_gpu(
+                    &parked,
                     Helper::Warden,
                     footprint(),
                     run_or_stop,
-                    || gpu_pause().then(|| "GPU paused".to_owned()),
+                    hold,
                     stop_requested,
                     report,
-                ),
-                _ => Ok(false),
-            };
-            signal_job("continue");
+                ) {
+                    Ok(true) => {
+                        parked.clear();
+                        mark_parked(dir, false);
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        signal_job("kill");
+                        shutdown::unregister();
+                        return Err(err);
+                    }
+                }
+            }
             due += started.elapsed();
-            match restored {
-                Ok(true) => {
-                    mark_parked(dir, false);
+            if parked.is_empty() {
+                signal_job("continue");
+                if restoring {
+                    restoring = false;
+                    crate::snapshot::restored(dir);
+                } else if !stop_requested() {
                     eprintln!("compute: resumed");
-                }
-                // State still on the device is suspended by the dump itself.
-                Ok(false) if stop_requested() => {
-                    parked = pids;
-                    refused = false;
-                }
-                Ok(false) => eprintln!("compute: resumed"),
-                Err(err) => {
-                    signal_job("kill");
-                    shutdown::unregister();
-                    return Err(err);
                 }
             }
         }
-        let requested = parked.is_some() || stop_requested();
+        let requested = stop_requested();
         refused &= requested;
-        let manual = dir
-            .ancestors()
-            .nth(3)
-            .is_some_and(|job| fs::remove_file(job.join("checkpoint")).is_ok());
-        if manual || (requested && !refused) || Instant::now() >= due {
-            let stop = requested && !refused;
+        let stop = requested && !refused;
+        let running = parked.is_empty();
+        let manual = running
+            && job
+                .as_ref()
+                .is_some_and(|job| fs::remove_file(job.join("checkpoint")).is_ok());
+        if stop || manual || (running && Instant::now() >= due) {
+            // Whoever asked for a stop reports it once they see this.
+            let refuse = |refused: &mut bool, err: &str| {
+                crate::faults::leave(err);
+                if stop {
+                    *refused = true;
+                    mark(runtime, "stop-failed", err);
+                }
+            };
             let room = crate::storage::checkpoint(dir)
                 .map_err(|err| err.to_string())
-                .and_then(|()| match parked {
-                    Some(_) => Ok(()),
-                    None => crate::resources::parking_room(footprint())
-                        .map_err(|why| format!("GPU state {why}")),
+                .and_then(|()| {
+                    if !running {
+                        return Ok(());
+                    }
+                    crate::resources::parking_room(footprint())
+                        .map_err(|why| format!("GPU state {why}"))
                 });
             if let Err(err) = room {
                 eprintln!("compute: skipping checkpoint: {err}");
-                // Whoever asked for a stop leaves another once it sees this.
-                crate::faults::leave(&err);
-                if stop {
-                    refused = true;
-                    mark(runtime, "stop-failed", &err.to_string());
-                }
+                refuse(&mut refused, &err);
                 due = Instant::now() + interval;
                 continue;
             }
-            match checkpoint(dir, !stop, parked) {
+            // CRIU saves stopped processes as stopped.
+            if !running {
+                signal_job("continue");
+            }
+            match checkpoint(dir, !stop, &mut parked) {
                 Ok(Saved::Yes) if stop => {
                     mark(runtime, "stopped", "");
                     // CRIU killed the job. Whoever asked now stops this process.
@@ -1121,11 +1135,7 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
                 }
                 Ok(Saved::No(err)) => {
                     eprintln!("compute: checkpoint failed: {err}");
-                    crate::faults::leave(&err);
-                    if stop {
-                        refused = true;
-                        mark(runtime, "stop-failed", &err);
-                    }
+                    refuse(&mut refused, &err);
                 }
                 Err(err) => {
                     signal_job("kill");
@@ -1134,6 +1144,7 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
                 }
             }
             due = Instant::now() + interval;
+            continue;
         }
         std::thread::sleep(Duration::from_millis(200));
     }

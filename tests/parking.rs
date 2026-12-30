@@ -106,6 +106,11 @@ impl Job {
         Self::supervise(name, false, 8192)
     }
 
+    /// Restore one from an image while the device has FREE MiB of VRAM.
+    fn restore(name: &str, free: u64) -> Self {
+        Self::supervise(name, true, free)
+    }
+
     fn supervise(name: &str, restore: bool, free: u64) -> Self {
         let root = std::env::temp_dir().join(format!("compute-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -200,6 +205,11 @@ impl Job {
         self.host.lock().unwrap()
     }
 
+    /// Whether the job's request leaves room on the disk for its images.
+    fn disk_has_room(&self, room: bool) {
+        write_command(&self.dir, room);
+    }
+
     /// The VRAM that the device has free, in MiB.
     fn free_vram(&self, mib: u64) {
         write_free(&self.root, mib);
@@ -244,6 +254,30 @@ impl Job {
 
     fn marked(&self) -> bool {
         self.dir.join("gpu_parked").exists()
+    }
+
+    fn ask_to_stop(&self) {
+        fs::write(self.runtime.join("stop"), "").unwrap();
+    }
+
+    /// Ask for a stop that fails, and withdraw it as the drain does.
+    fn fail_to_stop(&self) -> String {
+        self.ask_to_stop();
+        let failed = self.runtime.join("stop-failed");
+        self.wait("the stop to fail", || failed.exists());
+        let why = fs::read_to_string(&failed).unwrap();
+        fs::remove_file(&failed).unwrap();
+        let _ = fs::remove_file(self.runtime.join("stop"));
+        why
+    }
+
+    fn wait_until_back(&self) {
+        self.wait("the GPU state to return", || {
+            let host = self.host();
+            !host.parked && !host.stopped && !self.marked()
+        });
+        assert!(!self.host().killed);
+        assert!(!self.dir.join("gpu_wait").exists());
     }
 }
 
@@ -293,4 +327,85 @@ fn a_job_waits_for_a_pause_to_end_without_writing_all_the_time() {
         "written {} times in a second",
         times.len()
     );
+}
+
+#[test]
+fn a_job_whose_stop_is_refused_gets_its_gpu_state_back() {
+    let job = Job::start("parking-refused");
+    job.park();
+    job.disk_has_room(false);
+    // The pause ends, but another program has taken the VRAM.
+    job.free_vram(50);
+    job.pause(None);
+    job.wait("the reason to wait", || job.dir.join("gpu_wait").exists());
+    let why = job.fail_to_stop();
+    assert!(why.contains("insufficient disk space"), "{why}");
+    sleep(Duration::from_millis(500));
+    assert!(job.is_parked() && job.host().stopped);
+    job.wait("the reason to wait", || job.dir.join("gpu_wait").exists());
+    job.free_vram(8192);
+    job.wait_until_back();
+    assert_eq!(job.host().suspended, 1);
+}
+
+#[test]
+fn a_refused_stop_leaves_parked_state_alone_while_the_job_is_paused() {
+    let job = Job::start("parking-paused");
+    job.park();
+    job.disk_has_room(false);
+    // A full pause wins over that of the GPU, so the drain asks for a stop.
+    job.pause(Some(""));
+    job.fail_to_stop();
+    sleep(Duration::from_secs(1));
+    assert!(job.is_parked() && job.host().stopped);
+    // The same for a pause of this job alone, and then for one of the GPU.
+    fs::write(job.dir.join("paused"), "").unwrap();
+    job.pause(None);
+    job.fail_to_stop();
+    sleep(Duration::from_secs(1));
+    assert!(job.is_parked() && job.host().stopped);
+    job.pause(Some("--gpu"));
+    fs::remove_file(job.dir.join("paused")).unwrap();
+    job.fail_to_stop();
+    sleep(Duration::from_secs(1));
+    assert!(job.is_parked() && job.host().stopped);
+    job.pause(None);
+    job.wait_until_back();
+    assert_eq!(job.host().suspended, 1);
+}
+
+#[test]
+fn a_failed_dump_keeps_a_job_whose_vram_is_taken() {
+    let job = Job::start("parking-dump");
+    job.park();
+    {
+        let mut host = job.host();
+        (host.dumps_fail, host.taken) = (true, true);
+    }
+    job.pause(Some(""));
+    let why = job.fail_to_stop();
+    assert!(why.contains("no room"), "{why}");
+    job.pause(None);
+    // The driver says that there is no room, whatever the device reports.
+    job.wait("the reason to wait", || {
+        fs::read_to_string(job.dir.join("gpu_wait"))
+            .is_ok_and(|why| why.contains("CUDA_ERROR_OUT_OF_MEMORY"))
+    });
+    assert!(job.is_parked() && !job.host().killed);
+    job.host().taken = false;
+    job.wait_until_back();
+}
+
+#[test]
+fn a_restored_job_whose_stop_is_refused_still_gets_its_gpu_state_back() {
+    let job = Job::restore("parking-restored", 50);
+    let restoring = job.dir.join("compute/jobs/task/restoring");
+    job.wait("the reason to wait", || job.dir.join("gpu_wait").exists());
+    job.disk_has_room(false);
+    job.fail_to_stop();
+    sleep(Duration::from_millis(500));
+    assert!(job.is_parked() && job.host().stopped && restoring.exists());
+    job.free_vram(8192);
+    job.wait_until_back();
+    job.wait("the restore to end", || !restoring.exists());
 }
