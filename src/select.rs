@@ -36,8 +36,9 @@ pub struct Load {
     arch: String,
     accel: String,
     kernel: String,
-    /// Whether it knows what jobs without requests are expected to use.
-    /// Older workers refuse a job that says so, and run it alone.
+    /// Whether it knows what jobs without requests are expected to use, and
+    /// that a job can ask to run alone. Older workers refuse a job that says
+    /// either, but run one without requests alone.
     expects: bool,
     /// What running jobs leave free, from workers that report it.
     free: Option<Capacity>,
@@ -125,7 +126,7 @@ impl Load {
         if self.expects {
             job.request
         } else {
-            job.request.requested()
+            job.request.known_before()
         }
     }
 
@@ -148,6 +149,10 @@ impl Load {
                 false,
             ),
             None if r.disk > 0 => ("reports no disk space".into(), false),
+            // An older worker runs only a job without requests alone.
+            _ if r.exclusive && !self.expects && r.cpus > 0 && r.memory > 0 => {
+                ("its compute is too old for --alone".into(), true)
+            }
             _ if r.cpus > self.cpus => (format!("only {} CPUs", self.cpus), true),
             _ if r.memory > self.memory => (
                 format!(
@@ -478,9 +483,12 @@ impl Fleet {
         choose(loads, job, input).map(str::to_owned)
     }
 
-    /// Whether HOST knows what jobs without requests are expected to use.
-    pub fn expects(&self, host: &str) -> bool {
-        matches!(self.0.get(host), Some(Some(load)) if load.expects)
+    /// JOB's request in the terms that HOST knows.
+    pub fn request(&self, host: &str, job: &Submission) -> resources::Request {
+        match self.0.get(host) {
+            Some(Some(load)) => load.request(job),
+            _ => job.request.known_before(),
+        }
     }
 
     /// Count a job assigned to HOST until the next pass.
@@ -875,8 +883,23 @@ mod tests {
         // An older worker runs it alone.
         older.free = worker(0, 0, 8, 0.0).free;
         assert!(older.startable(&job, 0));
+        let idle = older.clone();
         older.commit(&job, 0);
         assert_eq!(older.free.map(|free| free.cpus), Some(0));
+        // It cannot keep others away from a job with requests.
+        let alone = submit(&["--alone", "--", "true"]);
+        assert!(idle.startable(&alone, 0));
+        assert!(!idle.request(&alone).header().contains("alone"));
+        let sized = submit(&["--alone", "--cpus", "1", "--memory", "1G", "--", "true"]);
+        let unfit = idle.unfit(&sized).unwrap();
+        assert_eq!(
+            (unfit.text.as_str(), unfit.lasting),
+            ("its compute is too old for --alone", true)
+        );
+        let mut newer = idle;
+        newer.expects = true;
+        assert!(newer.startable(&sized, 0));
+        assert!(newer.request(&sized).header().contains(" alone"));
     }
 
     #[test]

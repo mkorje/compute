@@ -102,9 +102,10 @@ compute nodes
   can run alone. Suspended jobs without checkpoints keep their memory, so if
   several outgrow their sizes at once, the first to go on can run out. In the
   worst case it gets little more than its own share, such as a fifth of the
-  worker beside seven others. `--memory` or checkpoints avoid
+  worker beside seven others. `--memory`, `--alone` or checkpoints avoid
   that. The SSH VM test runs a pair side by side, makes a plain and a
   checkpointed job outgrow theirs, and then two at once.
+- [x] Let a job ask to run alone with `--alone`, such as a benchmark.
 - [ ] Budget disk for the first checkpoint of a job sized from earlier runs
   by its expected memory. `storage::image` only knows `--memory`.
 - [ ] Learn VRAM apart from host memory. A dump moves it into host memory,

@@ -271,6 +271,13 @@ mod tests {
         );
         let both = ["--cpus", "2", "--memory", "1G"];
         assert_eq!(root.expected(&[&both[..], &run].concat()), (0, 0));
+        // One that asked to run alone keeps that, though its runs count.
+        let alone = [&["--alone"][..], &run].concat();
+        assert_eq!(root.expected(&alone), (0, 0));
+        assert_eq!(
+            file(&root.0, &submission(&alone)),
+            file(&root.0, &submission(&run))
+        );
         // Repeating a pass changes nothing, and old runs are forgotten.
         let file = file(&root.0, &submission(&run));
         let before = fs::read_to_string(&file).unwrap();

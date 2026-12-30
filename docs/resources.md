@@ -17,6 +17,7 @@ compute submit --disk 30G --memory 8G --input . -- ./simulate
 | `--gpu` | Runs the job on the worker's GPU |
 | `--vram SIZE` | Requires this much free VRAM, and implies `--gpu` |
 | `--disk SIZE` | Reserves scratch and output space beside inputs and checkpoints |
+| `--alone` | Keeps other jobs off the worker while it runs, as described [below](#running-a-job-alone) |
 
 Sizes take bytes or a binary K, M, G or T suffix. Programs may change
 their thread counts or need flags of their own. No request changes a
@@ -40,9 +41,10 @@ busiest ten seconds, so 390 suggests `--cpus 4`.
 A worker runs as many CPU jobs at once as fit, up to its number of CPUs
 and `worker.maxJobs`. A job shares a worker once compute knows its size,
 from `--cpus` and `--memory` or from [earlier runs](#jobs-without-requests).
-Until then it runs alone. Jobs with `--cpus` get disjoint CPUs. Each running
-job has its own service, with its own `/tmp`, network namespace, cgroup and
-checkpoint coordinator, so jobs cannot reach each other's temporary files.
+Until then, or with [`--alone`](#running-a-job-alone), it runs alone. Jobs
+with `--cpus` get disjoint CPUs. Each running job has its own service, with
+its own `/tmp`, network namespace, cgroup and checkpoint coordinator, so jobs
+cannot reach each other's temporary files.
 
 With the [monitor](workers.md#automatic-resource-management) enabled, the
 first CPU job and the GPU job start whenever they fit. A further CPU job
@@ -97,11 +99,24 @@ outgrow that, the first gets about a fifth. If it needs more, it runs out of
 memory and fails, or with the
 [monitor](workers.md#automatic-resource-management) the worker stays paused
 until you cancel a job. To avoid this, give such jobs `--memory` or
-let them have checkpoints.
+[`--alone`](#running-a-job-alone), or let them have checkpoints.
 
 `compute inspect` shows the size a job was given as `expected_cpus` and
 `expected_bytes`. Workers from before this run such jobs alone. To decide
 yourself, pass both `--cpus` and `--memory`.
+
+## Running a job alone
+
+`--alone` keeps every other job off the worker while the job runs, as a
+benchmark needs, whatever its size and history. The job waits for an empty
+worker, and after five minutes it [reserves
+one](#how-the-scheduler-places-jobs). `--cpus` and `--memory` still limit
+the job itself. Every element of an array has a worker to itself, and
+`compute retry` keeps the choice, but a new job with `--input-from` makes its
+own. Later runs without `--alone` go by what these used.
+
+Other programs on the machine keep running. A worker from before this option
+takes such a job only if it omits `--cpus` or `--memory`.
 
 ## How the scheduler places jobs
 

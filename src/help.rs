@@ -38,6 +38,7 @@ Resources:
   --threads N            Set OMP_NUM_THREADS and similar thread counts to N
   --gpu                  Run on the worker's GPU, with CRIU checkpoints
   --vram SIZE            Require this much free GPU memory (implies --gpu)
+  --alone                Run nothing else on the worker meanwhile
 
 Inputs:
   --input DIR            Copy DIR into the job's working directory
@@ -74,7 +75,7 @@ Bookkeeping:
 
 Without --cpus or --memory, a job runs alone until earlier runs of the same
 command tell its size. Several such jobs with --no-checkpoint can run out of
-memory if they outgrow that together. --memory avoids this.
+memory if they outgrow that together. --memory or --alone avoids this.
 
 SIZE takes bytes or a K, M, G or T suffix. DURATION takes seconds or an s,
 m, h or d suffix. Write the job's progress to the file named by

@@ -530,6 +530,14 @@ fn probes_report_what_running_jobs_leave_free() {
     q.run(&["pause", &waiting]);
     assert_eq!(field(&report(), "running="), 0);
     q.run(&["cancel", &waiting]);
+    // The same job leaves nothing if it asked to run alone.
+    let (alone, _) = q.submit(&[&["--alone"][..], &small].concat());
+    let report_alone = report();
+    assert!(
+        report_alone.contains(" running=1 free_cpus=0 free_memory=0 "),
+        "{report_alone}"
+    );
+    q.run(&["cancel", &alone]);
     let gate = "touch started; while ! test -f finish; do sleep 0.05; done";
     let (_, dir) = q.submit(&["--no-checkpoint", "--", "sh", "-c", gate]);
     let drain = q.drain();

@@ -10,6 +10,8 @@ pub struct Request {
     pub gpu: bool,
     pub vram: u64,
     pub threads: usize,
+    /// Nothing else may run beside the job, whatever its size.
+    pub exclusive: bool,
     /// The CPUs and RAM that the scheduler expects a job without --cpus or
     /// --memory to use, or zero. They decide what runs beside it, and never
     /// limit it as a request does.
@@ -304,9 +306,10 @@ impl Request {
         }
     }
 
-    /// Whether the job must run alone, since nobody knows what it needs.
+    /// Whether the job must run alone, since it asked to or nobody knows what
+    /// it needs.
     pub fn alone(&self) -> bool {
-        self.cores() == 0 || self.ram() == 0
+        self.exclusive || self.cores() == 0 || self.ram() == 0
     }
 
     /// Whether the job could outgrow the RAM kept for it.
@@ -320,6 +323,15 @@ impl Request {
             expected_cpus: 0,
             expected_memory: 0,
             ..*self
+        }
+    }
+
+    /// The request as workers from before expected sizes know it. They run it
+    /// alone if it lacks CPUs or memory.
+    pub fn known_before(&self) -> Self {
+        Self {
+            exclusive: false,
+            ..self.requested()
         }
     }
 
@@ -361,6 +373,10 @@ impl Request {
         let mut header = String::new();
         if self.gpu {
             header.push_str(" gpu");
+        }
+        // Older workers reject this one too.
+        if self.exclusive {
+            header.push_str(" alone");
         }
         for (key, n) in [
             ("cpus", self.cpus as u64),

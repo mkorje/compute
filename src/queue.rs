@@ -221,6 +221,7 @@ pub fn decode(data: &[u8]) -> Result<Submission> {
         match field {
             "criu" => criu = true,
             "gpu" => request.gpu = true,
+            "alone" => request.exclusive = true,
             _ => {
                 let (key, value) = field.split_once('=').ok_or("unknown submission field")?;
                 if matches!(key, "flake" | "devshell" | "package") && environment.is_none() {
@@ -320,6 +321,7 @@ pub fn submit(args: &[OsString]) -> Result<Options> {
                 nix = Some((flag[2..].to_owned(), value()?.clone()))
             }
             "--gpu" => job.request.gpu = true,
+            "--alone" => job.request.exclusive = true,
             "--input" if input.is_none() => input = Some(value()?.clone()),
             "--input-from" if fork.is_none() => {
                 let id = value()?
@@ -2354,6 +2356,8 @@ impl Capacity {
                 gib(self.disk),
                 gib(needed)
             )
+        } else if self.running > 0 && r.exclusive {
+            "busy, and the job asked to run alone".into()
         } else if self.running > 0 && r.alone() {
             "busy, and a job without --cpus and --memory runs alone until compute has measured one"
                 .into()
@@ -3310,6 +3314,23 @@ mod tests {
         assert!(!both.may_outgrow() && small.may_outgrow());
         assert!(expecting(&["--cpus", "1"], 0, 0).alone());
         assert!(!expecting(&["--cpus", "1"], 0, 1 << 30).alone());
+        // One that asked to run alone does, whatever is known about it.
+        for args in [
+            &["--alone"][..],
+            &["--alone", "--cpus", "1", "--memory", "1G"],
+        ] {
+            let alone = expecting(args, 1, 1 << 30);
+            assert!(alone.exclusive && !alone.may_outgrow());
+            let reason = free.shortfall(&alone, 0);
+            assert_eq!(
+                reason.as_deref(),
+                Some("busy, and the job asked to run alone")
+            );
+            let mut idle = idle.clone();
+            assert!(idle.admits(&alone, 0));
+            idle.commit(&alone, 0);
+            assert!(!idle.admits(&small, 0) && !idle.admits(&both, 0));
+        }
     }
 
     #[test]

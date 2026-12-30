@@ -704,9 +704,7 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
         }
         return Ok(());
     };
-    if !fleet.expects(&host) {
-        job.request = job.request.requested();
-    }
+    job.request = fleet.request(&host, &job);
     let data = job.encode();
     let expected = job.request.expectation();
     if read(dir, jobs::EXPECTED) != expected {

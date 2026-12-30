@@ -769,6 +769,17 @@ pkgs.testers.runNixOSTest {
             worker2.succeed(f"touch {queue}/{job}/work/finish")
         alice(f"compute wait {' '.join(pair)}")
 
+    with subtest("jobs that ask to run alone share no worker"):
+        pair = sized("small", "--no-checkpoint --alone --array 1-2")
+        worker2.wait_until_succeeds(f"test -e {queue}/{pair[0]}/work/grown", timeout=60)
+        worker1.succeed(tick, tick, f"test ! -e {central}/{pair[1]}/assigned")
+        t.assertIn("worker2: busy, and the job asked to run alone", alice(f"compute status {pair[1]}"))
+        t.assertIsNone(inspect(pair[0])["expected_bytes"])
+        for job in pair:
+            worker2.wait_until_succeeds(f"test -e {queue}/{job}/work/grown", timeout=60)
+            worker2.succeed(f"touch {queue}/{job}/work/finish")
+        alice(f"compute wait {' '.join(pair)}")
+
     with subtest("a job that outgrows its expected size waits to run alone"):
         # The flag of each round makes it another command.
         for options, held in [
