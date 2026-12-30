@@ -160,7 +160,8 @@ fn elements(job: &Submission) -> Result<impl Iterator<Item = String> + Clone> {
     Ok((0..u128::from(job.meta.count)).map(move |i| format!("q-{:020}", first + i)))
 }
 
-fn span(ms: u64) -> String {
+/// MS milliseconds in words.
+pub fn span(ms: u64) -> String {
     match ms / 1000 {
         s @ 0..60 => format!("{s}s"),
         s @ 60..3600 => format!("{}m {}s", s / 60, s % 60),
@@ -572,6 +573,17 @@ impl Contact {
     }
 }
 
+/// The events recorded under ROOT since TIME, in seconds since the epoch,
+/// oldest first.
+pub fn since(root: &Path, time: u64) -> io::Result<Vec<String>> {
+    let dir = root.join(EVENTS);
+    let names = after(&dir, &cursor(u128::from(time) * 1_000_000_000))?;
+    // One may have expired meanwhile.
+    Ok((names.iter())
+        .filter_map(|name| fs::read_to_string(dir.join(name)).ok())
+        .collect())
+}
+
 /// Remove events that are too old for anyone to ask about.
 pub fn expire(root: &Path) -> io::Result<()> {
     let dir = root.join(EVENTS);
@@ -711,7 +723,8 @@ fn show(dir: &Path, options: &Options) -> Result<()> {
     }
 }
 
-fn field<'a>(event: &'a str, name: &str) -> &'a str {
+/// The value that EVENT has for NAME, or nothing.
+pub fn field<'a>(event: &'a str, name: &str) -> &'a str {
     event
         .lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))

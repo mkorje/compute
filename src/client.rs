@@ -111,6 +111,9 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     if action == "counts" {
         return crate::counts::command(&args[1..], remote.as_deref());
     }
+    if action == "stats" {
+        return crate::stats::command(&args[1..], remote.as_deref());
+    }
     if action == "fetch" {
         return fetch(&args[1..], remote);
     }

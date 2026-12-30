@@ -30,6 +30,7 @@ mod select;
 mod shutdown;
 mod snapshot;
 mod stall;
+mod stats;
 mod storage;
 mod supervise;
 mod sweep;

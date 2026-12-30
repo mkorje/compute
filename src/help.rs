@@ -182,6 +182,22 @@ COMMAND fails, compute exits, and the next run starts with that event
 again.",
     },
     Page {
+        name: "stats",
+        group: Group::Jobs,
+        summary: "Add up what finished jobs used",
+        usage: "compute stats [--by worker|name] [--since DURATION] [--json]",
+        details: "\
+Show how many jobs finished on each worker over the last 30 days, how many of
+them completed, failed or were cancelled, and how long they ran in total.
+Cleaned jobs still count.
+
+  --by name         Add up the jobs with the same name instead
+  --since DURATION  Count only jobs that finished more recently, such as 7d
+  --json            Print one record per worker or name for scripts
+
+Jobs without a name, or that never reached a worker, are counted under \"-\".",
+    },
+    Page {
         name: "fetch",
         group: Group::Jobs,
         summary: "Copy a job's working tree to a new directory",

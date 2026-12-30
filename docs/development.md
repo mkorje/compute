@@ -55,6 +55,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/history.rs` | What earlier runs of a command used |
 | `src/sweep.rs` | What runs of commands that differ only in numbers tell about another |
 | `src/events.rs` | What happened to jobs and workers, and running a command for it |
+| `src/stats.rs` | What finished jobs used, added up |
 | `src/faults.rs` | What went wrong with a job's checkpoints |
 | `src/queue.rs`, `src/supervise.rs`, `src/jobs.rs` | The worker's queue, its processes, job records and controls |
 | `src/resources.rs`, `src/storage.rs`, `src/reclaim.rs`, `src/btrfs.rs` | Admission, disk budgets, cleanup and job trees |

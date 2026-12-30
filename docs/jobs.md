@@ -252,6 +252,29 @@ line is `scheduler unreachable`, and each number is null.
 connection. Its key must therefore work with nobody present, as a [key for
 events](setup.md#clients) does.
 
+### Statistics
+
+```sh
+compute stats                      # by worker, over the last 30 days
+compute stats --by name --since 7d
+```
+
+```text
+WORKER   JOBS  COMPLETED  FAILED  CANCELLED  RUNTIME  CPU TIME
+desktop    41         38       2          1  52h 16m   201h 3m
+server    120        120       0          0  18h 40m   37h 12m
+total     161        158       2          1  70h 56m  238h 15m
+```
+
+`compute stats` adds up the running and CPU time of finished jobs, for each
+worker or, with `--by name`, for each job name. The figures come from the
+[events](#events-and-notifications) of those jobs, so they reach back 30 days
+and still count jobs that have been cleaned. Jobs that never reached a worker,
+or have no name, are counted under `-`.
+
+`--json` prints one object per worker or name, with `worker` or `name`,
+`jobs`, `completed`, `failed`, `cancelled`, `runtime_ms` and `cpu_us`.
+
 ## Controlling a job
 
 ```sh

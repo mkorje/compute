@@ -297,6 +297,14 @@ pkgs.testers.runNixOSTest {
             "su -l alice -c 'ssh -T worker1 compute scheduler events --exec touch /tmp/ran' 2>&1"
         ))
 
+    with subtest("statistics still count a job that was cleaned"):
+        rows = alice("compute stats --by name --since 1h --json").splitlines()
+        by_name = {row["name"]: row for row in map(json.loads, rows)}
+        outcomes = ["jobs", "completed", "failed"]
+        t.assertEqual([1, 0, 1], [by_name["told"][key] for key in outcomes])
+        t.assertEqual([2, 2, 0], [by_name["sweep"][key] for key in outcomes])
+        t.assertRegex(alice("compute stats"), r"(?m)^worker[12] +\d+ ")
+
     with subtest("a client follows how many jobs there are"):
         t.assertEqual("no jobs\n", alice("compute counts"))
         client.succeed(shlex.join([
