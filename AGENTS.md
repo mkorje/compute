@@ -197,6 +197,14 @@ All client jobs go through one scheduler.
   jobs, it is marked outgrown and pauses until it can run alone, like a job
   of unknown size. Count its room below compute.slice's own `memory.high`,
   or the kernel slows everything before it pauses.
+- When memory is short, choose a job only if the disk and host memory can
+  take its dump now. One that is refused leaves the job suspended with all
+  its memory, and the worker then has to choose another. What an image may
+  come to is only a guess, which must not stop the first. While images are
+  being written, choose no other job that may not fit beside them. Its drain
+  would only see the space that is still free, and a full disk ends DMTCP
+  jobs. A job already chosen is judged by its drain, since its own
+  half-written image takes the space it was chosen for.
 - Suspending a job without checkpoints frees nothing. If several outgrow
   their sizes, all but the largest leave half of the worker's memory
   unclaimed, and the largest of those that wait goes on first.

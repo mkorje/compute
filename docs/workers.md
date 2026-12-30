@@ -154,15 +154,25 @@ and I/O pressure throttle at half the threshold and pause at it. The
 monitor samples once a second. Each level clears after `cooldown`
 seconds of continuous relief.
 
-Low available RAM, or high memory pressure, stops new jobs and frees
-only as much memory as the monitor asks for: enough to restore the
-reserve, or the whole reserve while other work stalls on memory. The
-worker checkpoints and requeues running jobs, lowest priority first,
-taking the smallest job that covers the rest of the shortfall, or else
-the largest. A job's page cache does not count, since the reserve treats
-it as free already. Other jobs keep running. If checkpoints cannot free
-enough, every remaining job without one suspends in memory. Each job's
-log records when it was chosen.
+Low available RAM, or high memory pressure, stops new jobs and frees only
+as much memory as the monitor asks for: enough to restore the reserve, or
+the whole reserve while other work stalls on memory. The worker checkpoints
+and requeues running jobs, lowest priority first, taking the job that
+covers the rest of the shortfall with the smallest image, or else the
+largest job. Of several with images of much the same size, the one that
+first started last goes, so that older jobs finish. A job counts only if
+its checkpoint would fit: on the disk beside those of the other chosen
+jobs, and for a GPU job also in host memory, where a dump moves its VRAM
+first. The size of its last image tells how large the next may get, in
+proportion to what the job has grown to since. Without one, the memory it
+holds counts in full. If nothing else is being saved, this estimate alone
+keeps no job from being tried. A job's page cache does not count, since the
+reserve treats it as free already.
+
+A job whose image may not fit on the disk beside the others waits until
+those are complete. Other jobs keep running. If checkpoints cannot free
+enough, every job that is not waiting to be saved suspends in memory. Each
+job's log records when it was chosen.
 
 A configured temperature limit checkpoints and pauses every job. The CPU
 reading comes from coretemp, k10temp, zenpower or cpu_thermal sensors. If

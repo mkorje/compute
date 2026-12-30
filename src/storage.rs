@@ -223,6 +223,12 @@ pub fn probe(target: &str, changed: bool) -> io::Result<u64> {
         _ => Err(io::Error::other("invalid disk probe")),
     }
 }
+/// The space that must be free to save JOB, whose last image takes PREVIOUS
+/// bytes. What earlier runs suggest is no reason to go without a checkpoint.
+pub fn to_save(job: &Submission, previous: u64) -> u64 {
+    image(job, &job.request.requested()).max(previous)
+}
+
 pub fn checkpoint(images: &Path) -> io::Result<()> {
     let actual = images.canonicalize()?;
     let job = actual
@@ -232,9 +238,7 @@ pub fn checkpoint(images: &Path) -> io::Result<()> {
     let command = crate::queue::read_job_file(&job.join("command"))?;
     let job_data = crate::queue::decode(&command).map_err(|e| io::Error::other(e.to_string()))?;
     let (previous, _) = crate::jobs::checkpoint(job);
-    // What earlier runs suggest is no reason to go without a checkpoint.
-    let image = image(&job_data, &job_data.request.requested());
-    check(&actual, image.max(previous))
+    check(&actual, to_save(&job_data, previous))
 }
 
 #[cfg(test)]

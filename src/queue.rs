@@ -744,39 +744,101 @@ pub struct Candidate {
     /// Whether pausing it frees its memory through a checkpoint.
     pub frees: bool,
     pub chosen: bool,
+    /// How large its next image may be, which is what saving and restoring it
+    /// costs.
+    pub image: u64,
+    /// The disk space without which nobody would try to save it.
+    pub space: u64,
+    /// When it first started, in seconds since the epoch.
+    pub started: u64,
 }
 
-/// Choose the running jobs to pause to free SHORTFALL bytes. Jobs already
-/// chosen count first. Checkpointed jobs follow, lowest priority first,
-/// taking the smallest that covers the rest or else the largest. If that
-/// cannot cover it, every other job is suspended to stop its growth.
-pub fn victims(jobs: &[Candidate], shortfall: u64) -> Vec<&str> {
-    let mut chosen: Vec<&Candidate> = jobs.iter().filter(|j| j.chosen).collect();
-    let freed = chosen.iter().filter(|j| j.frees).map(|j| j.memory).sum();
-    let mut need = shortfall.saturating_sub(freed);
-    let mut rest: Vec<&Candidate> = jobs.iter().filter(|j| !j.chosen && j.frees).collect();
-    while need > 0
-        && let Some(lowest) = rest.iter().map(|j| j.rank).max()
-    {
-        let group = || rest.iter().enumerate().filter(|(_, j)| j.rank == lowest);
-        let (pick, _) = group()
-            .filter(|(_, j)| j.memory >= need)
-            .min_by_key(|(_, j)| j.memory)
-            .or_else(|| group().max_by_key(|(_, j)| j.memory))
-            .expect("a job of the lowest rank");
-        let job = rest.remove(pick);
+/// Whether two amounts are so close that something else should decide.
+fn alike(a: u64, b: u64) -> bool {
+    a.max(b) - a.min(b) <= a.max(b) / 5
+}
+
+/// Choose the running jobs to pause to free SHORTFALL bytes, with DISK bytes
+/// free for their images. Jobs already chosen count first. Checkpointed jobs
+/// that fit on the disk follow, lowest priority first, taking the one that
+/// covers the rest with the smallest image, or else the largest job. Of
+/// several whose images are much the same, the one that started last goes, so
+/// that the others finish. One that does not fit beside the images of others
+/// waits for them. If all that cannot cover it, every other job is suspended
+/// to stop its growth.
+pub fn victims(jobs: &[Candidate], shortfall: u64, disk: u64) -> Vec<&str> {
+    let (mut chosen, mut rest): (Vec<&Candidate>, Vec<_>) = jobs.iter().partition(|j| j.chosen);
+    let saved = || chosen.iter().filter(|j| j.frees);
+    let mut need = shortfall.saturating_sub(saved().map(|j| j.memory).sum());
+    let images = saved().map(|j| j.image).sum();
+    // What they have written so far is no longer free. It is again once they
+    // are complete, if each replaces an older image.
+    let later = disk.saturating_add(images);
+    let mut disk = disk.saturating_sub(images);
+    while need > 0 {
+        let saving = chosen.iter().any(|j| j.frees);
+        // How large an image gets is only a guess, which must not stop the
+        // first. But a DMTCP job does not survive one that fills the disk.
+        let fits = |j: &&&Candidate| j.frees && j.space < disk && (j.image < disk || !saving);
+        let lowest = rest.iter().filter(fits).map(|j| j.rank).max();
+        // While images are being written, the drains of other jobs would still
+        // find space for theirs, and all would run out of it together. Those
+        // wait for their turn, and no more important job stops in their place
+        // if they can cover the rest.
+        let waits = |j: &&&Candidate| j.frees && j.space < later && !fits(j);
+        let waiting = rest.iter().filter(waits);
+        let less = waiting.filter(|j| lowest.is_none_or(|rank| j.rank > rank));
+        if less.map(|j| j.memory).sum::<u64>() >= need {
+            break;
+        }
+        let Some(lowest) = lowest else {
+            chosen.extend(rest.iter().filter(|j| !waits(j)));
+            break;
+        };
+        let mut group: Vec<&Candidate> = rest
+            .iter()
+            .filter(fits)
+            .filter(|j| j.rank == lowest)
+            .copied()
+            .collect();
+        prefer(&mut group, |j| j.image < disk);
+        if prefer(&mut group, |j| j.memory >= need) {
+            let least = group.iter().map(|j| j.image).min().unwrap_or(0);
+            group.retain(|j| alike(j.image, least));
+        } else {
+            // A smaller one could mean that yet another has to stop.
+            let most = group.iter().map(|j| j.memory).max();
+            group.retain(|j| Some(j.memory) == most);
+        }
+        let job = group.into_iter().max_by_key(|j| j.started);
+        let job = job.expect("a job of the lowest rank");
         need = need.saturating_sub(job.memory);
+        disk = disk.saturating_sub(job.image);
+        rest.retain(|j| j.id != job.id);
         chosen.push(job);
     }
-    if need > 0 {
-        chosen.extend(jobs.iter().filter(|j| !j.chosen && !j.frees));
-    }
     chosen.into_iter().map(|j| j.id.as_str()).collect()
+}
+
+/// Leave only the jobs in GROUP for which GOOD holds, and return whether
+/// there are any. Otherwise leave them all.
+fn prefer(group: &mut Vec<&Candidate>, good: impl Fn(&Candidate) -> bool) -> bool {
+    let any = group.iter().any(|j| good(j));
+    group.retain(|j| !any || good(j));
+    any
+}
+
+/// Whether host memory cannot take the GPU state of the job in DIR with
+/// REQUEST now. A dump moves it there first, so the job's supervisor would
+/// refuse to save it.
+fn gpu_state_stays(dir: &Path, request: &crate::resources::Request) -> bool {
+    !dir.join(GPU_PARKED).exists() && crate::resources::parking_room(parking(dir, request)).is_err()
 }
 
 /// Mark the running jobs that should pause to free SHORTFALL bytes. Each
 /// job's drain then pauses its own.
 fn choose_victims(root: &Path, shortfall: u64) -> Result<()> {
+    let disk = crate::storage::available(root)?;
     let guard = File::open(root.join("pending"))?;
     guard.lock()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
@@ -801,20 +863,27 @@ fn choose_victims(root: &Path, shortfall: u64) -> Result<()> {
         let measured = crate::jobs::read(&dir, crate::jobs::HELD)
             .parse()
             .unwrap_or(0);
+        let memory = if measured > 0 {
+            measured
+        } else {
+            job.request.ram()
+        };
         let mark = fs::read(dir.join(EVICT)).ok();
+        let last = crate::jobs::checkpoint(&dir);
+        // The drain of one that is already chosen says if it cannot be saved.
+        let stuck = mark.is_none() && gpu_state_stays(&dir, &job.request);
         jobs.push(Candidate {
-            memory: if measured > 0 {
-                measured
-            } else {
-                job.request.ram()
-            },
+            memory,
             rank: rank(&dir),
-            frees: job.interval != 0 && mark.as_deref() != Some(b"suspended"),
+            frees: job.interval != 0 && mark.as_deref() != Some(b"suspended") && !stuck,
             chosen: mark.is_some(),
+            image: crate::jobs::next_image(&dir, last, memory),
+            space: crate::storage::to_save(&job, last.0),
+            started: crate::jobs::read(&dir, "started_at").parse().unwrap_or(0),
             id,
         });
     }
-    for id in victims(&jobs, shortfall) {
+    for id in victims(&jobs, shortfall, disk) {
         let dir = root.join(id);
         if !dir.join(EVICT).exists() {
             publish(&dir, EVICT, b"")?;
@@ -1921,7 +1990,8 @@ fn watch(
 /// Consecutive failed dumps, with the time of the image the job resumed from.
 const DUMP_FAILURES: &str = "dump_failures";
 
-fn nanos(time: SystemTime) -> u128 {
+/// TIME in nanoseconds since the epoch, as job files keep it.
+pub fn nanos(time: SystemTime) -> u128 {
     time.duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos())
 }
 
@@ -3717,6 +3787,9 @@ mod tests {
             rank,
             frees,
             chosen: false,
+            image: gib * G,
+            space: 0,
+            started: 0,
         };
         let jobs = [
             job("big", 8, 1, true),
@@ -3725,20 +3798,166 @@ mod tests {
             job("plain", 4, 2, false),
         ];
         // Low priority goes first, then the smallest job that covers the rest.
-        assert_eq!(victims(&jobs, 0), Vec::<&str>::new());
-        assert_eq!(victims(&jobs, G / 2), ["low"]);
-        assert_eq!(victims(&jobs, 2 * G), ["low", "small"]);
-        assert_eq!(victims(&jobs, 4 * G), ["low", "big"]);
+        assert_eq!(victims(&jobs, 0, u64::MAX), Vec::<&str>::new());
+        assert_eq!(victims(&jobs, G / 2, u64::MAX), ["low"]);
+        assert_eq!(victims(&jobs, 2 * G, u64::MAX), ["low", "small"]);
+        assert_eq!(victims(&jobs, 4 * G, u64::MAX), ["low", "big"]);
         // Without a single job large enough, the largest goes next.
-        assert_eq!(victims(&jobs, 10 * G), ["low", "big", "small"]);
+        assert_eq!(victims(&jobs, 10 * G, u64::MAX), ["low", "big", "small"]);
         // Checkpoints cannot free enough, so everything else stops.
-        assert_eq!(victims(&jobs, 12 * G), ["low", "big", "small", "plain"]);
+        assert_eq!(
+            victims(&jobs, 12 * G, u64::MAX),
+            ["low", "big", "small", "plain"]
+        );
         // A job already chosen counts first, and one that only waits in
         // memory frees nothing.
         let mut chosen = jobs;
         chosen[0].chosen = true;
-        assert_eq!(victims(&chosen, 8 * G), ["big"]);
+        assert_eq!(victims(&chosen, 8 * G, u64::MAX), ["big"]);
         chosen[0].frees = false;
-        assert_eq!(victims(&chosen, 2 * G), ["big", "low", "small"]);
+        assert_eq!(victims(&chosen, 2 * G, u64::MAX), ["big", "low", "small"]);
+    }
+
+    #[test]
+    fn the_job_that_is_cheapest_to_save_pauses() {
+        const G: u64 = 1 << 30;
+        let job = |id: &str, memory: u64, image: u64, started: u64| Candidate {
+            id: id.into(),
+            memory: memory * G,
+            rank: 1,
+            frees: true,
+            chosen: false,
+            image: image * G,
+            space: 0,
+            started,
+        };
+        let mut jobs = vec![
+            job("old", 6, 6, 10),
+            job("new", 7, 7, 20),
+            job("compact", 10, 2, 5),
+        ];
+        assert_eq!(victims(&jobs, 5 * G, 100 * G), ["compact"]);
+        // Of two that cost much the same, the older one goes on.
+        assert_eq!(victims(&jobs[..2], 5 * G, 100 * G), ["new"]);
+        assert_eq!(victims(&jobs[..2], 9 * G, 100 * G), ["new", "old"]);
+        // Its age spares it nothing if it has to stop anyway.
+        let large = [
+            job("old", 9, 9, 10),
+            job("new", 8, 8, 20),
+            job("tiny", 1, 1, 5),
+        ];
+        assert_eq!(victims(&large, 10 * G, 100 * G), ["old", "tiny"]);
+        // One that covers only a part never replaces one that covers it all.
+        jobs[2].memory = 4 * G;
+        assert_eq!(victims(&jobs, 5 * G, 100 * G), ["new"]);
+    }
+
+    #[test]
+    fn a_job_pauses_only_if_the_disk_can_take_its_image() {
+        const G: u64 = 1 << 30;
+        let job = |id: &str, memory: u64, space: u64, rank: u8| Candidate {
+            id: id.into(),
+            memory: memory * G,
+            rank,
+            frees: true,
+            chosen: false,
+            image: memory * G,
+            space: space * G,
+            started: 0,
+        };
+        // Nobody would even try to save the first with less than 16 GiB.
+        let jobs = [job("asked", 4, 16, 2), job("other", 5, 0, 1)];
+        assert_eq!(victims(&jobs, 3 * G, 20 * G), ["asked"]);
+        assert_eq!(victims(&jobs, 3 * G, 10 * G), ["other"]);
+        // Each image leaves less room for the next. One without room waits
+        // until the others are complete.
+        let jobs = [job("a", 8, 8, 1), job("b", 5, 5, 1), job("c", 2, 2, 1)];
+        assert_eq!(victims(&jobs, 9 * G, 100 * G), ["a", "c"]);
+        assert_eq!(victims(&jobs, 9 * G, 9 * G), ["a"]);
+        // Half of the first image is on the disk already. Nothing has to stop
+        // for want of space before it is complete.
+        let mut jobs = [job("a", 8, 8, 1), job("b", 5, 5, 1), job("plain", 2, 0, 1)];
+        jobs[0].chosen = true;
+        jobs[2].frees = false;
+        assert_eq!(victims(&jobs, 9 * G, 8 * G), ["a"]);
+        assert_eq!(victims(&jobs, 9 * G, 20 * G), ["a", "b"]);
+        assert_eq!(victims(&jobs, 14 * G, 20 * G), ["a", "b", "plain"]);
+        // Two images are not enough here, so the job without one stops at
+        // once. The other still waits for its turn.
+        assert_eq!(victims(&jobs, 14 * G, 8 * G), ["a", "plain"]);
+        // Nor is there any use in waiting for a job that can never be saved.
+        jobs[1].space = 64 * G;
+        assert_eq!(victims(&jobs, 9 * G, 8 * G), ["a", "b", "plain"]);
+        // A more important job does not stop because a less important one has
+        // to wait, unless both have to.
+        let jobs = [job("a", 8, 0, 2), job("b", 5, 0, 2), job("c", 2, 0, 1)];
+        assert_eq!(victims(&jobs, 9 * G, 12 * G), ["a"]);
+        assert_eq!(victims(&jobs, 14 * G, 12 * G), ["a", "c"]);
+        // What the first image has taken so far does not end the wait.
+        let mut jobs = [job("a", 8, 0, 1), job("b", 8, 10, 1), job("c", 8, 0, 0)];
+        jobs[0].chosen = true;
+        jobs[0].image = 4 * G;
+        assert_eq!(victims(&jobs, 12 * G, 12 * G), ["a"]);
+        assert_eq!(victims(&jobs, 12 * G, 9 * G), ["a"]);
+        // A guess that does not fit is only the second choice.
+        let jobs = [job("a", 8, 0, 1), job("b", 5, 0, 1)];
+        assert_eq!(victims(&jobs, 5 * G, 100 * G), ["b"]);
+        assert_eq!(victims(&jobs, 8 * G, 5 * G + 1), ["b"]);
+        assert_eq!(victims(&jobs, 5 * G, G), ["b"]);
+        assert_eq!(victims(&jobs, 9 * G, G), ["a"]);
+        // The last resort, once nothing can be saved, is to suspend all.
+        let jobs = [job("a", 8, 8, 1), job("b", 5, 5, 1)];
+        assert_eq!(victims(&jobs, 5 * G, 5 * G), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_job_whose_dump_would_be_refused_frees_no_memory() {
+        let root = env::temp_dir().join(format!("compute-victims-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("pending")).unwrap();
+        // The locks of drains that run the jobs.
+        let mut drains = Vec::new();
+        let mut run = |n: u32, request: &str, vram: &str| {
+            let id = format!("q-{n:020}");
+            let dir = root.join(&id);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("command"), format!("60 {request}\0true\0")).unwrap();
+            fs::write(root.join("pending").join(&id), "").unwrap();
+            for (name, text) in [("cores", "0"), ("held_bytes", "1000"), (VRAM_BYTES, vram)] {
+                fs::write(dir.join(name), text).unwrap();
+            }
+            let drain = File::open(&dir).unwrap();
+            drain.lock().unwrap();
+            drains.push(drain);
+            dir
+        };
+        let vast = (8191u64 << 40).to_string();
+        let asked = run(1, "memory=8191T", "");
+        let gpu = run(2, "criu gpu", &vast);
+        let choose = || {
+            choose_victims(&root, 1).unwrap();
+            let chosen = [&asked, &gpu].map(|dir| dir.join(EVICT).exists());
+            for dir in [&asked, &gpu] {
+                let _ = fs::remove_file(dir.join(EVICT));
+            }
+            chosen
+        };
+        // The disk cannot take one's image, nor host memory the other's
+        // VRAM, so both have to stop as they are.
+        assert_eq!(choose(), [true, true]);
+        // Once its GPU state is in host memory, a dump frees that too.
+        fs::write(gpu.join(GPU_PARKED), "").unwrap();
+        assert_eq!(choose(), [false, true]);
+        // What it asked for counts too, also before it uses the device.
+        fs::remove_file(gpu.join(GPU_PARKED)).unwrap();
+        fs::remove_file(gpu.join(VRAM_BYTES)).unwrap();
+        let mut request = crate::resources::Request {
+            gpu: true,
+            ..Default::default()
+        };
+        assert!(!gpu_state_stays(&gpu, &request));
+        request.vram = 8191 << 40;
+        assert!(gpu_state_stays(&gpu, &request));
+        fs::remove_dir_all(&root).unwrap();
     }
 }

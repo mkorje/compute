@@ -581,7 +581,10 @@ including when both roles share a filesystem.
 - [x] Stop new admissions first. Estimate the shortfall and checkpoint
   only enough jobs to cover it, by priority, checkpoint support and size.
 - [x] Leave reclaimable page cache out of a job's size when choosing.
-- [ ] Also weigh age, checkpoint cost and available storage when choosing.
+- [x] Also weigh age, checkpoint cost and available storage when choosing.
+  The size of the next image stands for the cost, going by the last one and
+  what the job has grown to since. Jobs whose image the disk could not take,
+  or whose VRAM host memory could not, no longer count as freeing anything.
 - [x] Confirm memory was released before choosing more jobs, and respect
   manual holds. Admissions resume only after the cooldown.
 - [x] Suspend jobs that cannot checkpoint only when checkpoints cannot
@@ -590,6 +593,9 @@ including when both roles share a filesystem.
   the same slot. The CRIU VM test does so for both engines, and the VM test
   kills a DMTCP job for memory during a dump, after which it goes on from its
   last checkpoint. Its record then no longer says that it ran out of memory.
+- [ ] If the worker chooses a job that is already suspended because it
+  outgrew its size and could not be saved, stop counting its memory as about
+  to be freed.
 
 ### 8.4. CPU responsiveness
 

@@ -236,6 +236,40 @@ pub fn own(dir: &Path, group: &crate::resources::Budget) -> Option<u64> {
     // It could have begun to move meanwhile.
     (!parked()).then_some(held)
 }
+/// What the job in DIR had to save when its last image was complete, in bytes,
+/// after the image's time.
+const SAVED: &str = "saved_bytes";
+
+/// What a dump of the job in DIR has to save now if the job HOLDS this much
+/// memory. GPU state on the device comes on top.
+fn to_dump(dir: &Path, holds: u64) -> u64 {
+    if dir.join(queue::GPU_PARKED).exists() {
+        holds
+    } else {
+        holds.saturating_add(number(dir, queue::VRAM_BYTES))
+    }
+}
+
+/// How large the next image of the job in DIR may get if the job HOLDS this
+/// much memory. The LAST one, as checkpoint gives it, shows how well it
+/// compresses, but can be from long before the job grew.
+pub fn next_image(dir: &Path, last: (u64, Option<SystemTime>), holds: u64) -> u64 {
+    let now = to_dump(dir, holds);
+    let (size, Some(written)) = last else {
+        return now;
+    };
+    let record = read(dir, SAVED);
+    let then = record
+        .split_once(' ')
+        .filter(|(image, _)| *image == queue::nanos(written).to_string())
+        .and_then(|(_, bytes)| bytes.parse::<u64>().ok())
+        .filter(|&then| then > 0);
+    match then {
+        Some(then) => ((size as f64 / then as f64 * now as f64) as u64).min(now.max(size)),
+        None => now,
+    }
+}
+
 /// The most VRAM that a GPU job occupied.
 pub const PEAK_VRAM: &str = "peak_vram_bytes";
 /// The CPU time a job used in its busiest stretch, as a percentage of one
@@ -292,6 +326,9 @@ pub struct Usage<'a> {
     energy: energy::Meter,
     /// When to record its energy next, in milliseconds.
     record_energy: u64,
+    /// When the last image was written of which the job's records tell what
+    /// went into it.
+    image: Option<SystemTime>,
 }
 impl<'a> Usage<'a> {
     pub fn new(
@@ -319,6 +356,7 @@ impl<'a> Usage<'a> {
             gpu: gpu.then_some(0),
             energy: energy::Meter::new(dir, gpu),
             record_energy: 0,
+            image: None,
         }
     }
     /// Leave TIME out of the job's running time.
@@ -370,7 +408,9 @@ impl<'a> Usage<'a> {
                     "peak_bytes",
                     number(&g.path, "memory.peak").max(number(self.dir, "peak_bytes")),
                 );
-                put(self.dir, HELD, g.held());
+                let held = g.held();
+                put(self.dir, HELD, held);
+                self.follow_images(held);
                 // The kernel keeps no peak of this, so a sample can miss one.
                 if let Some(own) = own(self.dir, g) {
                     put(self.dir, PEAK_HELD, own.max(number(self.dir, PEAK_HELD)));
@@ -382,6 +422,21 @@ impl<'a> Usage<'a> {
             }
         }
         self.limit > 0 && runtime / 1000 >= self.limit
+    }
+
+    /// Once the job has a new image, record what the job had to save, given
+    /// what it HOLDS. A job that is still being restored holds less.
+    fn follow_images(&mut self, holds: u64) {
+        let written = checkpoint(self.dir).1;
+        if written == self.image || crate::snapshot::restoring(&self.dir.join("compute/jobs/task"))
+        {
+            return;
+        }
+        self.image = written;
+        if let Some(written) = written {
+            let record = format!("{} {}", queue::nanos(written), to_dump(self.dir, holds));
+            let _ = queue::publish(self.dir, SAVED, record.as_bytes());
+        }
     }
 
     /// Measure a GPU job's VRAM now and return it. Keep room for that much
@@ -1218,5 +1273,36 @@ mod tests {
             "waiting for auto: no worker can run it (b: only 2 CPUs)"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_next_image_grows_with_the_job() {
+        let job = std::env::temp_dir().join(format!("compute-image-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&job);
+        let task = job.join("compute/jobs/task");
+        fs::create_dir_all(&task).unwrap();
+        let next_image = |dir: &Path, holds| super::next_image(dir, checkpoint(dir), holds);
+        // Without an image, what the job holds has to do.
+        assert_eq!(next_image(&job, 1000), 1000);
+        fs::write(task.join("ckpt_a.dmtcp"), [0; 100]).unwrap();
+        let mut usage = Usage::new(&job, None, 0, false, false);
+        assert_eq!(next_image(&job, 1000), 1000);
+        // The job had 400 bytes to save, on the device or not.
+        fs::write(job.join(queue::VRAM_BYTES), "300").unwrap();
+        usage.follow_images(100);
+        assert_eq!(next_image(&job, 100), 100);
+        assert_eq!(next_image(&job, 500), 200);
+        fs::write(job.join(queue::GPU_PARKED), "").unwrap();
+        assert_eq!(next_image(&job, 800), 200);
+        // A job that has only begun to come back is no measure.
+        fs::write(task.join("restoring"), "").unwrap();
+        usage.image = None;
+        usage.follow_images(1);
+        assert_eq!(next_image(&job, 800), 200);
+        // One of an image that has been replaced says nothing about the new.
+        fs::write(job.join(SAVED), "1 400").unwrap();
+        assert_eq!(next_image(&job, 800), 800);
+        drop(usage);
+        fs::remove_dir_all(&job).unwrap();
     }
 }
