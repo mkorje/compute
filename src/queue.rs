@@ -1813,10 +1813,12 @@ fn pause_running(
             ))
         }
         Err(why) => {
-            if !dir.join(GPU_HELD).exists() {
+            // Status reads the file, so publish it before the log says so.
+            let first = !dir.join(GPU_HELD).exists();
+            let _ = publish(dir, GPU_HELD, why.as_bytes());
+            if first {
                 note(dir, &format!("GPU state stays on the device: {why}"));
             }
-            let _ = publish(dir, GPU_HELD, why.as_bytes());
             None
         }
     };

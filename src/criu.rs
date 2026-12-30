@@ -887,13 +887,14 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
             }))
         }
         Err(why) => {
-            if job
+            // Status reads the file, so publish it before the log says so.
+            let first = job
                 .as_deref()
-                .is_some_and(|job| !job.join(queue::GPU_HELD).exists())
-            {
+                .is_some_and(|job| !job.join(queue::GPU_HELD).exists());
+            held(Some(&why));
+            if first {
                 eprintln!("compute: GPU state stays on the device: {why}");
             }
-            held(Some(&why));
             None
         }
     };
