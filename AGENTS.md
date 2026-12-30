@@ -151,6 +151,9 @@ All client jobs go through one scheduler.
   GPU slot has a separate service. The pending lock protects assignment,
   and job directory locks track running jobs. GPU jobs require --gpu and
   reserve device zero exclusively among queued jobs.
+- Decide how a running job pauses from one reading of the markers and the
+  monitor, as Pause::read does. A pause can lift between two readings, and
+  a GPU pause would then pass for a full one, which stops the job.
 - src/jobs.rs owns job controls, metrics and retention. `held_bytes` leaves
   out the page cache that `memory_bytes` counts, as admission does. Use it
   wherever memory is compared with what the host has available. Automatic

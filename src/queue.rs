@@ -564,16 +564,31 @@ fn automatic_pause() -> Option<Vec<u8>> {
         .filter(|pause| pause != b"--gpu" || env::var("COMPUTE_SLOT").as_deref() == Ok("gpu"))
 }
 
+/// The queue-wide manual pause: `--gpu` for GPU jobs only, or anything else
+/// for all. One that cannot be read, as when root wrote it, holds them all.
+fn manual_pause(root: &Path) -> Option<Vec<u8>> {
+    match fs::read(root.join("paused")) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        mode => Some(mode.unwrap_or_default()),
+    }
+}
+
 pub fn gpu_pause(root: &Path) -> bool {
-    gpu_paused(fs::read(root.join("paused")).ok())
+    gpu_paused(manual_pause(root))
 }
 
 /// Whether the monitor or the queue-wide MANUAL pause parks GPU jobs only.
 pub fn gpu_paused(manual: Option<Vec<u8>>) -> bool {
-    let automatic = automatic_pause();
-    // A full pause wins if both a user and the monitor have requested one.
+    gpu_only(manual.as_deref(), automatic_pause().as_deref())
+}
+
+// A full pause wins if both a user and the monitor have requested one.
+fn gpu_only(manual: Option<&[u8]>, automatic: Option<&[u8]>) -> bool {
     (manual.is_some() || automatic.is_some())
-        && manual.iter().chain(&automatic).all(|mode| mode == b"--gpu")
+        && [manual, automatic]
+            .iter()
+            .flatten()
+            .all(|mode| *mode == b"--gpu")
 }
 
 /// Where the drain mirrors the queue-wide pause for a CRIU supervisor, which
@@ -584,7 +599,7 @@ fn mirror_pause(root: &Path, mirrored: &mut Option<Option<Vec<u8>>>) -> io::Resu
     let Some(runtime) = crate::shutdown::runtime() else {
         return Ok(());
     };
-    let manual = fs::read(root.join("paused")).ok();
+    let manual = manual_pause(root);
     if mirrored.as_ref() == Some(&manual) {
         return Ok(());
     }
@@ -607,10 +622,10 @@ pub fn paused(root: &Path) -> bool {
 /// manual pause of GPU jobs, or monitor:REASON. A manual pause wins, since
 /// only someone can end it.
 pub fn pause_cause(root: &Path) -> Option<String> {
-    match fs::read(root.join("paused")) {
-        Ok(mode) if mode == b"--gpu" => Some("manual-gpu".into()),
-        Ok(_) => Some("manual".into()),
-        Err(_) => automatic_pause().and_then(|_| monitor_cause()),
+    match manual_pause(root) {
+        Some(mode) if mode == b"--gpu" => Some("manual-gpu".into()),
+        Some(_) => Some("manual".into()),
+        None => automatic_pause().and_then(|_| monitor_cause()),
     }
 }
 
@@ -636,15 +651,53 @@ pub fn pause_holds(root: &Path, dir: &Path) -> bool {
     pause_wanted(root, dir) || (!dir.join("started").exists() && paused(root))
 }
 
-/// Whether a running job should pause. A pause for memory alone stops
-/// only the jobs the worker chose to free it.
+/// Whether a running job should pause.
 fn pause_wanted(root: &Path, dir: &Path) -> bool {
-    root.join("paused").exists()
-        || dir.join("paused").exists()
-        || match automatic_pause() {
-            Some(mode) if mode == crate::pressure::MEMORY => dir.join(EVICT).exists(),
-            other => other.is_some(),
-        }
+    Pause::read(root, dir).is_some()
+}
+
+/// How a running job should pause.
+#[derive(Debug, PartialEq)]
+struct Pause {
+    /// Only its GPU state leaves the device.
+    gpu: bool,
+    /// The worker chose it to free memory.
+    evicting: bool,
+}
+
+impl Pause {
+    /// Read each source once. A pause can lift at any moment, and a second
+    /// reading that misses it would make a GPU pause look like a full one,
+    /// which checkpoints and stops the job.
+    fn read(root: &Path, dir: &Path) -> Option<Self> {
+        Self::decide(
+            dir.join("paused").exists(),
+            manual_pause(root).as_deref(),
+            automatic_pause().as_deref(),
+            || dir.join(EVICT).exists(),
+        )
+    }
+
+    /// Combine a pause of the job alone, the queue-wide MANUAL pause and the
+    /// monitor's AUTOMATIC one. A pause for memory alone stops only the jobs
+    /// the worker chose to free it.
+    fn decide(
+        job: bool,
+        manual: Option<&[u8]>,
+        automatic: Option<&[u8]>,
+        chosen: impl FnOnce() -> bool,
+    ) -> Option<Self> {
+        let evicting = !job && manual.is_none() && automatic == Some(crate::pressure::MEMORY);
+        let wanted = if evicting {
+            chosen()
+        } else {
+            job || manual.is_some() || automatic.is_some()
+        };
+        wanted.then(|| Self {
+            gpu: !job && gpu_only(manual, automatic),
+            evicting,
+        })
+    }
 }
 
 /// A running job that the worker could pause to free memory.
@@ -1615,11 +1668,11 @@ fn watch(
         if checkpointed && let Some(outcome) = preflight.check(dir, child)? {
             return Ok(outcome);
         }
-        if pause_wanted(root, dir)
+        if let Some(pause) = Pause::read(root, dir)
             && !crate::shutdown::stopping()
             // CRIU must serialize the GPU transition with its own periodic dumps.
-            && !(criu && gpu_pause(root) && !dir.join("paused").exists())
-            && let Some(outcome) = pause_running(root, dir, child, checkpointed, usage)?
+            && !(criu && pause.gpu)
+            && let Some(outcome) = pause_running(root, dir, child, checkpointed, pause, usage)?
         {
             return Ok(outcome);
         }
@@ -1714,12 +1767,9 @@ fn pause_running(
     dir: &Path,
     child: &mut Child,
     checkpointed: bool,
+    Pause { gpu, evicting }: Pause,
     usage: &crate::jobs::Usage<'_>,
 ) -> Result<Option<Outcome>> {
-    let gpu = gpu_pause(root) && !dir.join("paused").exists();
-    let evicting = !root.join("paused").exists()
-        && !dir.join("paused").exists()
-        && automatic_pause().as_deref() == Some(crate::pressure::MEMORY);
     if evicting {
         note(dir, "chosen to free memory");
     }
@@ -2546,6 +2596,64 @@ mod tests {
     fn submission(args: &[&str]) -> Result<Submission> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         decode(&submit(&args)?.job.encode())
+    }
+
+    #[test]
+    fn one_reading_decides_how_a_job_pauses() {
+        let gpu = Some(Pause {
+            gpu: true,
+            evicting: false,
+        });
+        let full = Some(Pause {
+            gpu: false,
+            evicting: false,
+        });
+        let evict = Some(Pause {
+            gpu: false,
+            evicting: true,
+        });
+        for (job, manual, automatic, chosen, expected) in [
+            // A pause that has lifted is none at all, never a full one.
+            (false, None, None, true, &None),
+            (false, None, Some("--gpu"), false, &gpu),
+            (false, Some("--gpu"), None, false, &gpu),
+            (false, Some("--gpu"), Some("--gpu"), false, &gpu),
+            (false, Some(""), Some("--gpu"), false, &full),
+            (false, Some("--gpu"), Some("pressure"), false, &full),
+            (true, Some("--gpu"), Some("--gpu"), false, &full),
+            (false, None, Some("memory"), false, &None),
+            (false, None, Some("memory"), true, &evict),
+            (false, Some(""), Some("memory"), true, &full),
+            (true, None, Some("memory"), true, &full),
+        ] {
+            let manual = manual.map(str::as_bytes);
+            let automatic = automatic.map(str::as_bytes);
+            let pause = Pause::decide(job, manual, automatic, || chosen);
+            assert_eq!(&pause, expected, "{job} {manual:?} {automatic:?} {chosen}");
+        }
+    }
+
+    #[test]
+    fn a_manual_pause_that_cannot_be_read_holds_every_job() {
+        let root = env::temp_dir().join(format!("compute-unreadable-{}", std::process::id()));
+        let job = root.join("job");
+        fs::create_dir_all(&job).unwrap();
+        let none = manual_pause(&root);
+        publish(&root, "paused", b"--gpu").unwrap();
+        let gpu = manual_pause(&root);
+        // Reading a directory fails even as root, which ignores file modes.
+        fs::remove_file(root.join("paused")).unwrap();
+        fs::create_dir(root.join("paused")).unwrap();
+        let (pause, parks) = (Pause::read(&root, &job), gpu_pause(&root));
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(none, None);
+        assert_eq!(gpu.as_deref(), Some(&b"--gpu"[..]));
+        let full = Pause {
+            gpu: false,
+            evicting: false,
+        };
+        assert_eq!(pause, Some(full));
+        assert!(!parks);
     }
 
     #[test]
