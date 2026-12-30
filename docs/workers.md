@@ -467,10 +467,11 @@ but an enabled external threshold parks GPU work if it goes on.
 Free VRAM below `gpu.reserveMiB` parks GPU work. While a GPU job runs, the
 monitor reads the free VRAM four times a second, so that it need not wait
 for the next sample when other programs suddenly take VRAM. A job that grows
-by itself waits for that sample. `gpu.maxWatts` parks GPU work too, while
-`gpu.maxTempC` checkpoints and pauses everything. These and the VRAM
-reserve stay active in unlimited mode. A CPU job can keep running while the
-GPU job is parked.
+by itself waits for that sample, and one that [takes nearly all
+VRAM](resources.md#gpus) may stay parked for good. `gpu.maxWatts` parks GPU
+work too, while `gpu.maxTempC` checkpoints and pauses everything. These and
+the VRAM reserve stay active in unlimited mode. A CPU job can keep running
+while the GPU job is parked.
 
 `gpuProcesses` matches exact Linux task names outside compute, up to 15
 characters. Even an idle match parks GPU jobs, while CPU jobs may still

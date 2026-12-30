@@ -2249,6 +2249,7 @@ fn watch(
             let spared = requests.check.as_ref().map(|check| check.process.id());
             supervise::reap_orphans(&[child.id(), spared.unwrap_or(0)])?;
             relieve(root);
+            explain_vram(dir, &mut usage.explained);
             if usage.contained
                 && let Some(group) = usage.group()
                 && let Err(err) = contain(root, dir, group)
@@ -2350,6 +2351,28 @@ fn watch(
             }
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Say once in the log of the GPU job in DIR if it is parked and only its own
+/// size keeps it from returning, since that may never end by itself.
+fn explain_vram(dir: &Path, explained: &mut bool) {
+    use crate::resources::gib;
+    if *explained || env::var("COMPUTE_SLOT").as_deref() != Ok("gpu") {
+        return;
+    }
+    if let Some((held, room)) = crate::pressure::too_much_vram() {
+        *explained = true;
+        note(
+            dir,
+            &format!(
+                "parked, since the job took {} of VRAM and only {} fit beside other programs \
+                 and what this worker keeps free for them. It may never go on. Cancel it, and \
+                 limit the VRAM that its program takes",
+                gib(held),
+                gib(room)
+            ),
+        );
     }
 }
 
@@ -2745,6 +2768,7 @@ fn pause_running(
     // ExecStop needs a running job to checkpoint it.
     while pause_wanted(root, dir) && (!gpu || gpu_pause(root)) && !crate::shutdown::stopping() {
         spare();
+        explain_vram(dir, &mut usage.explained);
         // Suspension frees nothing, so the worker chooses other jobs too. It
         // can also choose one that was suspended for another reason before.
         if fs::read(dir.join(EVICT)).is_ok_and(|mark| mark.is_empty()) {

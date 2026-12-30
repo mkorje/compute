@@ -257,6 +257,9 @@ pub(super) struct Monitor {
     parked_mib: f64,
     // What the job held in the last sample that could tell.
     own_mib: f64,
+    // What other programs held before the job took any, or less if some of
+    // them have ended since.
+    others_mib: Option<f64>,
     // For how many more samples the encoder's and decoder's load can be the
     // job's own.
     plays: usize,
@@ -285,6 +288,7 @@ impl Default for Monitor {
             proc: "/proc".into(),
             parked_mib: 0.,
             own_mib: 0.,
+            others_mib: None,
             plays: 0,
             recent: VecDeque::new(),
             device: Device::default(),
@@ -544,6 +548,7 @@ impl Monitor {
             metric(p.map(|v| v.video)),
             p.map_or("unknown", |_| demand.name()),
         );
+        let previous = self.own_mib;
         if !running {
             (self.parked_mib, self.own_mib) = (0., 0.);
         }
@@ -556,11 +561,12 @@ impl Monitor {
             threshold.is_some_and(|max| value.is_none_or(|n| n >= max))
         };
         let least = limits.reserve.map(|min| min + required);
+        let short = least.is_some_and(|least| free.is_none_or(|n| n < least));
         let response = if high(temp, limits.temp) {
             Response(Level::Hold, "gpu-temperature")
         } else if high(power, limits.power) {
             Response(Level::Park, "gpu-power")
-        } else if least.is_some_and(|least| free.is_none_or(|n| n < least)) {
+        } else if short {
             Response(Level::Park, "vram-reserve")
         } else if mode == "unlimited" {
             Response::default()
@@ -577,6 +583,29 @@ impl Monitor {
             self.parked_mib = 0.;
         }
         self.alarm = least.filter(|_| running && response == Response::default());
+        if let (Some(p), Some(free), Some(total)) = (p, free, self.device.total) {
+            let total = total as f64 / (1 << 20) as f64;
+            // The device answers before the processes. A program of the job that
+            // ended in between held VRAM in the last sample too.
+            if self.parked_mib == 0. {
+                // The smaller reading can only make others seem to hold more.
+                let others = (total - free - p.own_mib.min(previous)).max(0.);
+                self.others_mib = if p.own_mib == 0. && previous == 0. {
+                    Some(others)
+                } else {
+                    // They can also have ended while the job runs.
+                    self.others_mib.map(|known| known.min(others))
+                };
+            }
+            // Whatever others have taken since can become free again.
+            let room = (self.others_mib.zip(limits.reserve))
+                .map(|(others, reserve)| (total - others - reserve).max(0.))
+                .filter(|&room| short && self.parked_mib > room);
+            if let Some(room) = room {
+                let held = self.parked_mib;
+                summary.push_str(&format!(" {JOB_VRAM}={held:.0} {ROOM}={room:.0}"));
+            }
+        }
         if p.is_none() {
             summary.push_str(" pmon=unavailable");
         }
@@ -587,6 +616,11 @@ impl Monitor {
         }
     }
 }
+
+/// What a parked job held that is too large even beside what other programs
+/// held before it, and what would fit beside that, both in MiB.
+pub const JOB_VRAM: &str = "gpu_job_mib";
+pub const ROOM: &str = "gpu_room_mib";
 
 #[derive(Default)]
 struct Limits {
@@ -915,6 +949,53 @@ mod tests {
         assert_eq!(sample("500", 4096.), Level::Park);
         assert_eq!(sample("4596", 0.), Level::Park);
         assert_eq!(sample("5120", 0.), Level::Run);
+    }
+
+    #[test]
+    fn a_job_that_its_own_size_keeps_parked_is_told_apart() {
+        // Whether it parks, and what the state then says of the job.
+        let sample = |m: &mut Monitor, free: u32, own_mib| {
+            let known = Processes {
+                own_mib,
+                ..Default::default()
+            };
+            let limits = Limits {
+                reserve: Some(1024.),
+                ..Default::default()
+            };
+            let device = Device::parse(&format!("{free},99,90,50,0,0,8192"));
+            let reading = m.evaluate(device, Some(known), true, "background", limits);
+            let says = reading.summary.split_once(" gpu_job_mib=");
+            let says = says.map(|(_, says)| says.to_owned());
+            (reading.response.0 == Level::Park, says)
+        };
+        // A desktop and a model hold more than the reserve.
+        let mut m = Monitor::default();
+        assert_eq!(sample(&mut m, 6192, 0.), (false, None));
+        let too_large = (true, Some("6000 gpu_room_mib=5168".to_owned()));
+        assert_eq!(sample(&mut m, 192, 6000.), too_large);
+        assert_eq!(sample(&mut m, 6192, 0.), too_large);
+        // A game that takes the rest changes nothing about that.
+        assert_eq!(sample(&mut m, 3000, 0.), too_large);
+        // One of its programs ends during a sample, and the next begins.
+        let mut m = Monitor::default();
+        for (free, own) in [(6192, 0.), (1192, 5000.), (1192, 0.), (1192, 5000.)] {
+            assert_eq!(sample(&mut m, free, own), (false, None));
+        }
+        assert_eq!(sample(&mut m, 700, 5000.), (true, None));
+        // The model unloads after the job has begun, and the job grows.
+        let mut m = Monitor::default();
+        for (free, own) in [(6192, 0.), (5892, 300.), (7892, 300.), (2192, 6000.)] {
+            assert_eq!(sample(&mut m, free, own), (false, None));
+        }
+        assert_eq!(sample(&mut m, 700, 6000.), (true, None));
+        // This job runs well until a game takes the rest, and returns after it.
+        let mut m = Monitor::default();
+        assert_eq!(sample(&mut m, 6192, 0.), (false, None));
+        assert_eq!(sample(&mut m, 1192, 5000.), (false, None));
+        assert_eq!(sample(&mut m, 700, 5000.), (true, None));
+        assert_eq!(sample(&mut m, 5700, 0.), (true, None));
+        assert_eq!(sample(&mut m, 6192, 0.), (false, None));
     }
 
     /// A monitor of a job that holds VRAM on a test double of the device.

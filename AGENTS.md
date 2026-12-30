@@ -516,6 +516,10 @@ All client jobs go through one scheduler.
   other programs took it below the reserve. Never park early for what the job
   took itself, or its own short peaks would stop it. An early decision keeps
   the last sample and the job's footprint in it.
+- A job that is too large beside what other programs held before it would stay
+  parked without a reason that anyone sees. The monitor reports it in its
+  state, and the job's drain explains it in the log. Leave out what others
+  took later, such as a game, since the job returns after that.
 - Everything outside compute.slice has priority, and compute's own stalls
   never pause it. worker.automatic.enable alone should give a sensible
   worker: the module defaults every threshold, and src/resources.rs

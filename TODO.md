@@ -726,9 +726,8 @@ exchanged 114 KB in 1.2 seconds.
   The external estimate is now capped at the device's utilization. Such
   parks took 7% of that day, and between 0.2% and 2.1% of each of the five
   days after the cap was in use.
-- [ ] Decide what to do with a job that takes so much VRAM by itself that
-  less than the reserve is left, as TensorFlow does by default. It is parked,
-  and never finds room to return.
+- [x] Explain in its log why a job stays parked that takes so much VRAM by
+  itself that less than the reserve is left, as TensorFlow does by default.
 - [ ] Validate CUDA parking and video workloads separately. Measure
   service latency before adding optional health signals or coordinating
   with a model server's loading. Start with a model that stays resident.

@@ -100,6 +100,11 @@ pkgs.testers.runNixOSTest {
               # The driver counts nothing for this process.
               echo "0 4242 C+G 0 - 0 0 - - 400 0 browser"
             fi
+            # A process and its VRAM in MiB.
+            if test -e /etc/compute-test-hog; then
+              read -r pid took < /etc/compute-test-hog
+              echo "0 $pid C 50 - 0 0 - - $took 0 train"
+            fi
             ;;
           # Follows the free VRAM, which only this reports as lost.
           *--loop-ms*) while cat /etc/compute-test-loss 2>/dev/null || echo 8192; do sleep 0.2; done;;
@@ -112,7 +117,9 @@ pkgs.testers.runNixOSTest {
           *)
             enc=0 dec=0
             if test -e /run/video; then enc=85; elif test -e /run/decoder; then dec=40; fi
-            echo "8192, 98, 90.25, 61.5, $enc, $dec"
+            took=0
+            if test -e /etc/compute-test-hog; then read -r _ took < /etc/compute-test-hog; fi
+            echo "$((8192 - took)), 98, 90.25, 61.5, $enc, $dec, 8192"
             ;;
         esac
       ''
@@ -376,6 +383,21 @@ pkgs.testers.runNixOSTest {
           # It repeats what it did after the image, and leaves nothing out.
           t.assertEqual(sorted(set(steps)), list(range(1, 301)))
           t.assertGreater(len(steps), 300)
+
+      with subtest("a job that takes nearly all VRAM learns why it is parked"):
+          greedy_id = user("submit --gpu --cpus 1 --memory 128M --criu --interval 3600 -- ${command}")
+          greedy = f"{root}/{greedy_id}"
+          wait(f"grep -qx 10 {greedy}/log")
+          worker.succeed(f"echo $(cat {greedy}/compute/jobs/task/pid) 7900 > /etc/compute-test-hog")
+          wait(f"test -e {greedy}/home/parked-pid")
+          # The device has 8 GiB, of which 512 MiB are kept free.
+          why = "parked, since the job took 7.7 GiB of VRAM and only 7.5 GiB fit"
+          wait(f"grep -q '{why}' {greedy}/log")
+          worker.succeed("sleep 3", f"test $(grep -c '{why}' {greedy}/log) = 1")
+          user(f"cancel {greedy_id}")
+          wait(f"grep -qx cancelled {greedy}/result")
+          worker.succeed("rm /etc/compute-test-hog")
+          wait("grep -q '^action=run' /run/compute-pressure/state")
 
       with subtest("a job whose VRAM is taken before it starts never starts"):
           # Submission checks the VRAM too, so it goes before the queue resumes.

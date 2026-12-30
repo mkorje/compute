@@ -313,6 +313,13 @@ outside compute can still use VRAM. At launch the worker checks VRAM
 again and sets `CUDA_VISIBLE_DEVICES` to the GPU's UUID. A failed check
 fails the job.
 
+The [monitor](workers.md#yielding-the-gpu) keeps some VRAM free for other
+programs. A job that takes so much that less is left is parked, and may
+never go on if those programs hold as much as when it started. Its log then
+says so. Cancel such a job and limit what its program takes. TensorFlow, for
+example, takes nearly all free VRAM when it starts, unless
+`TF_FORCE_GPU_ALLOW_GROWTH=true` is set.
+
 `--gpu` jobs checkpoint with CRIU, which needs `worker.criu.enable`, unless
 they are submitted with `--no-checkpoint`. See
 [GPU jobs and CRIU](checkpoints.md#gpu-jobs-and-criu).

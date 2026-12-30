@@ -175,6 +175,21 @@ pub fn pause() -> Option<Vec<u8>> {
     }
 }
 
+/// The VRAM that the parked GPU job took and what would fit, in bytes, if only
+/// its own size keeps it from returning.
+pub fn too_much_vram() -> Option<(u64, u64)> {
+    vram_of(&summary())
+}
+
+fn vram_of(state: &str) -> Option<(u64, u64)> {
+    let bytes = |name| {
+        let mut fields = state.split_whitespace();
+        let mib = fields.find_map(|field| field.strip_prefix(name)?.strip_prefix('='))?;
+        Some(mib.parse::<u64>().ok()? << 20)
+    };
+    Some((bytes(gpu::JOB_VRAM)?, bytes(gpu::ROOM)?))
+}
+
 /// Why the monitor pauses jobs, such as io-pressure, or None while it lets
 /// them run.
 pub fn reason() -> Option<String> {
@@ -632,6 +647,13 @@ mod tests {
         );
         assert_eq!(pct("quiet", Run), 25);
         assert_eq!(pct("quiet", Throttle), 10);
+    }
+    #[test]
+    fn a_state_can_tell_that_a_job_took_too_much_vram() {
+        let state = "action=park mode=background reason=vram-reserve gpu_free_mib=200";
+        assert_eq!(vram_of(state), None);
+        let state = format!("{state} gpu_job_mib=7900 gpu_room_mib=7168\n");
+        assert_eq!(vram_of(&state), Some((7900 << 20, 7168 << 20)));
     }
     #[test]
     fn memory_alone_asks_for_its_shortfall() {

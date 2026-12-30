@@ -378,6 +378,8 @@ pub struct Usage<'a> {
     pub limit: u64,
     /// Whether to keep the job from outgrowing its expected size.
     pub contained: bool,
+    /// Whether the log says that the job took too much VRAM to return.
+    pub explained: bool,
     /// The time the job spent held for others, which its limit leaves out.
     waited: Duration,
     /// When to measure a GPU job's VRAM next, in milliseconds.
@@ -411,6 +413,7 @@ impl<'a> Usage<'a> {
             queued: 0,
             limit,
             contained: false,
+            explained: false,
             waited: Duration::ZERO,
             gpu: gpu.then_some(0),
             energy: energy::Meter::new(dir, gpu),
