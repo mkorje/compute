@@ -12,9 +12,9 @@ use crate::queue::{self, Submission, publish};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_int};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -581,7 +581,9 @@ fn follow(host: &OsStr, command: &[OsString]) -> Result<()> {
     loop {
         let known = read(&dir, host);
         let known = Some(known.trim()).filter(|name| is_cursor(name));
-        let mut stream = Stream::open(host, known, offline)?;
+        let since = known.iter().flat_map(|cursor| ["--since", cursor]);
+        let args: Vec<_> = ["--raw"].into_iter().chain(since).collect();
+        let mut stream = crate::client::Stream::open(host, "events", &args, offline)?;
         let mut connected = false;
         let mut lines = Vec::new();
         for line in stream.output.take().into_iter().flat_map(BufRead::lines) {
@@ -618,49 +620,6 @@ fn follow(host: &OsStr, command: &[OsString]) -> Result<()> {
         }
         std::thread::sleep(Duration::from_secs(delay));
         delay = (delay * 2).min(60);
-    }
-}
-
-/// A connection that ends with this value.
-struct Stream {
-    ssh: Child,
-    output: Option<BufReader<ChildStdout>>,
-}
-
-impl Stream {
-    /// Follow the events on HOST after CURSOR. QUIET hides why SSH fails.
-    fn open(host: &str, cursor: Option<&str>, quiet: bool) -> Result<Self> {
-        let mut ssh = Command::new("ssh");
-        ssh.arg("-T");
-        // Nobody is there to answer a prompt, and a suspended laptop must
-        // notice that its connection has gone. A key that may only follow
-        // events must not lend its connection to other commands.
-        for option in [
-            "BatchMode=yes",
-            "ControlPath=none",
-            "ConnectTimeout=15",
-            "ServerAliveInterval=15",
-            "ServerAliveCountMax=4",
-        ] {
-            ssh.args(["-o", option]);
-        }
-        ssh.args(["--", host, "compute", "scheduler", "events", "--raw"])
-            .args(cursor.iter().flat_map(|cursor| ["--since", cursor]))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped());
-        if quiet {
-            ssh.stderr(Stdio::null());
-        }
-        let mut ssh = ssh.spawn()?;
-        let output = ssh.stdout.take().map(BufReader::new);
-        Ok(Self { ssh, output })
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        let _ = self.ssh.kill();
-        let _ = self.ssh.wait();
     }
 }
 

@@ -2,10 +2,10 @@ use crate::{queue, select, transfer};
 use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 use crate::help::usage;
 use crate::validate_name;
@@ -16,6 +16,56 @@ pub fn on_scheduler(host: &OsStr, verb: &str) -> Command {
     let mut ssh = Command::new("ssh");
     ssh.arg("--").arg(host).args(["compute", "scheduler", verb]);
     ssh
+}
+
+/// The output of a scheduler's command that goes on for ever, such as one
+/// that follows events, with nobody there. The connection ends with this
+/// value.
+pub struct Stream {
+    pub ssh: Child,
+    pub output: Option<BufReader<ChildStdout>>,
+}
+
+/// `compute scheduler VERB` on the scheduler HOST, for a service or a status
+/// bar. Nobody is there to answer a prompt, and a suspended laptop must
+/// notice that its connection has gone. A key that may only read events must
+/// not lend its connection to other commands.
+pub fn unattended(host: &OsStr, verb: &str) -> Command {
+    let mut ssh = Command::new("ssh");
+    ssh.arg("-T");
+    for option in [
+        "BatchMode=yes",
+        "ControlPath=none",
+        "ConnectTimeout=15",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=4",
+    ] {
+        ssh.args(["-o", option]);
+    }
+    ssh.arg("--").arg(host).args(["compute", "scheduler", verb]);
+    ssh.stdin(Stdio::null());
+    ssh
+}
+
+impl Stream {
+    /// Run `compute scheduler VERB ARGS` on HOST. QUIET hides why SSH fails.
+    pub fn open(host: &str, verb: &str, args: &[&str], quiet: bool) -> std::io::Result<Self> {
+        let mut ssh = unattended(host.as_ref(), verb);
+        ssh.args(args).stdout(Stdio::piped());
+        if quiet {
+            ssh.stderr(Stdio::null());
+        }
+        let mut ssh = ssh.spawn()?;
+        let output = ssh.stdout.take().map(BufReader::new);
+        Ok(Self { ssh, output })
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self.ssh.kill();
+        let _ = self.ssh.wait();
+    }
 }
 
 pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error>> {
