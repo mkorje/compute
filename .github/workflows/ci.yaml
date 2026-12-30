@@ -8,8 +8,11 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# A new push replaces the run of a pull request, but every run on main
+# finishes, so that a red mark there means a failure. Runs on main need a
+# group each, since a group also cancels the runs that wait in it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 env:
   SYSTEM: x86_64-linux
