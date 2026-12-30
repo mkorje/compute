@@ -131,14 +131,14 @@ pub enum Held<'a> {
 }
 
 /// Copy INPUT to the upload TOKEN, and send only what differs from what the
-/// receiver has HELD.
+/// receiver has HELD. Returns whether it had anything.
 pub fn stage_as(
     token: &str,
     root: &str,
     host: Option<&OsStr>,
     input: &Path,
     held: Held,
-) -> Result<()> {
+) -> Result<bool> {
     let input = input.canonicalize()?;
     if !input.is_dir() {
         return Err("input must be a directory".into());
@@ -190,13 +190,20 @@ pub fn stage_as(
         }
         return Err(err);
     }
-    Ok(())
+    Ok(based)
 }
 
 /// A worker's copy of the original inputs that jobs with ORIGIN share, kept
 /// beside the queue where jobs cannot read it.
 fn cached(origin: &str) -> PathBuf {
     queue::root().join(format!(".input-{origin}"))
+}
+
+/// The original inputs of ORIGIN, if this worker keeps them.
+pub fn kept(origin: &str) -> Option<PathBuf> {
+    let tree = cached(origin).join("tree");
+    let found = queue::is_id(origin) && tree.symlink_metadata().is_ok_and(|m| m.is_dir());
+    found.then_some(tree)
 }
 
 fn shared(origin: &str, key: &str) -> Result<()> {
@@ -224,11 +231,7 @@ pub fn reuse(origin: &str, key: &str) -> Result<()> {
     let lock = crate::reclaim::upload_lock(&root)?;
     lock.lock_shared()?;
     crate::storage::check(&root, 0)?;
-    let cache = cached(origin);
-    let tree = cache.join("tree");
-    if !tree.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return Err("no kept inputs".into());
-    }
+    let tree = kept(origin).ok_or("no kept inputs")?;
     let upload = root.join(format!(".upload-{key}"));
     if upload.symlink_metadata().is_ok() {
         return Err("upload already exists".into());

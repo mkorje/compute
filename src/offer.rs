@@ -323,25 +323,42 @@ pub fn latest(root: &Path, source: &str) -> io::Result<Option<(PathBuf, PathBuf)
         .find_map(|dir| crate::scheduler::inputs(&dir).map(|tree| (dir, tree))))
 }
 
-/// On the scheduler, set the inputs of the last job from the source NAME aside
-/// for the upload KEY, so that rsync links the files which are still the same.
-/// Nobody changes those in place. Returns whether there are any.
-pub fn set_aside(root: &Path, name: &str, key: &str) -> Result<bool> {
+/// Set inputs that resemble the upload KEY aside for it, so that rsync links the
+/// files which are still the same. On the scheduler, NAME is the source of the
+/// upload, and nobody changes the last inputs from there in place. On a worker,
+/// NAME is the origin of inputs that it keeps, and the job may change what it
+/// gets, so copy them. The upload takes BYTES of the FREE space. Returns
+/// whether there are any.
+pub fn set_aside(root: &Path, name: &str, key: &str, bytes: u64, free: u64) -> Result<bool> {
     crate::scheduler::token(key)?;
-    if !queue::scheduling() {
-        return Ok(false);
-    }
-    let Some((_, tree)) = latest(root, name)? else {
-        return Ok(false);
-    };
     let lock = crate::reclaim::upload_lock(root)?;
     lock.lock_shared()?;
+    let scheduling = queue::scheduling();
+    let tree = if scheduling {
+        latest(root, name)?.map(|(_, tree)| tree)
+    } else {
+        transfer::kept(name)
+    };
+    let Some(tree) = tree else {
+        return Ok(false);
+    };
     let basis = held(root, key);
     if basis.symlink_metadata().is_ok() {
         return Err("upload already has an offer".into());
     }
-    // The job may be cleaned meanwhile, which leaves less to go by.
-    if let Err(err) = crate::btrfs::link_tree(&tree, &basis) {
+    // A copy can cost more than it spares, so most of it must be of use.
+    if !scheduling && crate::jobs::size(&tree) / 2 > bytes {
+        return Ok(false);
+    }
+    let copied = if scheduling {
+        // The job may be cleaned meanwhile, and then this fails.
+        crate::btrfs::link_tree(&tree, &basis)
+    } else {
+        // rsync syncs only the files it receives.
+        crate::btrfs::copy_tree_within(&tree, &basis, free.saturating_sub(bytes))
+            .and_then(|()| transfer::sync(&basis))
+    };
+    if let Err(err) = copied {
         if basis.symlink_metadata().is_ok() {
             crate::btrfs::remove(&basis)?;
         }

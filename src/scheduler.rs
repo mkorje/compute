@@ -64,6 +64,9 @@ pub const ORIGIN: &str = "origin";
 /// On a worker, the origin of a job whose scheduler drops its inputs. The
 /// worker keeps them until a day after the job was collected.
 pub const KEEPS: &str = "keeps_inputs";
+/// The origin of the last inputs from the same directory before a job's own.
+/// The worker that gets the job may keep a copy of those.
+pub const RESEMBLES: &str = "resembles";
 /// The key of the copy of a job's inputs that the submitting host's own
 /// worker took. Only that worker knows it.
 pub const OFFER: &str = "offer";
@@ -185,6 +188,8 @@ pub struct Input<'a> {
     pub offer: Option<&'a str>,
     /// What the client copied them from, if it says so.
     pub source: Option<&'a str>,
+    /// The origin of the last inputs from there before these.
+    pub resembled: Option<&'a str>,
 }
 
 /// Where the inputs of a fork or retry come from.
@@ -210,6 +215,7 @@ impl Lineage {
             origin: self.origin.as_deref(),
             offer: None,
             source: self.source.as_deref(),
+            resembled: None,
         }
     }
 }
@@ -222,19 +228,28 @@ pub fn hold(
     wake: bool,
     release: bool,
 ) -> Result<String> {
+    let root = queue::root();
     let settle = |input: Input| {
         input.offer.map_or(Ok(()), token)?;
         // rsync syncs only the files it receives, not the links.
         if crate::offer::based(input.key) {
-            transfer::sync(&queue::root())?;
+            transfer::sync(&root)?;
             crate::offer::discard(input.key)?;
         }
-        Ok(())
+        let latest = match (input.origin, input.source) {
+            (None, Some(source)) => crate::offer::latest(&root, source)?,
+            _ => None,
+        };
+        Ok(latest.map(|(dir, _)| origin(&dir)))
     };
-    let result = input
-        .map_or(Ok(()), settle)
-        .and_then(|()| eligible(target))
-        .and_then(|_| crate::batch::submit(data, input, target, wake, release));
+    let result = input.map_or(Ok(None), settle).and_then(|resembled| {
+        eligible(target)?;
+        let input = input.map(|input| Input {
+            resembled: resembled.as_deref(),
+            ..input
+        });
+        crate::batch::submit(data, input, target, wake, release)
+    });
     if result.is_err()
         && let Some(input) = input
     {
@@ -304,18 +319,20 @@ fn stage_inputs(dir: &Path, id: &str, host: &str) -> Result<String> {
     if offered {
         eprintln!("compute: {id} was submitted on {host}, which has its inputs");
     }
+    let resembled = read(dir, RESEMBLES);
+    let held = if offered {
+        transfer::Held::Offered
+    } else if shared && queue::is_id(&resembled) {
+        transfer::Held::Perhaps(&resembled)
+    } else {
+        transfer::Held::Nothing
+    };
+    let host_name = Some(host.as_ref());
     let work = dir.join("work");
-    transfer::stage_as(
-        &key,
-        queue::DEFAULT_ROOT,
-        Some(host.as_ref()),
-        &work,
-        if offered {
-            transfer::Held::Offered
-        } else {
-            transfer::Held::Nothing
-        },
-    )?;
+    let found = transfer::stage_as(&key, queue::DEFAULT_ROOT, host_name, &work, held)?;
+    if found && !offered {
+        eprintln!("compute: {id} resembles the inputs of {resembled} already on {host}");
+    }
     if shared {
         quiet("queue-keep", &origin);
     }

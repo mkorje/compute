@@ -4,7 +4,7 @@ use crate::room::{self, Claim, Remote};
 use crate::{queue::Submission, resources::Request};
 use std::{
     collections::HashMap,
-    io::{self, BufRead},
+    io::{self, BufRead, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -346,7 +346,7 @@ pub fn answer(target: &str, options: &[&str]) -> io::Result<()> {
             // Without these, the sender sends everything.
             let found = free > bytes
                 && held.first().is_some_and(|name| {
-                    crate::offer::set_aside(&root, name, key).unwrap_or_else(|err| {
+                    crate::offer::set_aside(&root, name, key, bytes, free).unwrap_or_else(|err| {
                         // cp names each file that it misses.
                         let err = err.to_string();
                         let why = err.lines().next().unwrap_or_default();
@@ -354,11 +354,23 @@ pub fn answer(target: &str, options: &[&str]) -> io::Result<()> {
                         false
                     })
                 });
-            println!("{free} {}", if found { BASIS } else { "" });
-            if let Some(claim) = claim {
+            let basis = if found { BASIS } else { "" };
+            // The sender may have left while this copied.
+            let answered = writeln!(io::stdout(), "{free} {basis}");
+            if answered.is_ok()
+                && let Some(claim) = &claim
+            {
                 // The process that receives the upload notes what arrives.
-                room::hold(&claim, || None);
+                room::hold(claim, || None);
             }
+            // The upload has ended, perhaps too early for anyone else to
+            // remove what was copied for it. On the scheduler those are links,
+            // which it syncs first.
+            let ended = claim.is_some() || answered.is_err();
+            if found && ended && !crate::queue::scheduling() {
+                crate::offer::discard(key).map_err(|err| io::Error::other(err.to_string()))?;
+            }
+            answered?;
         }
         ("store", [CLOSURE, key @ ..]) => {
             let closure = read_closure(io::stdin().lock())?;

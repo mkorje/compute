@@ -2045,6 +2045,54 @@ fn an_upload_goes_by_the_last_inputs_from_the_same_place() {
 }
 
 #[test]
+fn a_worker_copies_kept_inputs_for_an_upload_that_resembles_them() {
+    use std::os::unix::fs::MetadataExt;
+    let worker = Queue::new("resembled");
+    let origin = "q-00000000000000000061";
+    let [first, second] = ["a", "b"].map(|digit| digit.repeat(32));
+    let upload = worker.0.join(format!(".upload-{first}"));
+    fs::create_dir(&upload).unwrap();
+    fs::write(upload.join("input"), "data").unwrap();
+    worker.run(&["queue-keep", origin, &first]);
+    let ask = |origin: &str, bytes: &str| {
+        let output = worker
+            .compute(&["queue-space", "queue", "hold", &second, bytes, origin])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().contains("basis")
+    };
+    // Only inputs that it keeps, and not what clients name.
+    for other in ["q-00000000000000000062", "../..", "0123456789abcdef"] {
+        assert!(!ask(other, "4"));
+    }
+    // A copy of much more than the upload costs more than it spares.
+    assert!(!ask(origin, "1") && ask(origin, "2"));
+    let kept = worker.0.join(format!(".input-{origin}/tree/input"));
+    let copy = worker.0.join(format!(".offer-{second}/input"));
+    assert_eq!(read(&copy), "data");
+    // The job may change its file.
+    assert_ne!(
+        copy.metadata().unwrap().ino(),
+        kept.metadata().unwrap().ino()
+    );
+    // Nobody else would remove a copy whose sender has left.
+    fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = worker
+        .compute(&["queue-space", "queue", "hold", &second, "4", origin])
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    assert!(!copy.exists() && kept.exists());
+}
+
+#[test]
 fn a_retry_for_a_worker_that_is_gone_copies_nothing() {
     let hub = Queue::new("gone");
     let id = hub.hub(&["submit", "--no-checkpoint", "--", "true"]);

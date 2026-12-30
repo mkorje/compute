@@ -58,7 +58,10 @@ If you submit the same directory again from the same host, only what has
 changed crosses the network, as long as the scheduler has the inputs of an
 earlier job from there. Files that are still the same then take no more
 space on the scheduler either. The client reads every file to compare
-checksums. Jobs with `--release-input` profit from earlier jobs, but not
+checksums. The scheduler in turn sends a worker only what has changed if the
+worker still keeps the earlier inputs, which it does for an hour. If those
+were more than twice as large, the worker receives everything. Jobs with
+`--release-input` profit from the scheduler's copy of earlier inputs, but not
 later jobs from them.
 
 When the job ends, the scheduler collects its working tree. Inputs that

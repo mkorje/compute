@@ -234,13 +234,23 @@ pub fn copy_running(source: &Path, target: &Path) -> io::Result<()> {
     copy_tree_in(None, source, target, crate::storage::check)
 }
 
+/// The same, but a copy that shares no data has to fit into the ROOM there is.
+pub fn copy_tree_within(source: &Path, target: &Path, room: u64) -> io::Result<()> {
+    copy_tree_in(None, source, target, |_, size| {
+        if size >= room {
+            return Err(io::Error::other(format!("no room to copy {size} bytes")));
+        }
+        Ok(())
+    })
+}
+
 // Copy SOURCE, relative to the directory INSIDE if given, to TARGET, if CHECK
 // finds room there for a full copy.
 fn copy_tree_in(
     inside: Option<&str>,
     source: &Path,
     target: &Path,
-    check: fn(&Path, u64) -> io::Result<()>,
+    check: impl Fn(&Path, u64) -> io::Result<()>,
 ) -> io::Result<()> {
     let policy = if crate::queue::scheduling() {
         None

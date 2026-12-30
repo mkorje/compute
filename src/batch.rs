@@ -140,6 +140,9 @@ pub fn submit(
                 if let Some(source) = input.source.filter(|s| crate::offer::is_source(s)) {
                     queue::publish(&root.join(id), crate::offer::SOURCE, source.as_bytes())?;
                 }
+                if let Some(origin) = input.resembled {
+                    queue::publish(&root.join(id), scheduler::RESEMBLES, origin.as_bytes())?;
+                }
             }
             if !job.meta.dependencies.is_empty() {
                 queue::publish(

@@ -116,6 +116,9 @@ All client jobs go through one scheduler.
   the inputs of the last such job aside as if they had been offered, and says
   so in its answer. These are links, so rsync shares unchanged files between
   jobs, whose trees nobody changes in place. scheduler::hold syncs them.
+  It asks a worker the same with the origin of the last such job, whose
+  inputs the worker may still keep. There a job may change its files, so the
+  worker sets a copy aside.
 - A fetch reverses this when the job ran on the client's host: the worker
   passes the open files of its result, and the client copies them for rsync
   to check against the scheduler's. The worker's copy may be partial, since

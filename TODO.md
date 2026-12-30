@@ -632,8 +632,9 @@ exchanged 114 KB in 1.2 seconds.
 - [x] Send only what changed when a new submission's inputs resemble those of
   an earlier one. The scheduler finds the last job whose inputs came from the
   same directory of the same host, and rsync compares checksums with them.
-  Unchanged files are links to the earlier copy. See `src/offer.rs`. The SSH VM
-  submits a directory again after a change.
+  Unchanged files are links to the earlier copy. A worker that still keeps the
+  earlier inputs receives only the difference too. See `src/offer.rs`. The SSH
+  VM submits a directory again after a change.
 
 ### 8.2. Host RAM for GPU parking and checkpoints · critical
 
