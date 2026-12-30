@@ -22,6 +22,10 @@ They read the lists from the flake, so a new check or package joins CI
 without a change to the workflow. A last job, All checks, passes only when
 every other job did, so it is the one check for main to require.
 
+Every Monday `update.yaml` opens a pull request that updates flake.lock and
+starts CI on it. Where main requires a status check, it also turns on
+auto-merge, so the update lands once CI passes.
+
 ## Layout
 
 | Path | Contents |

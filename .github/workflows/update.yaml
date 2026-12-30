@@ -1,0 +1,42 @@
+name: Update flake.lock file
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "22 1 * * 1"
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+jobs:
+  update-flake-lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            flake.nix
+            flake.lock
+          sparse-checkout-cone-mode: false
+      - uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
+      - uses: DeterminateSystems/update-flake-lock@da03c0f078bc4b2c37ee4f7e072d34bf8f188bb3 # v29
+        id: update
+      # A push or pull request made with the workflow's own token starts no
+      # workflow, but a dispatch does, so start CI on the branch directly.
+      - run: gh workflow run ci.yaml --repo "$GITHUB_REPOSITORY" --ref update_flake_lock_action
+        if: ${{ steps.update.outputs.pull-request-operation == 'created' || steps.update.outputs.pull-request-operation == 'updated' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # Auto-merge waits only for the checks that main requires. Without
+      # any, it would merge before CI finishes, so it stays off.
+      - run: |
+          if gh api "repos/$GITHUB_REPOSITORY/rules/branches/$BASE" --jq 'any(.[]; .type == "required_status_checks")' | grep -qx true; then
+            gh pr merge --auto --rebase --repo "$GITHUB_REPOSITORY" "$PR_NUMBER"
+          else
+            echo "::warning::$BASE requires no status checks, so auto-merge stays off."
+          fi
+        if: ${{ steps.update.outputs.pull-request-operation == 'created' || steps.update.outputs.pull-request-operation == 'updated' }}
+        env:
+          BASE: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.update.outputs.pull-request-number }}
