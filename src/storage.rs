@@ -1,7 +1,12 @@
 //! Probe the destination, not the process's current directory. Available blocks
 //! already exclude filesystem reservations inaccessible to the queue user.
 use crate::{queue::Submission, resources::Request};
-use std::{io, path::Path, process::Command};
+use std::{
+    collections::HashMap,
+    io::{self, BufRead, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
 
 fn headroom(stats: &str, policy: &str) -> io::Result<u64> {
     let mut fields = stats.split_whitespace().map(str::parse::<u64>);
@@ -170,22 +175,113 @@ pub fn result(host: &str, id: &str, linked: bool) -> Result<u64, Box<dyn std::er
 /// Asks a worker's disk probe to leave out unchanged inputs.
 pub const CHANGED: &str = "changed";
 
-fn ask(host: &str, worker: bool, target: &[&str]) -> Result<u64, Box<dyn std::error::Error>> {
-    let mut cmd = if worker {
-        crate::scheduler::ssh(host)
-    } else {
-        let mut cmd = Command::new("ssh");
-        cmd.args(["-T", "--", host, "compute"]);
-        cmd
+/// Asks for the space in the store and how much of it a closure needs. The
+/// closure's paths follow on standard input, one to a line after its size in
+/// bytes, up to an empty line.
+pub const CLOSURE: &str = "closure";
+
+/// The free space in HOST's Nix store, and the bytes of CLOSURE, store paths
+/// with their sizes, that it lacks. A host from before this leaves out the
+/// second number, and then needs everything.
+pub fn store(
+    host: &str,
+    worker: bool,
+    closure: &[(u64, String)],
+) -> Result<(u64, u64), Box<dyn std::error::Error>> {
+    let mut child = prober(host, worker)
+        .args(["store", CLOSURE])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut list: String = closure
+        .iter()
+        .map(|(size, path)| format!("{size} {path}\n"))
+        .collect();
+    list.push('\n');
+    // Such a host does not read the list either.
+    let _ = child
+        .stdin
+        .take()
+        .ok_or("missing input")?
+        .write_all(list.as_bytes());
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err("remote disk probe failed".into());
+    }
+    let mut numbers = std::str::from_utf8(&out.stdout)?
+        .split_whitespace()
+        .map(str::parse);
+    let free = numbers.next().ok_or("remote disk probe failed")??;
+    let missing = match numbers.next() {
+        Some(missing) => missing?,
+        None => closure.iter().map(|(size, _)| size).sum(),
     };
-    let out = cmd
-        .arg(if worker {
-            "queue-space"
-        } else {
-            "scheduler-space"
-        })
-        .args(target)
-        .output()?;
+    Ok((free, missing))
+}
+
+/// Answer a peer that asked with CLOSURE and sends it as LIST.
+pub fn probe_closure(list: impl BufRead) -> io::Result<String> {
+    let closure = read_closure(list)?;
+    let paths: Vec<_> = closure.keys().collect();
+    let mut missing = 0u64;
+    for some in paths.chunks(1000) {
+        let out = Command::new("nix-store")
+            .args(["--check-validity", "--print-invalid"])
+            .args(some)
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other("cannot tell which store paths exist"));
+        }
+        missing = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|path| closure.get(path))
+            .fold(missing, |sum, size| sum.saturating_add(*size));
+    }
+    Ok(format!("{} {missing}", probe("store", false)?))
+}
+
+fn read_closure(list: impl BufRead) -> io::Result<HashMap<String, u64>> {
+    let mut closure = HashMap::new();
+    for line in list.lines() {
+        let line = line?;
+        if line.is_empty() {
+            break;
+        }
+        let (size, path) = line
+            .split_once(' ')
+            .filter(|(_, path)| is_store_path(path))
+            .and_then(|(size, path)| Some((size.parse().ok()?, path)))
+            .ok_or_else(|| io::Error::other("invalid closure"))?;
+        closure.insert(path.to_owned(), size);
+    }
+    Ok(closure)
+}
+
+fn is_store_path(path: &str) -> bool {
+    path.strip_prefix("/nix/store/").is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
+    })
+}
+
+// The start of a disk probe on a worker or scheduler.
+fn prober(host: &str, worker: bool) -> Command {
+    if worker {
+        let mut cmd = crate::scheduler::ssh(host);
+        cmd.arg("queue-space");
+        return cmd;
+    }
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-T", "--", host, "compute", "scheduler-space"]);
+    cmd
+}
+
+fn ask(host: &str, worker: bool, target: &[&str]) -> Result<u64, Box<dyn std::error::Error>> {
+    let out = prober(host, worker).args(target).output()?;
     if !out.status.success() {
         return Err("remote disk probe failed".into());
     }
@@ -250,6 +346,25 @@ mod tests {
         assert_eq!(headroom("4096 1000 300", "1").unwrap(), 44 * 4096);
         assert!(headroom("0 x", "0").is_err());
         available(Path::new(".")).unwrap();
+    }
+
+    #[test]
+    fn a_closure_names_only_store_paths() {
+        let read = |list: &str| read_closure(list.as_bytes());
+        let closure = read("5 /nix/store/a-b+c_1.2?=\n7 /nix/store/d\n\nignored").unwrap();
+        assert_eq!(closure.len(), 2);
+        assert_eq!(closure["/nix/store/d"], 7);
+        assert!(read("").unwrap().is_empty());
+        for bad in [
+            "5 --option",
+            "5 /etc/passwd",
+            "5 /nix/store/",
+            "5 /nix/store/a/b",
+            "x /nix/store/a",
+            "/nix/store/a",
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

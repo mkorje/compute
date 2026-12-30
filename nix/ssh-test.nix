@@ -540,6 +540,13 @@ pkgs.testers.runNixOSTest {
                 f"echo extra-trusted-public-keys = {key} > /etc/compute-test-signing.conf",
                 "systemctl restart nix-daemon.service",
             )
+        # Only what the store lacks needs space there.
+        known = worker1.succeed("readlink -f /run/current-system").strip()
+        asked = f"printf '5 ${demo}\\n70 {known}\\n\\n' | ssh -T worker1 compute scheduler-space store closure"
+        room = alice(asked).split()
+        t.assertEqual("5", room[1])
+        t.assertGreater(int(room[0]), 0)
+        client.fail("su -l alice -c 'echo 5 --version | ssh -T worker1 compute scheduler-space store closure'")
         job = alice("compute submit --host worker2 --package ${demo} --no-checkpoint -- compute-demo 'a b'").strip()
         worker2.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=60)
         t.assertEqual("a b", worker2.succeed(f"cat {queue}/{job}/work/answer").strip())

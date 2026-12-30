@@ -182,8 +182,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     if first == "scheduler-space" || first == "queue-space" {
         let target = word(&mut args)?;
-        let changed = args.next().is_some_and(|arg| arg == storage::CHANGED);
-        println!("{}", storage::probe(&target, changed)?);
+        let option = args.next();
+        let asked = |name: &str| option.as_ref().is_some_and(|arg| arg == name);
+        if target == "store" && asked(storage::CLOSURE) {
+            println!("{}", storage::probe_closure(std::io::stdin().lock())?);
+        } else {
+            println!("{}", storage::probe(&target, asked(storage::CHANGED))?);
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if first == "dispatch" {

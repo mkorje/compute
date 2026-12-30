@@ -533,7 +533,8 @@ including when both roles share a filesystem.
   directory, since a mount can appear elsewhere in a service's own root.
 - [ ] Track simultaneous transfers across roles on a shared filesystem.
   Current checks probe each destination independently.
-- [ ] Estimate only missing Nix paths instead of the full closure.
+- [x] Estimate only missing Nix paths instead of the full closure. The
+  receiving host says how much of a closure its store lacks.
 - [ ] Refine estimates for unspecified requests, changed reflink extents and
   actual checkpoint growth. Consider per-job quotas alongside the worker cap.
 - [x] Inject exhaustion mid-dump. DMTCP ended the job, which compute then

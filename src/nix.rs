@@ -156,17 +156,22 @@ pub fn copy(host: &str, path: &Path, worker: bool) -> Result<()> {
     {
         return Err("use an SSH alias for Nix transfers".into());
     }
-    let info = nix("path-info").arg("--closure-size").arg(path).output()?;
+    let info = nix("path-info")
+        .args(["--recursive", "--size"])
+        .arg(path)
+        .output()?;
     if !info.status.success() {
         return Err("could not estimate Nix closure size".into());
     }
-    let bytes = std::str::from_utf8(&info.stdout)?
-        .split_whitespace()
-        .last()
-        .ok_or("missing Nix closure size")?
-        .parse::<u64>()?;
-    if crate::storage::remote(host, worker, "store")? <= bytes {
-        return Err("insufficient disk space for Nix closure".into());
+    let closure = sizes(std::str::from_utf8(&info.stdout)?).ok_or("unexpected Nix path sizes")?;
+    let (free, missing) = crate::storage::store(host, worker, &closure)?;
+    if missing > 0 && free <= missing {
+        return Err(format!(
+            "insufficient disk space for the Nix closure on {host}, which has {} free and lacks {} of it",
+            crate::resources::gib(free),
+            crate::resources::gib(missing),
+        )
+        .into());
     }
     if !nix("copy")
         .arg("--to")
@@ -179,4 +184,30 @@ pub fn copy(host: &str, path: &Path, worker: bool) -> Result<()> {
         return Err("Nix closure transfer failed, check SSH and worker store trust".into());
     }
     Ok(())
+}
+
+// Store paths with their sizes in bytes, as `nix path-info --size` prints them.
+fn sizes(info: &str) -> Option<Vec<(u64, String)>> {
+    info.lines()
+        .map(|line| {
+            let (path, size) = line.split_once(char::is_whitespace)?;
+            Some((size.trim().parse().ok()?, path.to_owned()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_follow_padded_paths() {
+        let info = "/nix/store/a-b      \t     202272\n/nix/store/c\t7\n";
+        let expected = [(202272, "/nix/store/a-b"), (7, "/nix/store/c")];
+        assert_eq!(
+            sizes(info).unwrap(),
+            expected.map(|(size, path)| (size, path.to_owned()))
+        );
+        assert_eq!(sizes("/nix/store/c\t-\n"), None);
+    }
 }

@@ -309,8 +309,8 @@ below its directory, so give directories that share a filesystem the same one.
 Input staging, collection, fetches and Nix copies check the destination
 first, and receiving rsync processes check during the transfer. Collection
 leaves out inputs that the job did not touch, since the scheduler links its
-own copy. Other estimates count the whole tree or closure, even store paths
-already present.
+own copy. A Nix copy needs room only for the store paths that the destination
+lacks. Input staging and fetches count the whole tree.
 
 The worker checks free space about once a second. At the reserve it stops
 the job in RAM, without starting a dump, and resumes it when space
