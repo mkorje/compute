@@ -554,6 +554,7 @@ pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
             "--include=gpu_energy_j",
             "--include=restores",
             "--include=retries",
+            "--include=rerun",
             "--include=signal",
             "--include=oom",
             "--include=started_at",

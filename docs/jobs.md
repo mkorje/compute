@@ -36,7 +36,9 @@ off. Some programs, such as static ones, [need
 CRIU](checkpoints.md#programs-that-dmtcp-cannot-save), which not every
 worker offers, and `--require-checkpoint` keeps a job from running unsaved.
 A job without checkpoints that is interrupted is marked `interrupted` rather
-than run again. See [checkpoints and recovery](checkpoints.md).
+than run again, unless it was submitted with `--rerun`, for [programs that
+save their own progress](checkpoints.md#programs-that-save-their-own-progress).
+See [checkpoints and recovery](checkpoints.md).
 
 Resource requests such as `--cpus`, `--memory` and `--gpu` decide where
 and beside what a job runs. See [resources and placement](resources.md).
@@ -189,6 +191,7 @@ JSON also has:
 | `progress` | The last line the job reported, or null |
 | `preflight` | Whether a restore from the job's checkpoint has worked: `pending`, `testing`, `passed` or `failed`, why it could not be tested, `off`, or `none` without checkpoints |
 | `checkpoint`, `checkpoint_reason` | What saves the job: `dmtcp`, `criu` or `none`, and why the worker chose another than usual, or null. See [programs that DMTCP cannot save](checkpoints.md#programs-that-dmtcp-cannot-save) |
+| `reruns` | How often the command of a job with [`--rerun`](checkpoints.md#programs-that-save-their-own-progress) ran again after an interruption, or null for other jobs |
 | `checkpoints` | The checkpoints that `compute restore` can go back to, oldest first, each with its `number`, `taken_at`, `bytes`, whether it holds `files`, and whether the job went back past it, as `aside` |
 | `waiting` | For a held job, each worker's unmet condition, with `lasting` set for those that will not change by themselves |
 | `dependencies`, `array_index`, `array_id` | See [arrays and dependencies](#arrays) |
@@ -477,7 +480,7 @@ a separate package in this flake, encodes a video a minute at a time and
 keeps each complete segment:
 
 ```sh
-compute submit --no-checkpoint --retries 2 --cpus 8 --input . \
+compute submit --rerun --retries 2 --cpus 8 --input . \
   --flake github:mkorje/compute#ffmpeg-segments -- \
   talk.mp4 talk.mkv -c:v libx265 -crf 22 -- -c:a libopus -b:a 128k
 ```
@@ -497,7 +500,8 @@ VP9 keeps its colours and HDR data only in Matroska and WebM outputs.
 
 Until the end, `talk.mkv.parts` holds the segments, and for some formats such as
 MPEG-TS a copy of the video. The same command goes on after the last complete
-segment, which a retry does by itself. If a stop interrupted the job, submit
+segment, which a job with `--rerun` does by itself after a stop or crash, and
+one with `--retries` after a failure. For a job that ended all the same, submit
 its results again:
 
 ```sh

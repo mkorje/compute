@@ -199,6 +199,9 @@ pkgs.testers.runNixOSTest {
         before = boot()
         plain = submit("--cpus 1 --no-checkpoint")
         started(plain)
+        # This one goes on by itself, so nobody has to wait for it.
+        again = submit("--cpus 1 --rerun")
+        counts_on(again)
         compute("pause")
         override = "/run/systemd/system/compute-reboot.service.d/deadline.conf"
         condition = machine.succeed(
@@ -216,6 +219,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(
             f"journalctl -b -1 -u compute-reboot.service | grep -qF '{plain} is lost'"
         )
+        machine.fail(f"journalctl -b -1 -u compute-reboot.service | grep -qF {again}")
         t.assertIn("Queue paused (manual)", compute("status"))
         machine.sleep(5)
         machine.fail(f"test -e {queue}/{plain}/result")
@@ -228,5 +232,7 @@ pkgs.testers.runNixOSTest {
         )
         compute("resume")
         result(plain, "interrupted (the worker rebooted for an update)")
+        machine.wait_until_succeeds(f"grep -q '^1 0 ' {queue}/{again}/rerun", timeout=60)
+        finish(again)
   '';
 }

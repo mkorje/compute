@@ -22,7 +22,8 @@ asks for a checkpoint now, and `--no-checkpoint` turns them off. A planned
 stop or reboot first takes a fresh checkpoint, while power loss recovers the
 last saved one. An interruption before the first checkpoint can leave the
 job failed. A job without checkpoints is marked `interrupted` rather than
-run again, so nothing replays without your say.
+run again, so nothing replays without your say. For a program that saves its
+own progress, [`--rerun`](#programs-that-save-their-own-progress) says so.
 
 ## What a checkpoint holds
 
@@ -86,6 +87,62 @@ static program ends. Once the job has a checkpoint to go back to, a failure
 only causes a [checkpoint error](#when-a-checkpoint-fails). The option works
 only on workers that know it, and needs that test, so it cannot go with
 `--no-preflight`.
+
+## Programs that save their own progress
+
+```sh
+compute submit --rerun --gpu --vram 6G --input . -- python train.py
+```
+
+A training script that saves its weights now and then, or any other program
+that finds out by itself how far it got, needs no checkpoints from compute.
+With `--rerun` the job takes none. If a stop, reboot or crash interrupts it,
+its worker runs the same command again in the same working tree, which holds
+all that the job wrote until then. The program has to find its last save
+there and go on from it. For one that does not, every interruption starts the
+work over, on top of whatever files are there.
+
+A save can be cut short too, so write it to another file first and then rename
+that into place. With PyTorch, for example:
+
+```python
+state = {"step": 0}
+if os.path.exists("last.pt"):
+    state = torch.load("last.pt", map_location="cpu")
+    model.load_state_dict(state["model"])
+    optimizer.load_state_dict(state["optimizer"])
+
+for step in range(state["step"], steps):
+    train(step)
+    if (step + 1) % 1000 == 0:
+        state = {"step": step + 1, "model": model.state_dict(),
+                 "optimizer": optimizer.state_dict()}
+        with open("last.pt.new", "wb") as out:
+            torch.save(state, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace("last.pt.new", "last.pt")
+```
+
+In a planned stop or a reboot, the program receives SIGTERM and has 75
+seconds to save once more, or ten minutes on a worker with
+`worker.criu.enable`. That is optional: without it, the work since the last
+save is lost. The signal can come twice, so let its handler only set a flag
+that the loop looks at. A GPU job whose state is in host memory because of a
+pause may not get to save, and then goes on from its last save. A [reboot for
+updates](workers.md#rebooting-for-updates) does not wait for a `--rerun` job.
+
+An interruption does not use up one of the job's `--retries`, which are for
+a command that fails. A job that brings its worker down must not do so for
+ever, so it ends as `interrupted` after three interruptions in a row that
+nobody planned and that each came before the command had run for an hour. Those
+during a pause do not count. To go on after that, fetch the results and
+submit them again with `--input`, since `compute retry` starts from the
+original inputs.
+
+Inspect shows as `reruns` how often the command ran again. A pause only
+suspends the job in memory, as for any job without checkpoints. The option
+works only on workers that know it.
 
 ## Testing a restore early
 

@@ -794,23 +794,16 @@ Keep special cases in small extensions where possible.
   own code knows nothing about. The elements of an array can each encode a
   share, but someone has to bring the segments together, since jobs do not
   receive each other's results.
-- [ ] Resume training from the checkpoints that a model's own trainer writes.
+- [x] Resume training from the checkpoints that a model's own trainer writes.
   They are far smaller than an image of the process and its VRAM, and do not
-  depend on the driver's version. GPU memory admission already works for
-  training jobs with `--vram`. Without it, the VRAM that earlier runs used only
-  keeps host memory free for parking. What is missing is general, for any
-  program that saves its own progress: an option `--rerun` for jobs that
-  compute itself does not checkpoint, as with `--no-checkpoint`. After an
-  interruption, the worker runs the command again in the same working tree
-  instead of ending the job as `interrupted`. It is the user's word that the
-  program goes on from its own files, and an exception to the rule that such
-  jobs never replay. Give up after three interruptions in a row that no one
-  planned and that each came within an hour of the start, so that a job
-  which brings its worker down stops doing so. Send such jobs only to
-  workers that know the option.
-  Leave out helpers for particular trainers. A script finds its own newest
-  checkpoint in a few lines and reports its step through `COMPUTE_PROGRESS`,
-  while what makes one complete differs between trainers.
+  depend on the driver's version. This is general, for any program that saves
+  its own progress: with `--rerun`, the worker runs the command of an
+  interrupted job again in the same working tree. It gives up after three
+  interruptions in a row that no one planned and that each came within an hour
+  of the start. The VM tests stop and crash such a job. Helpers for
+  particular trainers are left out. A script finds its own newest checkpoint
+  in a few lines and reports its step through `COMPUTE_PROGRESS`, while what
+  makes one complete differs between trainers.
 - [x] Generate 300 independent jobs with `compute sweep --param n=1,2,3 --param seed=1-100 -- ./simulation`.
   The scheduler expands it like an array, so older workers run its jobs
   too, and each job's description lists its parameters.

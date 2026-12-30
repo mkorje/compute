@@ -130,7 +130,7 @@ NixOS virtual machines with KVM. Run one alone with
 
 | Check | Covers |
 |---|---|
-| `vm` | A queue on Btrfs: path activation, planned stops, failed snapshots and checkpoints, a job killed for memory during a dump, crashes, reboots, disk quotas, multi-process jobs, inputs kept for a scheduler, CPU and memory measurements, the job sandbox, restore tests, restores that fail or hang, falling back to an older checkpoint, going back to a chosen one, and programs that DMTCP cannot save or that launch others, also for jobs that need a checkpoint |
+| `vm` | A queue on Btrfs: path activation, planned stops, failed snapshots and checkpoints, a job killed for memory during a dump, crashes, reboots, disk quotas, multi-process jobs, inputs kept for a scheduler, CPU and memory measurements, the job sandbox, restore tests, restores that fail or hang, falling back to an older checkpoint, going back to a chosen one, and programs that DMTCP cannot save or that launch others, also for jobs that need a checkpoint, and a program that saves its own progress and runs again |
 | `criu` | CRIU jobs without a GPU, with Yama's `ptrace_scope` at 1: capabilities, stops, crashes, reboots, pause, cancel, tampered images and records, falling back to an older checkpoint when a restore fails or hangs, going back to a chosen one, saving a program that DMTCP cannot, and under both engines a job in the slot of one that could not be saved and then ran out of memory |
 | `gpu` | The GPU queue with real CRIU and a test double for the CUDA driver, including automatic parking, a stop without disk space for the parked state and recovery after a fresh boot |
 | `pressure` | A worker beside other work: load inside compute, a desktop and a system service together, a cgroup that appears at runtime, and CPU, I/O and memory pressure at once |
@@ -138,7 +138,7 @@ NixOS virtual machines with KVM. Run one alone with
 | `power` | Returning a worker that compute woke to power-off or suspension, with a job, a login, an inhibitor, a desktop session's hints and an RTC alarm |
 | `limits` | Limits on when a worker runs jobs: its hours, by a clock that the test sets, and its battery, from files that stand in for the kernel's. The CPU power limit, with such files too |
 | `local` | The Python tests as an ordinary user, with a queue that takes the reflink backend and the pinned nixpkgs offline |
-| `update` | Reboots for updates after an upgrade that a stand-in runs: one that needs no reboot, a job that is waited for, others that go on or start after the boot, a reboot called off, a manual pause and a deadline |
+| `update` | Reboots for updates after an upgrade that a stand-in runs: one that needs no reboot, a job that is waited for, others that go on, run again or start after the boot, a reboot called off, a manual pause and a deadline |
 | `notify` | Desktop notifications from the Home Manager module's service, shown by mako under a headless compositor, also for jobs that finished after a logout |
 | `ffmpeg` | `ffmpeg-segments`, without a virtual machine: a video encoded with an interruption and in shares, compared with its source frame by frame |
 | `module` | Module evaluation and generated configuration |

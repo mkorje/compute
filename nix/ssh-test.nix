@@ -1406,6 +1406,25 @@ pkgs.testers.runNixOSTest {
         worker1.succeed(f"test $(grep -c ran {central}/{retried}/work/count) -eq 2")
         worker2.succeed("systemctl start compute-slot-2.path")
 
+    with subtest("a job that ran again after a stop says so once its result is back"):
+        # Its shell ends at once, but what that started takes its time.
+        slow = "trap : TERM; while ! test -e saved; do sleep 1; done"
+        once_more = f"sh -c 'echo ran >> count; test -e saved || {{ ({slow}) & wait; }}'"
+        job = alice(f"compute submit --host worker2 --cpus 1 --memory 32M --rerun -- {once_more}").strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/{job}/work/count", timeout=45)
+        worker2.succeed("systemctl stop --no-block compute-queue.service compute-slot-2.service")
+        # The other slot is back first, and must not run the job beside itself.
+        worker2.wait_until_succeeds(
+            "systemctl show -P ActiveState compute-queue.service compute-slot-2.service"
+            " | sort | tr -d '\\n' | grep -qx activedeactivating",
+            timeout=30,
+        )
+        worker2.sleep(10)
+        worker2.succeed(f"test $(grep -c ran {queue}/{job}/work/count) -eq 1", f"touch {queue}/{job}/work/saved")
+        record = json.loads(alice(f"compute wait --json {job}"))
+        t.assertEqual(("completed", 1), (record["result"], record["reruns"]))
+        worker1.succeed(f"test $(grep -c ran {central}/{job}/work/count) -eq 2")
+
     with subtest("automatic selection skips busy and paused workers"):
         busy = alice("compute submit --host worker1 --no-checkpoint -- sleep 600").strip()
         worker1.wait_until_succeeds(f"test -e {queue}/{busy}/started", timeout=60)

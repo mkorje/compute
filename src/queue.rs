@@ -255,6 +255,7 @@ pub fn decode(data: &[u8]) -> Result<Submission> {
                         | "time-limit"
                         | "preflight"
                         | "require-checkpoint"
+                        | "rerun"
                         | "notify"
                 ) {
                     meta.decode(key, value)?;
@@ -355,6 +356,7 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
             "--notify" => job.meta.notify = true,
             "--checkpoint" if value()? == "auto" => {}
             "--require-checkpoint" => job.meta.needs_checkpoint = true,
+            "--rerun" => job.meta.rerun = true,
             "--interval" => {
                 job.interval = value()?
                     .to_str()
@@ -374,6 +376,16 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
     }
     if release && input.is_none() && fork.is_none() {
         return Err("--release-input needs --input or --input-from".into());
+    }
+    if job.meta.rerun {
+        if job.fixed || job.criu || job.meta.needs_checkpoint {
+            return Err(
+                "--rerun runs the command again in place of checkpoints, so it goes with none \
+                 of --interval, --criu and --require-checkpoint"
+                    .into(),
+            );
+        }
+        job.interval = 0;
     }
     if job.meta.needs_checkpoint && (job.interval == 0 || job.meta.preflight == Some(0)) {
         return Err(
@@ -410,6 +422,12 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
 }
 
 impl Submission {
+    /// Whether the job goes on after its worker went down, from a checkpoint
+    /// or by running its command again.
+    pub fn outlasts_stops(&self) -> bool {
+        self.interval != 0 || self.meta.rerun
+    }
+
     /// What saves the job.
     pub fn engine(&self) -> &'static str {
         match (self.criu, self.interval) {
@@ -475,6 +493,7 @@ pub fn load(dir: &Path) -> Result<Submission> {
         Some(_) => job.interval = 0,
         None => {}
     }
+    job.meta.rerun |= dir.join(crate::rerun::RERUN).exists();
     Ok(job)
 }
 
@@ -525,11 +544,13 @@ pub fn store(
         }
         crate::select::admit(&job, delivery.is_some())?;
     }
-    // A drain from before this reads the commands of all queued jobs, and
-    // would not know the field.
+    // A drain from before these reads the commands of all queued jobs, and
+    // would not know the fields. A scheduler has none, and delivers the job
+    // from its command.
     let expected_disk = std::mem::take(&mut job.request.expected_disk);
+    let rerun = route.is_none() && std::mem::take(&mut job.meta.rerun);
     let encoded;
-    let data = if expected_disk > 0 {
+    let data = if expected_disk > 0 || rerun {
         encoded = job.encode();
         &encoded
     } else {
@@ -632,6 +653,10 @@ pub fn store(
     if expected_disk > 0 {
         let bytes = expected_disk.to_string();
         publish(&dir, crate::jobs::EXPECTED_DISK, bytes.as_bytes())?;
+    }
+    if rerun {
+        let record = crate::rerun::Record::default().encode();
+        publish(&dir, crate::rerun::RERUN, record.as_bytes())?;
     }
     publish(&dir, "command", data)?;
     File::open(root)?.sync_all()?;
@@ -1121,7 +1146,7 @@ enum Starts {
     All,
     /// It drains: only those that have run here, such as retries.
     Begun,
-    /// It waits to reboot: only those that can save themselves meanwhile.
+    /// It waits to reboot: only those that have run here and outlast it.
     Saved,
     /// It goes down.
     Nothing,
@@ -1141,7 +1166,7 @@ impl Starts {
         match self {
             Self::All => true,
             Self::Begun => begun(dir),
-            Self::Saved => job.interval != 0 && begun(dir),
+            Self::Saved => job.outlasts_stops() && begun(dir),
             Self::Nothing => false,
         }
     }
@@ -1165,7 +1190,10 @@ pub fn exposed(root: &Path) -> Result<Vec<Exposed>> {
     Ok(queued(root)?
         .into_iter()
         .filter(|job| job.lock.is_none())
-        .filter(|job| job.job.interval == 0 || !crate::jobs::restorable(&root.join(&job.id)))
+        .filter(|job| {
+            !job.job.outlasts_stops()
+                || (job.job.interval != 0 && !crate::jobs::restorable(&root.join(&job.id)))
+        })
         .map(|job| Exposed {
             id: job.id,
             checkpointed: job.job.interval != 0,
@@ -1810,6 +1838,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     }
     // A killed job cannot remove its coordinator port itself.
     crate::shutdown::unregister();
+    crate::rerun::ended();
     supervise::reap();
     let Some(cause) = budget.as_ref().and_then(|b| b.out_of_memory()) else {
         return outcome;
@@ -1881,8 +1910,13 @@ fn prepare(
             ),
         );
     }
+    let attempt = (interval == 0 && meta.rerun).then(|| crate::rerun::Record::next(dir));
     let mut command = if interval == 0 {
-        if dir.join("started").exists() {
+        if let Some(attempt) = &attempt {
+            if let Some(why) = attempt.verdict() {
+                return Ok(Err(Outcome::Finished(format!("interrupted ({why})"))));
+            }
+        } else if dir.join("started").exists() {
             // The submitter wanted checkpoints, and counts on the retries.
             let retried = engine_reason(dir).is_some() && meta.retries > 0;
             let why = if crate::reboot::lost(dir) {
@@ -1992,8 +2026,22 @@ fn prepare(
         if criu && request.gpu && state.exists() {
             publish(dir, GPU_PARKED, b"")?;
         }
+        // If this fails, a try that never ran must not count as interrupted,
+        // nor an interruption twice.
+        let again = dir.join("started").exists();
+        let group = budget.as_ref().map(|budget| budget.path.as_path());
+        let begin = || attempt.map_or(Ok(()), |attempt| attempt.begin(dir, group));
+        if !again {
+            begin()?;
+        }
         publish(dir, "started", b"")?;
-        crate::rollback::heed(dir)?;
+        if again {
+            begin()?;
+        }
+        // There is nothing to go back to without checkpoints.
+        if interval != 0 {
+            crate::rollback::heed(dir)?;
+        }
     }
     Ok(Ok(Launch {
         command,
@@ -2673,6 +2721,7 @@ fn pause_running(
         Some(Vec::new())
     };
     supervise::signal_all(supervise::SIGSTOP)?;
+    crate::rerun::suspended(dir, true);
     note(dir, "suspended in memory");
     // A job held for the sake of others, or until the worker's hours or mains
     // power come back, loses none of its time limit.
@@ -2740,6 +2789,7 @@ fn pause_running(
         |why| crate::criu::report_wait(dir, why),
     );
     usage.waited(spared.get());
+    crate::rerun::suspended(dir, false);
     match restored {
         Ok(true) => note(dir, "resumed"),
         Ok(false) if dir.join("cancel").exists() => return cancel_running(dir, child).map(Some),
@@ -3242,6 +3292,7 @@ fn ready(dir: &Path, job: &Submission, slot: Option<&str>, starts: Starts) -> bo
             .all(|name| !dir.join(name).exists())
         && starts.allow(dir, job)
         && !deferred(dir)
+        && !(job.meta.rerun && crate::rerun::alive(dir))
 }
 
 /// What this worker has left for new jobs, after its running jobs and the
@@ -4168,6 +4219,22 @@ mod tests {
         assert!(decode(&needed.encode()).unwrap().meta.needs_checkpoint);
         for flag in ["--no-checkpoint", "--no-preflight"] {
             assert!(submission(&["--require-checkpoint", flag, "--", "true"]).is_err());
+        }
+        // Nor would they know this one, which takes the place of checkpoints.
+        assert!(!String::from_utf8_lossy(&plain.encode()).contains("rerun"));
+        let again = submission(&["--gpu", "--rerun", "--", "true"]).unwrap();
+        assert_eq!((again.interval, again.criu), (0, false));
+        assert!(decode(&again.encode()).unwrap().meta.rerun && again.outlasts_stops());
+        for other in [
+            "--criu",
+            "--require-checkpoint",
+            "--preflight=3s",
+            "--interval=60",
+        ] {
+            let mut args = vec!["--rerun"];
+            args.extend(other.split('='));
+            args.extend(["--", "true"]);
+            assert!(submission(&args).is_err(), "{other}");
         }
         // Older versions ignore the sign of an interval that the user chose.
         let chosen = submission(&["--interval", "3600", "--", "true"]).unwrap();

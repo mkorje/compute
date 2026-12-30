@@ -31,6 +31,7 @@ mod program;
 mod queue;
 mod reboot;
 mod reclaim;
+mod rerun;
 mod resources;
 mod rollback;
 mod room;

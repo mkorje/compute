@@ -1299,6 +1299,22 @@ fn a_reboot_past_its_deadline_says_which_job_it_ends() {
 }
 
 #[test]
+fn a_reboot_does_not_wait_for_a_job_that_runs_again_after_it() {
+    let q = Queue::new("reboot-rerun");
+    let (_, running) = q.submit(&["--rerun", "--", "sh", "-c", GATE]);
+    let drain = q.drain();
+    wait_for("the job", || started(&running));
+    let (code, said) = ended(reboot(&q, &[]));
+    assert_eq!(code, Some(0), "{said}");
+    assert!(!said.contains("Waiting for"), "{said}");
+    assert!(!running.join("lost_at_reboot").exists());
+    fs::remove_file(q.0.join("rebooting")).unwrap();
+    finish(&running);
+    exits(drain);
+    assert_eq!(read(&running.join("result")), "completed");
+}
+
+#[test]
 fn a_reboot_does_not_wait_for_another_try_that_it_would_lose() {
     let q = Queue::new("reboot-retry");
     let script = "echo ran >> count; until test -e finish; do sleep 0.05; done; \
@@ -1457,6 +1473,116 @@ fn a_job_that_ended_just_before_its_drain_gets_its_result() {
         assert_eq!(read(&job.join("result")), "completed");
         assert!(!job.join("work/again").exists());
     }
+}
+
+/// Notes the ID of its process for each attempt.
+const ATTEMPT: &str = "echo $$ >> attempts; test -e finish || exec sleep 300";
+
+fn attempts(job: &Path) -> usize {
+    read(&job.join("work/attempts")).lines().count()
+}
+
+/// Run JOB in a drain until its attempt number N, and kill the drain alone.
+fn lose_drain(q: &Queue, job: &Path, n: usize) {
+    let mut drain = q.drain();
+    wait_for("the attempt", || attempts(job) == n);
+    // The drain watches the job by then.
+    wait_for("its running time", || job.join("runtime_ms").exists());
+    drain.kill().unwrap();
+    drain.wait().unwrap();
+}
+
+/// Kill the process of JOB's last attempt.
+fn kill(job: &Path) {
+    let attempts = read(&job.join("work/attempts"));
+    let pid = attempts.lines().last().unwrap();
+    let kill = Command::new("sh")
+        .args(["-c", "kill -9 $0", pid])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+}
+
+#[test]
+fn a_job_that_goes_on_from_its_own_files_runs_again_after_a_crash() {
+    let q = Queue::new("rerun");
+    let (id, again) = q.submit(&["--rerun", "--", "sh", "-c", ATTEMPT]);
+    let (_, once) = q.submit(&["--no-checkpoint", "--", "sh", "-c", ATTEMPT]);
+    // An older drain would not know the field.
+    assert!(!read(&again.join("command")).contains("rerun"));
+    let load = String::from_utf8(q.run(&["load"]).stdout).unwrap();
+    assert!(load.contains(" reruns=1"), "{load}");
+    let reruns = |id: &str| {
+        let info = String::from_utf8(q.run(&["inspect", "--json", id]).stdout).unwrap();
+        let (_, rest) = info.split_once(r#""reruns":"#).unwrap();
+        rest.split([',', '}']).next().unwrap().to_owned()
+    };
+    assert_eq!(reruns(&id), "0");
+    lose_drain(&q, &again, 1);
+    finish(&again);
+    finish(&once);
+    kill(&again);
+    exits(q.drain());
+    assert_eq!(read(&again.join("result")), "completed");
+    assert_eq!((attempts(&again), reruns(&id)), (2, "1".to_owned()));
+    assert!(read(&again.join("log")).contains("so the command runs again"));
+    let other = once.file_name().unwrap().to_str().unwrap();
+    assert_eq!(reruns(other), "null");
+}
+
+#[test]
+fn a_planned_stop_is_no_fault_of_the_job() {
+    let q = Queue::new("rerun-stops");
+    let (_, job) = q.submit(&["--rerun", "--", "sh", "-c", ATTEMPT]);
+    let runtime = q.0.join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    let record = || {
+        read(&job.join("rerun"))
+            .rsplit_once(' ')
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    // systemd also runs ExecStop after a crash, without a main process.
+    for (n, (main, counted)) in [(None, "1 1"), (Some("1"), "3 0"), (None, "5 2")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut drain = q.compute(&["queue-drain"]);
+        let mut drain = drain.env("COMPUTE_RUNTIME", &runtime).spawn().unwrap();
+        wait_for("the attempt", || attempts(&job) == 2 * n + 1);
+        let mut stop = Command::new(env!("CARGO_BIN_EXE_compute"));
+        stop.arg("checkpoint-active")
+            .env("COMPUTE_QUEUE_DIR", &q.0)
+            .env("COMPUTE_RUNTIME", &runtime)
+            .env_remove("MAINPID")
+            .envs(main.map(|pid| ("MAINPID", pid)));
+        assert!(stop.status().unwrap().success());
+        drain.kill().unwrap();
+        drain.wait().unwrap();
+        kill(&job);
+        fs::remove_file(runtime.join("stopping")).unwrap();
+        // The next attempt writes the record of this one.
+        lose_drain(&q, &job, 2 * n + 2);
+        assert_eq!(record(), counted);
+        kill(&job);
+    }
+}
+
+#[test]
+fn a_job_that_keeps_crashing_its_worker_ends() {
+    let q = Queue::new("rerun-crashes");
+    let (_, job) = q.submit(&["--rerun", "--retries", "5", "--", "sh", "-c", ATTEMPT]);
+    for n in 1..=3 {
+        lose_drain(&q, &job, n);
+        kill(&job);
+    }
+    exits(q.drain());
+    assert_eq!(
+        read(&job.join("result")),
+        "interrupted (3 times in a row in its first hour)"
+    );
+    assert_eq!(attempts(&job), 3);
 }
 
 #[test]

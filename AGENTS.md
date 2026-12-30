@@ -186,8 +186,21 @@ All client jobs go through one scheduler.
 
 - src/queue.rs owns a persistent queue per host. A systemd path unit
   watches pending links. Publish results before unlinking. Keep
-  uncheckpointed jobs from replaying after an interruption. Jobs are
-  trusted commands and run as the queue's own account.
+  uncheckpointed jobs from replaying after an interruption, unless they
+  were submitted with --rerun. Jobs are trusted commands and run as the
+  queue's own account.
+- src/rerun.rs counts the interruptions of a --rerun job, whose submitter
+  says that it goes on from its own files, and ends one that keeps bringing
+  its worker down. ExecStop marks a planned stop, which counts for nothing.
+  systemd runs it after a crash of the drain too, but then sets no MAINPID.
+  A --rerun job takes no checkpoints of ours, and only an interruption
+  reruns it: never stop one to free memory, since that loses its work since
+  its last save. Workers from before refuse the field, so send it only to
+  those whose probe reports `reruns`, and keep it out of the command that a
+  worker stores. Its processes can outlive a drain by the time they get to
+  save their work, so another slot's drain first waits until the cgroup of the
+  last attempt is empty. A drain from before an upgrade ends such a job as
+  interrupted.
 - Pause and cancel are marker files, so they need no systemd privileges.
   A drain becomes a manual pause under the pending lock once its last job
   leaves. src/supervise.rs makes the drain a child subreaper so that they
@@ -200,9 +213,10 @@ All client jobs go through one scheduler.
 - src/reboot.rs drains a worker before it reboots for an update. Its marker
   is a lease that names the boot and ends by itself, so neither a crash nor
   the reboot leaves the worker drained, and it stays apart from the user's
-  drain, which would become a manual pause. Meanwhile only jobs that take
-  checkpoints and have run here start again, such as retries. The probe
-  reports it as a drain, with `reboot=1` for schedulers that know it.
+  drain, which would become a manual pause. Meanwhile only jobs that have run
+  here, and take checkpoints or have --rerun, start again, such as retries.
+  The probe reports it as a drain, with `reboot=1` for schedulers that know
+  it.
   Resuming removes the marker, which tells the waiting process that the
   reboot is off. compute has no capabilities, so compute-reboot.service
   itself reboots, after conditions that skip it if no reboot is needed or

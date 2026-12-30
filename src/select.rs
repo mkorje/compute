@@ -52,6 +52,8 @@ pub struct Load {
     expects_disk: bool,
     /// Whether it knows of jobs that need a checkpoint. Others refuse them.
     examines: bool,
+    /// The same for jobs whose command runs again after an interruption.
+    reruns: bool,
     /// What running jobs leave free, from workers that report it.
     free: Option<Capacity>,
 }
@@ -62,7 +64,7 @@ impl Load {
         let (mut memory, mut vram, mut criu, mut draining) = (0, None, false, false);
         let (mut disk, mut pause) = (None, None);
         let (mut expects, mut expects_vram, mut expects_disk) = (false, false, false);
-        let mut examines = false;
+        let (mut examines, mut reruns) = (false, false);
         let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
             (None, None, None, false);
         let (mut withheld, mut slots, mut limited, mut slowed) = (0, usize::MAX, false, 0);
@@ -83,6 +85,7 @@ impl Load {
                 ("expects_vram", value) => expects_vram = value == "1",
                 ("expects_disk", value) => expects_disk = value == "1",
                 ("examines", value) => examines = value == "1",
+                ("reruns", value) => reruns = value == "1",
                 ("draining", value) => draining = value == "1",
                 ("pause", value) => pause = Some(value.to_owned()),
                 ("reboot", value) => reboot = value == "1",
@@ -128,6 +131,7 @@ impl Load {
             expects_vram,
             expects_disk,
             examines,
+            reruns,
             // Older workers report no capacity.
             free: (|| {
                 Some(Capacity {
@@ -211,6 +215,9 @@ impl Load {
                 "its compute is too old for --require-checkpoint".into(),
                 true,
             ),
+            _ if job.meta.rerun && !self.reruns => {
+                ("its compute is too old for --rerun".into(), true)
+            }
             _ => return None,
         };
         Some(Reason { text, lasting })
@@ -380,6 +387,7 @@ fn local(probe_gpu: bool) -> Result<Load> {
         expects_vram: true,
         expects_disk: true,
         examines: true,
+        reruns: true,
         free: Some(free),
     })
 }
@@ -419,6 +427,7 @@ pub fn report() -> Result<()> {
         expects_vram,
         expects_disk,
         examines,
+        reruns,
         free,
     } = local(true)?;
     let free = free.unwrap_or_default();
@@ -450,7 +459,7 @@ pub fn report() -> Result<()> {
         extra += &format!(" ends={}", ends.join(","));
     }
     println!(
-        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={} expects={} expects_vram={} expects_disk={} examines={}{extra}",
+        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={} expects={} expects_vram={} expects_disk={} examines={} reruns={}{extra}",
         // Older schedulers skip a draining worker as paused.
         u8::from(paused || draining),
         u8::from(draining),
@@ -467,6 +476,7 @@ pub fn report() -> Result<()> {
         u8::from(expects_vram),
         u8::from(expects_disk),
         u8::from(examines),
+        u8::from(reruns),
     );
     Ok(())
 }
@@ -838,6 +848,7 @@ mod tests {
             expects_vram: false,
             expects_disk: false,
             examines: false,
+            reruns: false,
             free: None,
         })
     }
@@ -1026,6 +1037,14 @@ mod tests {
         let mut newer = idle;
         newer.examines = true;
         assert!(newer.startable(&needed, 0));
+        let again = submit(&["--rerun", "--", "true"]);
+        let unfit = newer.unfit(&again).unwrap();
+        assert_eq!(
+            (unfit.text.as_str(), unfit.lasting),
+            ("its compute is too old for --rerun", true)
+        );
+        newer.reruns = true;
+        assert!(newer.startable(&again, 0));
         newer.expects = true;
         assert!(newer.startable(&sized, 0));
         assert!(newer.request(&sized).header().contains(" alone"));

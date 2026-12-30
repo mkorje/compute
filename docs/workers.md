@@ -33,6 +33,10 @@ or `--no-checkpoint`. DMTCP jobs only stop their CPU processes. A planned
 shutdown still checkpoints checkpointable jobs, saving a parked CRIU job's
 state directly. A job without checkpoints cannot survive a shutdown.
 
+One submitted with `--rerun` ends there too, but its command [runs
+again](checkpoints.md#programs-that-save-their-own-progress) once the worker
+is back.
+
 ## Draining
 
 `compute drain WORKER` lets that worker finish every job it has started,
@@ -89,6 +93,8 @@ job:
 - A job without checkpoints would be lost, so the worker waits for it to
   finish. If it fails and has retries left, the next try waits for after the
   boot.
+- A job submitted with `--rerun` is not waited for either, and runs its
+  command again after the boot.
 
 `deadline` limits that wait, and a job that still runs then is lost. The
 default, null, sets no limit. The job's log says from the start of the wait
@@ -379,7 +385,8 @@ ignores the battery.
 
 `compute status` and `compute nodes` then show `paused (monitor: battery low)`,
 or `paused (monitor: on battery)` at 100. A job without checkpoints stays in
-memory, so it is lost if the battery runs out or the laptop shuts down.
+memory, so it is lost if the battery runs out or the laptop shuts down, unless
+it was submitted with `--rerun`.
 
 The monitor reads `/sys/class/power_supply` every five seconds:
 

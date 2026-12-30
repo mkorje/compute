@@ -39,7 +39,7 @@ const BOOTED: &str = "/run/booted-system";
 /// The parts of a NixOS system that only a reboot replaces.
 const PARTS: [&str; 3] = ["initrd", "kernel", "kernel-modules"];
 
-fn boot_id() -> Option<String> {
+pub fn boot_id() -> Option<String> {
     let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     Some(id.trim().to_owned())
 }

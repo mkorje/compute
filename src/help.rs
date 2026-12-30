@@ -57,6 +57,8 @@ Environment (at most one):
 Checkpoints:
   --interval SECONDS     Checkpoint this often (default: as suits the job)
   --no-checkpoint        Run without checkpoints
+  --rerun                Take none, but run the command again after a stop or
+                         crash, for a program that saves its own progress
   --require-checkpoint   Fail rather than run on if nothing can save the job
   --criu                 Checkpoint with CRIU, which also saves CUDA state
   --preflight DURATION   Test a restore this long into the job (default 10m)

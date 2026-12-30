@@ -81,6 +81,30 @@ let
             print(i, file=out)
         time.sleep(0.5)
   '';
+  # Counts the steps of a training run that saves its own state once in a while
+  # and when it is told to stop, and goes on from there.
+  trainer = pkgs.writeText "trainer.py" ''
+    import os, signal, time
+    step = int(open("state").read()) if os.path.exists("state") else 0
+    told = []
+    def save(why):
+        with open("state.tmp", "w") as out:
+            out.write(str(step))
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace("state.tmp", "state")
+        print(why, step, flush=True)
+    signal.signal(signal.SIGTERM, lambda *_: told.append(True))
+    print("starting at", step, flush=True)
+    while not os.path.exists("finish"):
+        time.sleep(0.1)
+        step += 1
+        if told:
+            save("stopped at")
+            raise SystemExit(1)
+        if step % 10 == 0:
+            save("saved")
+  '';
   # Keeps one CPU busy, then holds 40 MiB while the page cache of its file
   # takes 60 MiB more.
   holder = pkgs.writeText "holder.py" ''
@@ -713,6 +737,48 @@ pkgs.testers.runNixOSTest {
             worker.succeed("systemctl kill -s KILL compute-queue.service")
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{lost[1]}/result", timeout=60)
         t.assertIn("interrupted", worker.succeed(f"cat {queue}/{lost[0]}/result"))
+
+    with subtest("a job that saves its own progress runs again after stops and crashes"):
+        training = as_tester("compute worker submit --rerun -- ${python} ${trainer}").strip()
+        printed = f"{queue}/{training}/log"
+
+
+        def saves(attempt):
+            # Each starts where the last save before it left off.
+            worker.wait_until_succeeds(f"test $(grep -c '^starting' {printed}) = {attempt}", timeout=60)
+            report = worker.succeed(f"cat {printed}").splitlines()
+            start = max(i for i, line in enumerate(report) if line.startswith("starting"))
+            saved = [line for line in report[:start] if line.startswith(("saved", "stopped"))]
+            step = saved[-1].split()[-1] if saved else "0"
+            t.assertEqual(f"starting at {step}", report[start])
+            worker.wait_until_succeeds(
+                f"sed -n '{start + 1},$p' {printed} | grep -q '^saved'", timeout=60
+            )
+
+
+        def interruptions():
+            return worker.succeed(f"cut -d ' ' -f 1,2 {queue}/{training}/rerun").strip()
+
+
+        saves(1)
+        worker.succeed("systemctl kill -s KILL compute-queue.service")
+        saves(2)
+        t.assertEqual("1 1", interruptions())
+        # The program gets the time to save its last steps, and nobody blames it.
+        worker.succeed("systemctl restart compute-queue.service")
+        worker.succeed(f"grep -q '^stopped at' {printed}")
+        saves(3)
+        t.assertEqual("2 0", interruptions())
+        # A crash of the drain alone is no planned stop either.
+        worker.succeed("systemctl kill --kill-whom=main -s KILL compute-queue.service")
+        saves(4)
+        t.assertEqual("3 1", interruptions())
+        worker.succeed(f"touch {queue}/{training}/work/finish")
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{training}/result", timeout=60)
+        # A copy of the job runs again too. It finds the same files, and ends.
+        copy = as_tester(f"compute worker retry {training}").strip()
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{copy}/result", timeout=60)
+        worker.succeed(f"grep -qx '0 0 0' {queue}/{copy}/rerun")
 
     with subtest("DMTCP saves what a static program starts in its place"):
         launched = as_tester(

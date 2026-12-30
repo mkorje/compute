@@ -99,6 +99,9 @@ pub fn checkpoint() -> Result<(), Box<dyn Error>> {
     let runtime = runtime().ok_or("missing worker runtime directory")?;
     // The job can write to this directory, so never follow what it left.
     crate::queue::publish(&runtime, "stopping", b"")?;
+    if let Err(err) = crate::rerun::stopping(&runtime) {
+        eprintln!("compute: cannot note that this stop was planned: {err}");
+    }
     let saved = request(&runtime, &mut || Ok(()));
     if let Err(why) = &saved {
         crate::faults::leave_at_stop(

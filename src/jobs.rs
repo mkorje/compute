@@ -31,6 +31,9 @@ pub struct Metadata {
     pub preflight: Option<u64>,
     /// Whether the job must not run where nothing can save it.
     pub needs_checkpoint: bool,
+    /// Whether the command goes on from its own files if it runs again after
+    /// an interruption.
+    pub rerun: bool,
     /// Whether the submitter wants to be told when the job ends. Only the
     /// scheduler knows.
     pub notify: bool,
@@ -125,9 +128,12 @@ impl Metadata {
         if let Some(seconds) = self.preflight {
             out.push_str(&format!(" preflight={seconds}"));
         }
-        // Only for workers whose probe says that they know it.
+        // Only for workers whose probe says that they know these.
         if self.needs_checkpoint {
             out.push_str(" require-checkpoint=1");
+        }
+        if self.rerun {
+            out.push_str(" rerun=1");
         }
         if self.notify {
             out.push_str(" notify=1");
@@ -154,6 +160,10 @@ impl Metadata {
             }
             "require-checkpoint" if val == "1" => {
                 self.needs_checkpoint = true;
+                return Ok(());
+            }
+            "rerun" if val == "1" => {
+                self.rerun = true;
                 return Ok(());
             }
             "notify" if val == "1" => {
@@ -916,6 +926,14 @@ fn details(d: &Path, id: &str) -> Result<Vec<(&'static str, String)>> {
         ),
         ("time_limit_s", meta.limit.to_string()),
         ("retry_limit", meta.retries.to_string()),
+        (
+            "reruns",
+            if meta.rerun {
+                crate::rerun::Record::read(d).reruns.to_string()
+            } else {
+                "null".into()
+            },
+        ),
     ];
     for key in [
         "runtime_ms",
@@ -1195,6 +1213,7 @@ pub fn action(action: &str, id: &str, extra: Option<&str>) -> Result<()> {
                 crate::transfer::stage(queue::DEFAULT_ROOT, None, &d.join("work"))?
             };
             let mut original = queue::decode(&queue::read_job_file(&d.join("command"))?)?;
+            original.meta.rerun |= d.join(crate::rerun::RERUN).exists();
             // A command which ran already passed its dependency barrier.
             original.meta.dependencies.clear();
             let command = original.encode();
