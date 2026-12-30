@@ -127,6 +127,7 @@ under shared memory limits. The monitor adds:
 | `busy` | 50 | Other workloads' CPU share that throttles compute |
 | `reserveCpuPercent` | 10 | Share of cores that further jobs leave free |
 | `maxCpuTempC` | null | CPU temperature that checkpoints and pauses every job |
+| `minBatteryPercent` | null | Battery charge below which every job pauses until [mains power](#battery-power) is back |
 | `gpu.enable` | `worker.gpu.enable` | GPU telemetry and parking |
 | `gpu.externalPercent`, `gpu.videoPercent` | 30, 30 | Other processes' GPU use that parks GPU jobs |
 | `gpu.reserveMiB` | A tenth of VRAM, 512 MiB to 2 GiB | VRAM kept free |
@@ -196,7 +197,7 @@ compute mode default
 `compute mode` shows each worker's mode and latest readings. A mode set
 this way persists in the worker's queue until `compute mode default`.
 Every mode keeps nice 19, idle scheduling, the hard limits, manual pauses
-and the temperature and memory safeguards.
+and the temperature, battery and memory safeguards.
 
 | Mode | When the machine is quiet | Under other load |
 |---|---|---|
@@ -267,6 +268,48 @@ a worker at any time.
 Nothing wakes a worker for jobs that it has already, such as one that stopped
 in the morning, so a worker with hours should be up when they start. One that
 compute woke stays up while it holds unfinished jobs, also outside its hours.
+
+### Battery power
+
+A laptop can compute while it is plugged in, and stop before its battery runs
+down:
+
+```nix
+services.compute.worker.automatic.minBatteryPercent = 40;
+```
+
+On battery power with less charge than this, jobs pause as they do outside a
+worker's [hours](#hours), and the wait does not count towards `--time-limit`
+either. A charge that cannot be read counts as too low. Once the charge has
+fallen short, jobs wait for mains power, even if the battery seems to recover
+a little without load. They also go on once it has enough charge again and at
+least 10 points more, as when it was charged during a sleep. At 100, they run
+only on mains power. This applies in every mode, and by default compute
+ignores the battery.
+
+`compute status` and `compute nodes` then show `paused (monitor: battery low)`,
+or `paused (monitor: on battery)` at 100. A job without checkpoints stays in
+memory, so it is lost if the battery runs out or the laptop shuts down.
+
+The monitor reads `/sys/class/power_supply` every five seconds:
+
+- **Batteries:** several count together. Those of mice, headsets and other
+  devices, including most USB power backups, do not count, and a machine
+  without one of its own is always on mains power.
+- **Mains adapter:** while one is online, the laptop is on mains power, even if
+  its battery drains because the adapter is too weak. Many laptops report
+  charging over USB-C this way too.
+- **Other chargers:** if only a USB port is online, or the battery says that it
+  charges, the laptop is on mains power unless the battery drains. That can
+  mean a weak charger, or a port that charges a phone. After a pause, such a
+  charger has to last for five minutes before jobs go on.
+
+A laptop that reports no charger at all once its battery is full, or has
+reached a charge limit, counts as on battery power, so keep the minimum below
+that charge. The scheduler cannot tell whether a sleeping laptop is plugged
+in. While a job with `--wake` waits for a worker, it can wake one on its
+battery every five minutes, and one that holds unfinished jobs then stays
+awake. Leave out the laptop's `wake` target if it may sleep unplugged.
 
 ### Yielding the GPU
 

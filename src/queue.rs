@@ -2606,13 +2606,13 @@ fn pause_running(
     };
     supervise::signal_all(supervise::SIGSTOP)?;
     note(dir, "suspended in memory");
-    // A job held for the sake of others, or until the worker's hours come
-    // around, loses none of its time limit.
+    // A job held for the sake of others, or until the worker's hours or mains
+    // power come back, loses none of its time limit.
     let (checked, spared) = (Cell::new(Instant::now()), Cell::new(Duration::ZERO));
     let spare = || {
         let now = Instant::now();
         let since = checked.replace(now);
-        if outgrown(dir) || crate::pressure::outside_hours() {
+        if outgrown(dir) || crate::pressure::off_duty() {
             spared.set(spared.get() + (now - since));
         }
     };

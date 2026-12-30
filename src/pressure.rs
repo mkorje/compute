@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::battery;
 use crate::hours::Hours;
 use crate::queue;
 use crate::resources::SLICE;
@@ -198,9 +199,12 @@ pub fn hours() -> Option<Hours> {
 
 const OUTSIDE_HOURS: &str = "outside-hours";
 
-/// Whether jobs wait for the worker's hours to come around.
-pub fn outside_hours() -> bool {
-    reason().as_deref() == Some(OUTSIDE_HOURS)
+/// Whether jobs wait for the worker's hours or for mains power, which can take
+/// far longer than other work does.
+pub fn off_duty() -> bool {
+    reason().is_some_and(|reason| {
+        [OUTSIDE_HOURS, battery::ON_BATTERY, battery::LOW].contains(&&*reason)
+    })
 }
 
 fn memory_only(reason: &str) -> bool {
@@ -341,6 +345,8 @@ struct Sample {
     idle: bool,
     game: bool,
     closed: bool,
+    /// Why the worker's battery holds jobs, if it does.
+    battery: Option<&'static str>,
 }
 
 fn sample(activity: &mut Activity, mode: &str, names: &[String]) -> Sample {
@@ -364,6 +370,7 @@ fn sample(activity: &mut Activity, mode: &str, names: &[String]) -> Sample {
         idle: mode != "idle-only" || seat_idle(),
         game: foreground(names),
         closed: hours().is_some_and(|hours| !hours.open()),
+        battery: None,
     }
 }
 
@@ -427,9 +434,12 @@ fn besides_memory(s: &Sample, l: &Limits, mode: &str) -> Response {
     if mode == "disabled" {
         return Response(Hold, "disabled");
     }
-    // First, since the time limit of a job leaves out only this wait.
+    // First, since the time limit of a job leaves out only these waits.
     if s.closed && mode != "unlimited" {
         return Response(Hold, OUTSIDE_HOURS);
+    }
+    if let Some(reason) = s.battery {
+        return Response(Hold, reason);
     }
     if l.temperature
         .is_some_and(|max| s.temp.is_none_or(|t| t >= max))
@@ -489,6 +499,7 @@ pub fn monitor() -> io::Result<()> {
     let mut activity = Activity::default();
     let mut gpu = gpu::Monitor::default();
     let mut energy = crate::energy::Counters::default();
+    let mut battery = battery::Monitor::new(limit("MIN_BATTERY"));
     let mut previous = String::new();
     let mut last_action = None;
     let mut other_cpus = None;
@@ -498,7 +509,11 @@ pub fn monitor() -> io::Result<()> {
             policy = Policy::default();
             previous = mode.clone();
         }
-        let s = sample(&mut activity, &mode, &names);
+        let power = battery.poll();
+        let s = Sample {
+            battery: power.hold,
+            ..sample(&mut activity, &mode, &names)
+        };
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         other_cpus = Some(smooth(other_cpus, s.load * cores as f64 / 100.));
         let reading = gpu.poll(&mode);
@@ -525,7 +540,7 @@ pub fn monitor() -> io::Result<()> {
             metric(s.available),
             shortfall_mib(&s, &limits).max(0.)
         );
-        let summary = summary + &reading.summary;
+        let summary = summary + &power.summary + &reading.summary;
         queue::publish(dir, "state", summary.as_bytes())?;
         if last_action != Some((level, reason, quota)) {
             eprintln!("compute: {summary}");
@@ -607,6 +622,12 @@ mod tests {
         s.temp = Some(90.);
         assert_eq!(decide(&s, &l, "background", none).1, "outside-hours");
         assert_eq!(decide(&s, &l, "unlimited", none).1, "cpu-temperature");
+        // A battery is a limit in every mode.
+        s.battery = Some("battery-low");
+        assert_eq!(
+            decide(&s, &l, "unlimited", none),
+            Response(Hold, "battery-low")
+        );
         assert_eq!(pct("quiet", Run), 25);
         assert_eq!(pct("quiet", Throttle), 10);
     }

@@ -1,4 +1,5 @@
 mod batch;
+mod battery;
 mod btrfs;
 // compute-keeper uses the rest.
 #[allow(dead_code)]

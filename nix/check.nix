@@ -55,6 +55,8 @@ assert !(services.compute-pressure.environment ? COMPUTE_GPU_MONITOR);
 assert services.compute-pressure.serviceConfig.SupplementaryGroups == [ "compute-energy" ];
 assert !(services.compute-queue.serviceConfig ? SupplementaryGroups);
 assert host.config.users.groups.compute-energy.members == [ ];
+# Only a worker that asks for it minds its battery.
+assert !(services.compute-pressure.environment ? COMPUTE_MIN_BATTERY);
 # Returning to sleep, and its polkit rule, are opt-in.
 assert !(services ? compute-return) && !host.config.security.polkit.enable;
 assert

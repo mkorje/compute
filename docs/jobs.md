@@ -357,11 +357,11 @@ compute submit --time-limit 8h --retries 1 --input . -- ./trial
 
 A time limit counts running time across restores and attempts, including
 time suspended in memory, except while a job waits to [run
-alone](resources.md#jobs-without-requests) or for its worker's
-[hours](workers.md#hours). Enforcement can lag during pauses and
-checkpoints. Durations take seconds or an s, m, h or d suffix. By default a
-job has no time limit and no retries. A short limit can also start a job
-sooner, on a worker [kept for a larger
+alone](resources.md#jobs-without-requests), or for its worker's
+[hours](workers.md#hours) or [mains power](workers.md#battery-power).
+Enforcement can lag during pauses and checkpoints. Durations take seconds or
+an s, m, h or d suffix. By default a job has no time limit and no retries. A
+short limit can also start a job sooner, on a worker [kept for a larger
 one](resources.md#how-the-scheduler-places-jobs).
 
 `--retries N` reruns a failed command under the same ID, in its existing

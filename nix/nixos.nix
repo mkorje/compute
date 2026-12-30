@@ -150,6 +150,15 @@ in
         default = null;
         description = "Checkpoint and pause at this CPU sensor temperature or if no supported sensor is readable.";
       };
+      minBatteryPercent = mkOption {
+        type = types.nullOr (types.ints.between 1 100);
+        default = null;
+        description = ''
+          Checkpoint and pause on battery power once less charge than this is
+          left, until mains power is back or the battery was charged. At 100,
+          jobs run only on mains power. Null ignores the battery.
+        '';
+      };
       reserveCpuPercent = mkOption {
         type = types.ints.between 0 100;
         default = 10;
@@ -336,6 +345,10 @@ in
       {
         assertion = policy.hours == [ ] || policy.enable;
         message = "worker.automatic.hours requires worker.automatic.enable.";
+      }
+      {
+        assertion = policy.minBatteryPercent == null || policy.enable;
+        message = "worker.automatic.minBatteryPercent requires worker.automatic.enable.";
       }
       {
         assertion = !cfg.worker.returnToSleep.enable || hasQueue;
@@ -654,6 +667,9 @@ in
           }
           // lib.optionalAttrs (policy.maxCpuTempC != null) {
             COMPUTE_CPU_TEMP = toString policy.maxCpuTempC;
+          }
+          // lib.optionalAttrs (policy.minBatteryPercent != null) {
+            COMPUTE_MIN_BATTERY = toString policy.minBatteryPercent;
           }
           // lib.optionalAttrs (policy.cpu != null) { COMPUTE_CPU_PRESSURE = toString policy.cpu; }
           // lib.optionalAttrs (policy.io != null) { COMPUTE_IO_PRESSURE = toString policy.io; }

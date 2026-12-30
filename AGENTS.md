@@ -500,6 +500,12 @@ All client jobs go through one scheduler.
   unlimited mode overrides. The worker reports when that is over at least the
   next week, and src/wake.rs remembers it, since a sleeping worker cannot say
   that it would only wake to wait.
+- src/battery.rs pauses a worker on battery power whose charge is too low, in
+  every mode. A battery without load can seem to recover, so that ends only on
+  mains power or with much more charge. A charger that shows only as USB may be
+  too weak for jobs, so it has to last a while first. Batteries of peripherals
+  never count. Waits for hours or for mains power can last a day, so
+  pressure::off_duty keeps both out of time limits.
 - src/power.rs returns a worker that compute woke to the state it left. A
   systemd-sleep hook and a shutdown unit record that state as root in
   /var/lib/compute-power, with suspend-then-hibernate's phase. src/wake.rs

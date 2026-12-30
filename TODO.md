@@ -359,7 +359,9 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 
 ## 6. Power-aware computing · high
 
-- [ ] Restrict laptop work to AC power or suspend below a battery threshold.
+- [x] Restrict laptop work to AC power or suspend below a battery threshold,
+  with `worker.automatic.minBatteryPercent`. The `limits` VM test simulates
+  the kernel's power supplies. No real laptop has run it yet.
 - [x] Monitor CPU and GPU temperature and pause at configured thresholds.
 - [ ] Add hardware CPU power limits. The current quiet profile limits CPU time.
 - [x] Send a Wake-on-LAN packet through a configured relay.

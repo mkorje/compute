@@ -32,6 +32,7 @@ pkgs.testers.runNixOSTest {
           "Mon-Fri 22:00-07:00"
           "Sat,Sun 00:00-24:00"
         ];
+        minBatteryPercent = 40;
         # Only the limits under test should pause jobs.
         cpu = null;
         io = null;
@@ -40,6 +41,8 @@ pkgs.testers.runNixOSTest {
         cooldown = 1;
       };
     };
+    # The guest has no battery, so the test writes what the kernel would say.
+    systemd.services.compute-pressure.environment.COMPUTE_POWER_SUPPLY = "/run/power-supply";
   };
 
   testScript = ''
@@ -90,6 +93,14 @@ pkgs.testers.runNixOSTest {
             [int(time) for time in stretch.split("-")]
             for stretch in fields["closed"].split(",")
         ]
+
+
+    def supply(name, **attributes):
+        directory = f"/run/power-supply/{name}"
+        machine.succeed(
+            f"mkdir -p {directory}",
+            *(f"echo '{value}' > {directory}/{key}" for key, value in attributes.items()),
+        )
 
 
     machine.wait_for_unit("multi-user.target")
@@ -145,6 +156,44 @@ pkgs.testers.runNixOSTest {
         hours("Mon-Fri 22:00-07:00;Sat,Sun 00:00-24:00")
         monitored("action=run ")
         counts_on(held)
+        counts_on(saved)
+        for job in [held, saved]:
+            machine.succeed(f"touch {queue}/{job}/work/finish")
+            machine.wait_until_succeeds(f"grep -qx completed {queue}/{job}/result", timeout=60)
+
+    with subtest("a low battery holds jobs until mains power is back"):
+        compute("mode unlimited")
+        # A mouse has a battery too, which never counts.
+        supply("mouse", type="Battery", scope="Device", status="Discharging", capacity=5)
+        supply("AC", type="Mains", online=1)
+        supply("BAT0", type="Battery", status="Charging", capacity=30)
+        monitored("action=run .* power=mains")
+        saved = compute("submit --cpus 1 --memory 256M --interval 3600 -- ${count}")
+        held = compute("submit --cpus 1 --memory 256M --no-checkpoint -- ${count}")
+        counts_on(saved)
+        counts_on(held)
+        # Unplugged with charge to spare.
+        supply("BAT0", capacity=41)
+        supply("AC", online=0)
+        supply("BAT0", status="Discharging")
+        monitored("action=run .* power=battery battery_pct=41.0")
+        counts_on(held)
+        supply("BAT0", capacity=39)
+        monitored("action=hold mode=unlimited reason=battery-low ")
+        said(saved, "paused after a checkpoint")
+        said(held, "suspended in memory")
+        t.assertIn("paused (monitor: battery low)", compute("status"))
+        before = steps(held)
+        ran = runtime(held)
+        # A battery can seem to recover without load.
+        supply("BAT0", capacity=45)
+        monitored("battery_pct=45.0")
+        machine.sleep(20)
+        t.assertEqual(before, steps(held))
+        supply("AC", online=1)
+        monitored("action=run .* power=mains")
+        counts_on(held)
+        t.assertLess(runtime(held) - ran, 17000)
         counts_on(saved)
         for job in [held, saved]:
             machine.succeed(f"touch {queue}/{job}/work/finish")
