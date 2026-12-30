@@ -220,6 +220,34 @@ of a worker are marked while it holds such a job. The Home Manager module
 can show marked events as [desktop
 notifications](setup.md#desktop-notifications).
 
+### On one screen
+
+`compute top` shows every worker's CPU, memory and GPU use, and every
+unfinished job with its state, running time, CPU and memory use and progress.
+Graphs go back up to two minutes. Below the list it says more about the
+selected job, such as when it was last saved. A job stays for ten minutes after
+it has finished.
+
+| Key | Effect |
+|---|---|
+| Up, down, `j`, `k` | Select a job |
+| Enter, `l` | Follow the job's log. Up scrolls back, `G` follows again, and Escape or `q` leaves it |
+| `p`, `r` | Pause the job, or let it go on |
+| `c` | Take a checkpoint |
+| `x` | Cancel the job, after a question |
+| `+`, `-` | Raise or lower its priority |
+| `?`, `q` | Show the keys, or quit |
+
+A job's CPU use is in percent of one CPU, and a worker's in percent of all of
+them. Of the jobs that wait for a worker, the next 200 are listed.
+
+The screen stays current over one SSH connection, whose key must work without
+a prompt. Meanwhile the scheduler holds one to each worker. That would keep a
+worker that compute woke from [going back to
+sleep](workers.md#returning-to-sleep), so the scheduler leaves such a worker
+alone while it has no jobs. Workers from before `compute top` show no figures
+of their own.
+
 ### Counts for a status bar
 
 ```sh

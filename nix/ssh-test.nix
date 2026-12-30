@@ -174,6 +174,7 @@ pkgs.testers.runNixOSTest {
       environment.systemPackages = [
         package
         pkgs.rsync
+        pkgs.tmux
       ];
       environment.variables.COMPUTE_SCHEDULER = "worker1";
     };
@@ -403,6 +404,39 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(alice("cat changed/input"), "changed\n")
         for job in [source, early, late]:
             alice(f"compute clean {job}")
+
+    with subtest("top shows jobs and workers as they are and controls them"):
+        watched = alice(
+            "compute submit --host worker2 --name watched --no-checkpoint"
+            " -- sh -c 'echo hello; while ! test -e finish; do sleep 1; done'"
+        ).strip()
+        worker2.wait_until_succeeds(f"test -e {queue}/{watched}/started", timeout=60)
+        alice("tmux new-session -d -s top -x 120 -y 30 'compute top'")
+
+        def shows(pattern):
+            command = f"tmux capture-pane -p -t top | grep -E {shlex.quote(pattern)}"
+            client.wait_until_succeeds(f"su -l alice -c {shlex.quote(command)}", timeout=60)
+
+        shows("^worker1 .* of .*iB .*online")
+        shows("^running +watched +worker2 ")
+        alice("tmux send-keys -t top Enter")
+        shows("^hello$")
+        alice("tmux send-keys -t top q")
+        shows("^running +watched +worker2 ")
+        alice("tmux send-keys -t top p")
+        shows("^paused +watched .*manual")
+        worker2.succeed(f"test -e {queue}/{watched}/paused")
+        alice("tmux send-keys -t top r")
+        shows("^running +watched ")
+        worker2.succeed(f"touch {queue}/{watched}/work/finish")
+        shows("^completed +watched ")
+        alice("tmux send-keys -t top q")
+        client.wait_until_fails("su -l alice -c 'tmux has-session -t top'", timeout=30)
+        # Nothing goes on asking the workers.
+        for machine in [worker1, worker2]:
+            machine.wait_until_fails("pgrep -f '[w]orker feed|[s]cheduler feed'", timeout=30)
+        alice(f"compute wait {watched}")
+        alice(f"compute clean {watched}")
 
     with subtest("jobs that share inputs transfer them to a worker once"):
         members = alice(

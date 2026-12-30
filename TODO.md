@@ -668,7 +668,9 @@ to one bar or notification daemon.
   bar or widget can read. `compute counts` prints them as text or JSON, once
   or again with each change. The key for events can read them too. The SSH
   VM follows a job from the queue to its end.
-- [ ] Add an optional `compute top` TUI with interactive job controls, resource graphs, checkpoint status and live logs across hosts.
+- [x] Add an optional `compute top` TUI with interactive job controls, resource graphs, checkpoint status and live logs across hosts.
+  The SSH VM drives it in tmux: it follows a job's log, pauses and resumes
+  the job, and checks that nothing goes on asking the workers afterwards.
 
 ## 10. Workload-specific conveniences · lower priority
 

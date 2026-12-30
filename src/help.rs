@@ -125,6 +125,26 @@ description. With an ID, show that job's state, its last progress line and,
 for a waiting job, what each eligible worker still lacks.",
     },
     Page {
+        name: "top",
+        group: Group::Jobs,
+        summary: "Watch and control jobs and workers on one screen",
+        usage: "compute top",
+        details: "\
+Show each worker's CPU, memory and GPU use and every unfinished job, with
+graphs of up to two minutes, and the checkpoint of the selected job.
+
+  up, down, j, k  Select a job
+  enter, l        Follow the job's log, and esc or q to come back
+  p, r            Pause the job, or let it go on
+  c               Take a checkpoint
+  x               Cancel the job, after a question
+  +, -            Raise or lower its priority
+  ?, q            Show these keys, or quit
+
+Finished jobs stay for ten minutes. A job's CPU is in percent of one CPU, and
+a worker's of all of them. The SSH key must work without a prompt.",
+    },
+    Page {
         name: "counts",
         group: Group::Jobs,
         summary: "Count the running and queued jobs, for a status bar",

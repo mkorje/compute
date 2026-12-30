@@ -117,6 +117,9 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     if action == "stats" {
         return crate::stats::command(&args[1..], remote.as_deref());
     }
+    if action == "top" {
+        return crate::top::command(&args[1..], remote.as_deref());
+    }
     if action == "feed" && remote.is_none() && args.len() == 1 {
         return crate::top::feed::serve();
     }

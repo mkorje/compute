@@ -148,10 +148,11 @@ All client jobs go through one scheduler.
   can use a key of its own that other commands could not share, and of
   prompts. The client refuses field names other than lower-case letters,
   since they become variable names.
-- src/top/feed.rs sends a report every two seconds from each worker to the
-  scheduler, and from there to a client, over connections that stay open. Its
-  lines have named fields, so add to them and never change one's meaning. The
-  scheduler lets go of a worker that would otherwise return to sleep.
+- src/top.rs draws what src/top/feed.rs sends: a report every two seconds from
+  each worker to the scheduler, and from there to the client, over connections
+  that stay open. Its lines have named fields, so add to them and never change
+  one's meaning. The scheduler lets go of a worker that would otherwise return
+  to sleep. Clean whatever a job wrote before it reaches the terminal.
 - compute-dispatch-keygen.service creates a missing dispatch key as root
   and keeps it owned by compute-scheduler with mode 0400. Its chown
   follows symlinks, so it refuses directories that anyone but root can

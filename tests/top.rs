@@ -180,3 +180,13 @@ fn a_worker_that_may_sleep_is_left_alone_until_it_has_a_job() {
     feed.0.kill().unwrap();
     feed.0.wait().unwrap();
 }
+
+#[test]
+fn it_needs_a_terminal() {
+    let fleet = Fleet::new("terminal");
+    let mut command = fleet.compute(&["scheduler", "top"]);
+    let output = command.stdin(Stdio::null()).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("needs a terminal"));
+    assert!(output.stdout.is_empty());
+}

@@ -53,6 +53,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/scheduler.rs`, `src/select.rs`, `src/batch.rs` | Dispatch, placement, arrays and dependencies |
 | `src/params.rs` | The parameters of `compute sweep` |
 | `src/counts.rs` | How many jobs are at which stage, for a status bar |
+| `src/top.rs`, `src/top/` | The live view: the reports behind it, the terminal and what it shows |
 | `src/history.rs` | What earlier runs of a command used |
 | `src/sweep.rs` | What runs of commands that differ only in numbers tell about another |
 | `src/events.rs` | What happened to jobs and workers, and running a command for it |
@@ -71,7 +72,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/wake.rs`, `src/power.rs` | Waking workers and returning them to sleep |
 | `nix/nixos.nix`, `nix/scheduler.nix`, `nix/home-manager.nix` | Modules |
 | `nix/*-test.nix`, `nix/check.nix` | NixOS virtual machine tests and the module check |
-| `tests/control.rs`, `tests/queue.rs`, `tests/keeper.rs`, `tests/parking.rs`, `tests/events.rs`, `tests/counts.rs` | Local scheduling, queue, keeper, GPU parking, event and count tests |
+| `tests/control.rs`, `tests/queue.rs`, `tests/keeper.rs`, `tests/parking.rs`, `tests/events.rs`, `tests/counts.rs`, `tests/top.rs` | Local scheduling, queue, keeper, GPU parking, event, count and live view tests |
 
 [AGENTS.md](../AGENTS.md) records design decisions and invariants in more
 detail.
