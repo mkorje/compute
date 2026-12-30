@@ -132,7 +132,7 @@ impl Budget {
     /// Memory that the job itself holds, without the page cache of the files
     /// it reads and writes.
     pub fn held(&self) -> u64 {
-        fs::read_to_string(self.path.join("memory.stat")).map_or(0, |stat| unreclaimable(&stat))
+        held_in(&self.path)
     }
 
     /// Freeze or thaw every process of the job. Freezing returns once the
@@ -462,10 +462,9 @@ pub fn memory() -> u64 {
                 Some(size(&max).unwrap_or(0))
             }
         });
-    let used = fs::read_to_string(slice.join("memory.current"))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
+    // The kernel takes page cache back before it enforces the limit, so a
+    // job's large files keep no other job waiting.
+    let used = held_in(slice);
     available.min(limit.unwrap_or(u64::MAX).saturating_sub(used))
 }
 
@@ -478,9 +477,13 @@ pub fn held() -> u64 {
     };
     services
         .flatten()
-        .filter_map(|service| fs::read_to_string(service.path().join("workload/memory.stat")).ok())
-        .map(|stat| unreclaimable(&stat))
+        .map(|service| held_in(&service.path().join("workload")))
         .sum()
+}
+
+// The memory that the processes of the cgroup GROUP hold, without page cache.
+fn held_in(group: &std::path::Path) -> u64 {
+    fs::read_to_string(group.join("memory.stat")).map_or(0, |stat| unreclaimable(&stat))
 }
 
 fn unreclaimable(stat: &str) -> u64 {

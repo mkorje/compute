@@ -475,6 +475,13 @@ pkgs.testers.runNixOSTest {
         t.assertGreaterEqual(record["peak_held_bytes"], 40 << 20)
         t.assertLess(record["peak_held_bytes"], 60 << 20)
         t.assertEqual(record["held_bytes"], 0)
+        # The cache it leaves behind takes nothing from the next job.
+        shared = "/sys/fs/cgroup/compute.slice"
+        limit, used = (int(worker.succeed(f"cat {shared}/memory.{name}")) for name in ["max", "current"])
+        t.assertGreater(used, 60 << 20)
+        report = as_tester("compute worker load").split()
+        free = next(int(field.split("=")[1]) for field in report if field.startswith("free_memory="))
+        t.assertGreater(free, limit - (30 << 20))
         as_tester(f"compute worker clean {holding}")
 
     with subtest("a checkpointed job cannot write its records"):
