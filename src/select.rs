@@ -28,6 +28,8 @@ pub struct Load {
     /// Why, from workers that report it, as from queue::pause_cause.
     pause: Option<String>,
     draining: bool,
+    /// Whether it drains to reboot for an update.
+    reboot: bool,
     /// When its hours keep it from running jobs, as from Hours::closed.
     closed: Vec<Closed>,
     cpus: usize,
@@ -64,7 +66,7 @@ impl Load {
         let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
             (None, None, None, false);
         let (mut withheld, mut slots, mut limited, mut slowed) = (0, usize::MAX, false, 0);
-        let mut closed = Vec::new();
+        let (mut closed, mut reboot) = (Vec::new(), false);
         let mut ends = Vec::new();
         let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
         for field in line.split_whitespace() {
@@ -83,6 +85,7 @@ impl Load {
                 ("examines", value) => examines = value == "1",
                 ("draining", value) => draining = value == "1",
                 ("pause", value) => pause = Some(value.to_owned()),
+                ("reboot", value) => reboot = value == "1",
                 ("closed", value) => closed = crate::hours::stretches(value),
                 ("running", value) => running = value.parse().ok(),
                 ("free_cpus", value) => free_cpus = value.parse().ok(),
@@ -110,6 +113,7 @@ impl Load {
             paused: paused?,
             pause,
             draining,
+            reboot,
             closed,
             cpus: cpus?,
             load: load?,
@@ -214,7 +218,7 @@ impl Load {
 
     fn state(&self) -> (&'static str, Option<String>) {
         let pause = self.pause.as_deref();
-        state(self.queued, self.paused, pause, self.draining)
+        state(self.queued, self.paused, pause, self.draining, self.reboot)
     }
 
     fn label(&self) -> String {
@@ -223,6 +227,7 @@ impl Load {
             self.paused,
             self.pause.as_deref(),
             self.draining,
+            self.reboot,
         )
     }
 
@@ -302,9 +307,12 @@ fn state(
     paused: bool,
     pause: Option<&str>,
     draining: bool,
+    reboot: bool,
 ) -> (&'static str, Option<String>) {
     if draining {
-        if queued == 0 {
+        if reboot {
+            ("draining", Some("for a reboot".into()))
+        } else if queued == 0 {
             ("paused", Some(crate::queue::describe_pause("manual")))
         } else {
             ("draining", None)
@@ -317,8 +325,14 @@ fn state(
 }
 
 /// The same in words, such as "paused (manual)".
-pub fn label(queued: usize, paused: bool, pause: Option<&str>, draining: bool) -> String {
-    match state(queued, paused, pause, draining) {
+pub fn label(
+    queued: usize,
+    paused: bool,
+    pause: Option<&str>,
+    draining: bool,
+    reboot: bool,
+) -> String {
+    match state(queued, paused, pause, draining, reboot) {
         (state, Some(reason)) => format!("{state} ({reason})"),
         (state, None) => state.into(),
     }
@@ -339,6 +353,7 @@ fn local(probe_gpu: bool) -> Result<Load> {
         paused,
         pause: crate::queue::pause_cause(&root),
         draining,
+        reboot: crate::reboot::pending(&root),
         closed: crate::pressure::hours().map_or_else(Vec::new, |hours| hours.closed()),
         cpus,
         load,
@@ -389,6 +404,7 @@ pub fn report() -> Result<()> {
         paused,
         pause,
         draining,
+        reboot,
         closed,
         cpus,
         load,
@@ -422,6 +438,9 @@ pub fn report() -> Result<()> {
     }
     if let Some(pause) = pause.filter(|_| paused) {
         extra += &format!(" pause={pause}");
+    }
+    if reboot {
+        extra += " reboot=1";
     }
     if !closed.is_empty() {
         extra += &format!(" closed={}", crate::hours::render(&closed));
@@ -804,6 +823,7 @@ mod tests {
             paused,
             pause: None,
             draining: false,
+            reboot: false,
             closed: Vec::new(),
             cpus,
             load,
@@ -843,6 +863,15 @@ mod tests {
             label("queued=2 paused=1 draining=1 cpus=1 load=0"),
             "draining"
         );
+        // One that waits to reboot may have no jobs left, and starts again.
+        for queued in [0, 2] {
+            assert_eq!(
+                label(&format!(
+                    "queued={queued} paused=1 draining=1 cpus=1 load=0 reboot=1"
+                )),
+                "draining (for a reboot)"
+            );
+        }
         // Older workers report a drain that has finished.
         assert_eq!(
             label("queued=0 paused=1 draining=1 cpus=1 load=0"),

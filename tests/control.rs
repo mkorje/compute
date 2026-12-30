@@ -1072,6 +1072,346 @@ fn a_draining_worker_finishes_started_jobs_and_returns_the_rest() {
     assert!(q.0.join("paused").exists() && !q.0.join("draining").exists());
 }
 
+/// `queue-reboot` with ARGS, which looks at the queue without a pause.
+fn reboot(q: &Queue, args: &[&str]) -> Child {
+    q.compute(&[&["queue-reboot"], args].concat())
+        .env("COMPUTE_REBOOT_POLL", "0")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Its exit code and what it said.
+fn ended(mut reboot: Child) -> (Option<i32>, String) {
+    use std::io::Read;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = reboot.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for a reboot");
+        sleep(Duration::from_millis(50));
+    };
+    let mut said = String::new();
+    reboot.stdout.unwrap().read_to_string(&mut said).unwrap();
+    (status.code(), said)
+}
+
+const GATE: &str = "touch started; while ! test -f finish; do sleep 0.05; done";
+
+#[test]
+fn a_reboot_waits_for_jobs_that_it_would_lose_and_starts_no_others() {
+    let q = Queue::new("reboot");
+    let key = "a".repeat(32);
+    let (id, running) = q.submit(&["--no-checkpoint", "--", "sh", "-c", GATE]);
+    let (moved, md) = q.submit(&["--no-checkpoint", "--", "touch", "ran"]);
+    let (_, local) = q.submit(&["--no-checkpoint", "--", "touch", "ran"]);
+    fs::write(md.join("delivery"), &key).unwrap();
+    let mut drain = q.drain();
+    wait_for("the first job", || started(&running));
+    let waiting = reboot(&q, &[]);
+    wait_for("the job's log", || {
+        read(&running.join("log")).contains("would not survive the reboot")
+    });
+    // It drains, so a scheduler can take back what has not started.
+    let load = String::from_utf8(q.run(&["load"]).stdout).unwrap();
+    assert!(load.contains("paused=1 draining=1 "), "{load}");
+    assert!(load.contains(" reboot=1"), "{load}");
+    let status = String::from_utf8(q.run(&["status"]).stdout).unwrap();
+    assert!(status.contains("Queue draining (for a reboot)"), "{status}");
+    let poll = q.run(&["queue-poll", &moved, &key]).stdout;
+    assert_eq!(poll, b"withdrawn normal\n");
+    finish(&running);
+    let (code, said) = ended(waiting);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains(&format!("Waiting for {id}")), "{said}");
+    assert_eq!(read(&running.join("result")), "completed");
+    // Nothing starts while the machine shuts down.
+    sleep(Duration::from_secs(1));
+    assert!(!local.join("started").exists());
+    assert!(!q.0.join("paused").exists());
+    // Another boot has another ID, and the worker goes on by itself.
+    let lease = read(&q.0.join("rebooting"));
+    let (_, until) = lease.split_once(' ').unwrap();
+    fs::write(q.0.join("rebooting"), format!("earlier {until}")).unwrap();
+    let status = String::from_utf8(q.run(&["status"]).stdout).unwrap();
+    assert!(!status.contains("draining"), "{status}");
+    wait_for("the other job", || local.join("result").exists());
+    assert!(drain.wait().unwrap().success());
+    assert_eq!(read(&local.join("result")), "completed");
+}
+
+#[test]
+fn resuming_a_worker_calls_its_reboot_off() {
+    let q = Queue::new("reboot-resume");
+    let (_, running) = q.submit(&["--no-checkpoint", "--", "sh", "-c", GATE]);
+    let drain = q.drain();
+    wait_for("the job", || started(&running));
+    let waiting = reboot(&q, &[]);
+    wait_for("the drain", || q.0.join("rebooting").exists());
+    let said = String::from_utf8(q.run(&["resume"]).stdout).unwrap();
+    assert!(said.contains("does not reboot"), "{said}");
+    let (code, said) = ended(waiting);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(!q.0.join("rebooting").exists());
+    let load = String::from_utf8(q.run(&["load"]).stdout).unwrap();
+    assert!(load.contains("paused=0 draining=0"), "{load}");
+    finish(&running);
+    exits(drain);
+    // An error is no decision against the reboot.
+    assert_eq!(ended(reboot(&q, &["--deadline"])).0, Some(255));
+}
+
+#[test]
+fn a_reboot_leaves_pauses_and_drains_that_someone_asked_for() {
+    let q = Queue::new("reboot-paused");
+    let (_, waiting) = q.submit(&["--no-checkpoint", "--", "touch", "ran"]);
+    q.run(&["pause"]);
+    q.run(&["drain"]);
+    // The paused queue has no running job to wait for.
+    assert_eq!(ended(reboot(&q, &[])).0, Some(0));
+    assert!(q.0.join("paused").exists() && q.0.join("draining").exists());
+    // As after the boot, only the reboot's own drain is over.
+    fs::write(q.0.join("rebooting"), "earlier 1\n").unwrap();
+    let status = String::from_utf8(q.run(&["status"]).stdout).unwrap();
+    assert!(
+        status.starts_with("Queue draining\nQueue paused (manual)\n"),
+        "{status}"
+    );
+    assert!(!waiting.join("started").exists());
+}
+
+/// When this boot began, in seconds since the epoch.
+fn booted() -> u64 {
+    read(Path::new("/proc/stat"))
+        .lines()
+        .find_map(|line| line.strip_prefix("btime ")?.parse().ok())
+        .unwrap()
+}
+
+#[test]
+fn a_reboot_before_a_jobs_first_checkpoint_costs_it_a_try() {
+    let q = Queue::new("reboot-first");
+    let (_, last) = q.submit(&["--", "true"]);
+    let (_, again) = q.submit(&["--retries", "1", "--", "true"]);
+    for job in [&last, &again] {
+        // As a shutdown leaves one that it could not save.
+        fs::create_dir_all(job.join("compute/jobs/task")).unwrap();
+        fs::write(job.join("started"), "").unwrap();
+        fs::write(
+            job.join("lost_at_reboot"),
+            format!("earlier {}\n", booted()),
+        )
+        .unwrap();
+    }
+    let mut drain = q.drain();
+    wait_for("the last try", || last.join("result").exists());
+    assert_eq!(
+        read(&last.join("result")),
+        "failed (the worker rebooted for an update before the first checkpoint)"
+    );
+    wait_for("the next try", || again.join("failed-0").exists());
+    assert_eq!(read(&again.join("retries")), "1");
+    let _ = drain.kill();
+    drain.wait().unwrap();
+}
+
+#[test]
+fn a_reboot_waits_for_the_copy_that_belongs_to_a_checkpoint() {
+    let q = Queue::new("reboot-paired");
+    let (id, job) = q.submit(&["--", "true"]);
+    let task = job.join("compute/jobs/task");
+    let image = task.join("generation-1");
+    fs::create_dir_all(&image).unwrap();
+    fs::write(image.join("ckpt_a_1.dmtcp"), "image").unwrap();
+    fs::write(task.join("paired"), "").unwrap();
+    // As its drain does while it runs.
+    fs::write(job.join("cores"), "").unwrap();
+    let lock = fs::File::open(&job).unwrap();
+    lock.lock().unwrap();
+    let mut waiting = reboot(&q, &[]);
+    wait_for("the request", || job.join("checkpoint").exists());
+    assert!(waiting.try_wait().unwrap().is_none());
+    std::os::unix::fs::symlink("generation-1", task.join("current")).unwrap();
+    let (code, said) = ended(waiting);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains(&format!("Waiting for {id}")), "{said}");
+}
+
+#[test]
+fn a_reboot_that_is_no_longer_needed_is_called_off() {
+    use std::os::unix::fs::symlink;
+    let q = Queue::new("reboot-needless");
+    let system = q.0.join("system");
+    fs::create_dir(&system).unwrap();
+    symlink("newer", system.join("kernel")).unwrap();
+    let (_, running) = q.submit(&["--no-checkpoint", "--", "sh", "-c", GATE]);
+    let drain = q.drain();
+    wait_for("the job", || started(&running));
+    let options = ["--system", system.to_str().unwrap()];
+    let waiting = reboot(&q, &options);
+    wait_for("the drain", || q.0.join("rebooting").exists());
+    // As if someone went back to a system without another kernel.
+    fs::remove_file(system.join("kernel")).unwrap();
+    let (code, said) = ended(waiting);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("needs no reboot"), "{said}");
+    assert!(!q.0.join("rebooting").exists());
+    finish(&running);
+    exits(drain);
+}
+
+#[test]
+fn a_reboot_past_its_deadline_says_which_job_it_ends() {
+    let q = Queue::new("reboot-deadline");
+    let (id, running) = q.submit(&["--no-checkpoint", "--", "sh", "-c", GATE]);
+    let mut drain = q.drain();
+    wait_for("the job", || started(&running));
+    let begun = Instant::now();
+    let (code, said) = ended(reboot(&q, &["--deadline", "2"]));
+    assert_eq!(code, Some(0), "{said}");
+    assert!(begun.elapsed() >= Duration::from_secs(2));
+    assert!(said.contains(&format!("{id} is lost")), "{said}");
+    assert!(read(&running.join("log")).contains("at most 2 seconds"));
+    // The machine goes down with the job.
+    drain.kill().unwrap();
+    drain.wait().unwrap();
+    finish(&running);
+    wait_for("the job to end", || {
+        fs::File::open(&running).unwrap().try_lock().is_ok()
+    });
+    let mark = running.join("lost_at_reboot");
+    let earlier = read(&mark);
+    let (_, left) = earlier.split_once(' ').unwrap();
+    // Pretend that this boot followed the reboot at once.
+    let booted = booted();
+    assert!(left.trim().parse::<u64>().unwrap() >= booted);
+    fs::write(&mark, format!("earlier {booted}\n")).unwrap();
+    fs::remove_file(q.0.join("rebooting")).unwrap();
+    exits(q.drain());
+    assert_eq!(
+        read(&running.join("result")),
+        "interrupted (the worker rebooted for an update)"
+    );
+}
+
+#[test]
+fn a_reboot_does_not_wait_for_another_try_that_it_would_lose() {
+    let q = Queue::new("reboot-retry");
+    let script = "echo ran >> count; until test -e finish; do sleep 0.05; done; \
+                  test $(wc -l < count) -ge 2";
+    let options = ["--retries", "1", "--no-checkpoint", "--", "sh", "-c"];
+    let (_, flaky) = q.submit(&[&options[..], &[script]].concat());
+    let drain = q.drain();
+    wait_for("the first try", || flaky.join("work/count").exists());
+    // As while the worker waits for another job.
+    let boot = read(Path::new("/proc/sys/kernel/random/boot_id"));
+    let lease = format!("{} {} waiting\n", boot.trim(), u64::MAX);
+    fs::write(q.0.join("rebooting"), lease).unwrap();
+    finish(&flaky);
+    // It would start at once otherwise.
+    wait_for("the next try", || flaky.join("retries").exists());
+    sleep(Duration::from_secs(1));
+    assert_eq!(read(&flaky.join("work/count")).lines().count(), 1);
+    fs::remove_file(q.0.join("rebooting")).unwrap();
+    exits(drain);
+    assert_eq!(read(&flaky.join("result")), "completed");
+    assert_eq!(read(&flaky.join("work/count")).lines().count(), 2);
+}
+
+#[test]
+fn a_reboot_waits_for_an_upgrade_that_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let q = Queue::new("reboot-upgrade");
+    let bin = q.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let state = q.0.join("state");
+    fs::write(&state, "ActiveState=activating\n").unwrap();
+    let systemctl = bin.join("systemctl");
+    let script = format!("#!/bin/sh\ncat {}\n", state.display());
+    fs::write(&systemctl, script).unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let reboot = || {
+        q.compute(&["queue-reboot", "--after", "upgrade.service"])
+            .args(["--deadline", "3"])
+            .env("COMPUTE_REBOOT_POLL", "0")
+            .env("PATH", &path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut waiting = reboot();
+    sleep(Duration::from_secs(1));
+    assert!(waiting.try_wait().unwrap().is_none());
+    assert!(!q.0.join("rebooting").exists());
+    // One that failed may have left the bootloader with the old system.
+    fs::write(&state, "ExecMainStatus=1\nActiveState=failed\n").unwrap();
+    let (code, said) = ended(waiting);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("upgrade failed"), "{said}");
+    // The next one can also begin after the drain. The deadline goes on.
+    fs::write(&state, "ActiveState=inactive\n").unwrap();
+    let (id, running) = q.submit(&["--no-checkpoint", "--", "sh", "-c", GATE]);
+    let mut drain = q.drain();
+    wait_for("the job", || started(&running));
+    let mut waiting = reboot();
+    wait_for("the drain", || q.0.join("rebooting").exists());
+    fs::write(&state, "ActiveState=activating\n").unwrap();
+    sleep(Duration::from_secs(4));
+    assert!(waiting.try_wait().unwrap().is_none());
+    fs::write(&state, "ActiveState=inactive\n").unwrap();
+    let (code, said) = ended(waiting);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("Waiting for an upgrade"), "{said}");
+    assert_eq!(said.matches(&format!("Waiting for {id}")).count(), 1);
+    assert!(said.contains(&format!("{id} is lost")), "{said}");
+    let mark = running.join("lost_at_reboot");
+    assert!(mark.exists());
+    // Now it goes down, whatever anyone says.
+    let resumed = String::from_utf8(q.run(&["resume"]).stdout).unwrap();
+    assert!(resumed.contains("already reboots"), "{resumed}");
+    assert!(q.0.join("rebooting").exists());
+    // Unless something refuses the reboot.
+    q.run(&["queue-reboot", "--refused"]);
+    assert!(!q.0.join("rebooting").exists() && !mark.exists());
+    // A mark from an earlier boot still explains how a job ends.
+    fs::write(&mark, "earlier 1\n").unwrap();
+    q.run(&["queue-reboot", "--refused"]);
+    assert!(mark.exists());
+    // The drain ends at once when an upgrade fails, whatever still runs.
+    let waiting = reboot();
+    wait_for("the drain", || q.0.join("rebooting").exists());
+    fs::write(&state, "ExecMainStatus=1\nActiveState=failed\n").unwrap();
+    assert_eq!(ended(waiting).0, Some(1));
+    assert!(!q.0.join("rebooting").exists());
+    finish(&running);
+    drain.kill().unwrap();
+    drain.wait().unwrap();
+}
+
+#[test]
+fn a_reboot_waits_for_its_time_of_day() {
+    let q = Queue::new("reboot-window");
+    // An hour that is over, whatever the time.
+    let clock = |ago: &str| {
+        let output = Command::new("date").args(["-d", ago, "+%H:%M"]).output();
+        String::from_utf8(output.unwrap().stdout).unwrap()
+    };
+    let window = format!(
+        "{}-{}",
+        clock("2 hours ago").trim(),
+        clock("1 hour ago").trim()
+    );
+    let mut waiting = reboot(&q, &["--window", &window]);
+    sleep(Duration::from_secs(1));
+    assert!(waiting.try_wait().unwrap().is_none());
+    assert!(!q.0.join("rebooting").exists());
+    waiting.kill().unwrap();
+    waiting.wait().unwrap();
+    assert_eq!(ended(reboot(&q, &["--window", "00:00-24:00"])).0, Some(0));
+}
+
 #[test]
 fn a_command_says_nothing_that_an_older_drain_does_not_know() {
     use std::io::Write;

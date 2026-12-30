@@ -163,6 +163,11 @@ impl Hours {
         Self::parse(&crate::resources::policy("hours")?)
     }
 
+    /// One window, such as `01:00-05:00`.
+    pub fn window(text: &str) -> Option<Self> {
+        Some(Self(vec![Window::parse(text)?]))
+    }
+
     /// Windows separated by semicolons. Hours that make no sense never open,
     /// since running jobs at the wrong time is worse than running none.
     fn parse(text: &str) -> Option<Self> {

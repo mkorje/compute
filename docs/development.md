@@ -75,6 +75,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/energy.rs` | The energy that a job uses |
 | `src/hours.rs` | The hours in which a worker runs jobs |
 | `src/wake.rs`, `src/power.rs` | Waking workers and returning them to sleep |
+| `src/reboot.rs` | Rebooting a worker for an update once its jobs allow it |
 | `extensions/` | Programs for one kind of job, which only use what every job can |
 | `nix/nixos.nix`, `nix/scheduler.nix`, `nix/home-manager.nix` | Modules |
 | `nix/*-test.nix`, `nix/check.nix` | NixOS virtual machine tests and the module check |

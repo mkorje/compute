@@ -189,6 +189,14 @@ All client jobs go through one scheduler.
   stopped worker, so a paused drain waits rather than exiting. Jobs that
   end at once restart the drain often, so its start limit is far above
   systemd's default, which would stop the path unit too.
+- src/reboot.rs drains a worker before it reboots for an update. Its marker
+  is a lease that names the boot and ends by itself, so neither a crash nor
+  the reboot leaves the worker drained, and it stays apart from the user's
+  drain, which would become a manual pause. Meanwhile only jobs that take
+  checkpoints and have run here start again, such as retries. The probe
+  reports it as a drain, with `reboot=1` for schedulers that know it.
+  Resuming removes the marker, which tells the waiting process that the
+  reboot is off.
 - Jobs can plant symlinks in their own directory, so open job files with
   open_job_file, replace them with publish and remove trees with
   btrfs::remove, which works relative to open directories. A running job

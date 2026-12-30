@@ -124,7 +124,13 @@ fn line(kind: &str, fields: &[(&str, String)]) -> String {
 fn worker(root: &Path, uptime: Duration) -> Result<Vec<String>> {
     let (queued, paused, draining) = queue::backlog()?;
     let cause = queue::pause_cause(root);
-    let state = select::label(queued, paused, cause.as_deref(), draining);
+    let state = select::label(
+        queued,
+        paused,
+        cause.as_deref(),
+        draining,
+        crate::reboot::pending(root),
+    );
     let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let memory = |name: &str| {
         let line = meminfo.lines().find_map(|line| line.strip_prefix(name));

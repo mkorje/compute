@@ -27,6 +27,7 @@ mod power;
 mod pressure;
 mod program;
 mod queue;
+mod reboot;
 mod reclaim;
 mod resources;
 mod rollback;
@@ -177,6 +178,24 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
         reclaim::run(&queue::root(), queue::scheduling())?;
         return Ok(ExitCode::SUCCESS);
+    }
+    if first == "queue-reboot" {
+        let args: Vec<String> = args
+            .map(|arg| arg.into_string().map_err(|_| INVALID))
+            .collect::<Result<_, _>>()?;
+        if args == ["--refused"] {
+            reboot::refused()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        // systemd's ExecCondition skips the reboot on 1 but fails on 255.
+        return Ok(match reboot::prepare(&args) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(err) => {
+                eprintln!("compute: {err}");
+                ExitCode::from(255)
+            }
+        });
     }
     if first == "queue-drain" {
         queue::drain()?;

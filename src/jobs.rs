@@ -799,6 +799,13 @@ pub fn checkpoint(dir: &Path) -> (u64, Option<SystemTime>) {
     (bytes, newest)
 }
 
+/// Whether a restore could use the job's last checkpoint. An image without the
+/// copy of the working tree that belongs to it cannot be used.
+pub fn restorable(dir: &Path) -> bool {
+    let task = dir.join("compute/jobs/task");
+    (!task.join("paired").exists() || task.join("current").exists()) && checkpoint(dir).1.is_some()
+}
+
 pub fn inspect(id: &str, json: bool) -> Result<()> {
     let dir = queue::root().join(id);
     if json {

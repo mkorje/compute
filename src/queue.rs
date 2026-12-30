@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::reboot::Phase;
 use crate::{program::Obstacle, storage::Space, supervise};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -1111,27 +1112,83 @@ fn let_go(root: &Path, dir: &Path) -> Result<()> {
 /// The result of a job a draining worker handed back to its scheduler.
 pub const WITHDRAWN: &str = "withdrawn";
 
-/// A draining worker finishes the jobs it has started and starts no others.
+/// The marker of a drain that someone asked for.
+const DRAINING: &str = "draining";
+
+/// Which jobs a worker still starts.
+#[derive(Clone, Copy, PartialEq)]
+enum Starts {
+    All,
+    /// It drains: only those that have run here, such as retries.
+    Begun,
+    /// It waits to reboot: only those that can save themselves meanwhile.
+    Saved,
+    /// It goes down.
+    Nothing,
+}
+
+impl Starts {
+    fn read(root: &Path) -> Self {
+        match crate::reboot::phase(root) {
+            Some(Phase::Waiting) => Self::Saved,
+            Some(Phase::Leaving) => Self::Nothing,
+            None if root.join(DRAINING).exists() => Self::Begun,
+            None => Self::All,
+        }
+    }
+
+    fn allow(self, dir: &Path, job: &Submission) -> bool {
+        match self {
+            Self::All => true,
+            Self::Begun => begun(dir),
+            Self::Saved => job.interval != 0 && begun(dir),
+            Self::Nothing => false,
+        }
+    }
+}
+
+/// A draining worker finishes the jobs it has started and starts no others,
+/// because someone asked it to or because it waits to reboot.
 pub fn draining(root: &Path) -> bool {
-    root.join("draining").exists()
+    Starts::read(root) != Starts::All
+}
+
+/// A running job that a reboot would lose.
+pub struct Exposed {
+    pub id: String,
+    /// It takes checkpoints, but none is complete.
+    pub checkpointed: bool,
+}
+
+/// The running jobs that a reboot would lose, under the pending lock.
+pub fn exposed(root: &Path) -> Result<Vec<Exposed>> {
+    Ok(queued(root)?
+        .into_iter()
+        .filter(|job| job.lock.is_none())
+        .filter(|job| job.job.interval == 0 || !crate::jobs::restorable(&root.join(&job.id)))
+        .map(|job| Exposed {
+            id: job.id,
+            checkpointed: job.job.interval != 0,
+        })
+        .collect())
 }
 
 /// A drain that has no jobs left becomes a manual pause, which lasts until
 /// someone resumes the worker. The caller holds the pending lock. Returns
 /// whether the drain ended.
 fn end_drain(root: &Path) -> Result<bool> {
-    if !draining(root) || !ids(&root.join("pending"))?.is_empty() {
+    if !root.join(DRAINING).exists() || !ids(&root.join("pending"))?.is_empty() {
         return Ok(false);
     }
     publish(root, "paused", b"")?;
-    fs::remove_file(root.join("draining"))?;
+    fs::remove_file(root.join(DRAINING))?;
     File::open(root)?.sync_all()?;
     Ok(true)
 }
 
 /// End a drain that has no jobs left, under the pending lock.
 fn settle_drain(root: &Path) -> Result<bool> {
-    if !draining(root) {
+    if !root.join(DRAINING).exists() {
         return Ok(false);
     }
     let pending = File::open(root.join("pending"))?;
@@ -1391,8 +1448,9 @@ impl Still {
     }
 }
 
-// Record queue actions alongside the job's own output.
-fn note(dir: &Path, message: &str) {
+/// Add MESSAGE from compute to the log of the job in DIR, beside the job's own
+/// output.
+pub fn note(dir: &Path, message: &str) {
     if let Ok(mut log) = open_job_file(
         &dir.join("log"),
         OpenOptions::new().create(true).append(true),
@@ -1826,17 +1884,27 @@ fn prepare(
     let mut command = if interval == 0 {
         if dir.join("started").exists() {
             // The submitter wanted checkpoints, and counts on the retries.
-            let result = if engine_reason(dir).is_some() && meta.retries > 0 {
-                "failed (interrupted without a checkpoint)"
+            let retried = engine_reason(dir).is_some() && meta.retries > 0;
+            let why = if crate::reboot::lost(dir) {
+                "the worker rebooted for an update"
+            } else if retried {
+                "interrupted without a checkpoint"
             } else {
-                "interrupted (checkpointing disabled)"
+                "checkpointing disabled"
             };
-            return Ok(Err(Outcome::Finished(result.into())));
+            let result = if retried { "failed" } else { "interrupted" };
+            return Ok(Err(Outcome::Finished(format!("{result} ({why})"))));
         }
         let mut cmd = Command::new("nice");
         cmd.args(["-n", "19"]).args(args);
         cmd
     } else {
+        // Only a new try can start over, so spend a retry if there is one.
+        if state.exists() && !crate::jobs::restorable(dir) && crate::reboot::lost(dir) {
+            return Ok(Err(Outcome::Finished(
+                "failed (the worker rebooted for an update before the first checkpoint)".into(),
+            )));
+        }
         let mut cmd = Command::new(env::current_exe()?);
         cmd.env("XDG_STATE_HOME", dir);
         if state.exists() {
@@ -3042,12 +3110,12 @@ impl Survey {
     /// such as one whose checkpoint is put to the test. Those that wait to run
     /// alone wait for it too, or it would lose its place to them.
     fn returning(&self, root: &Path) -> bool {
-        let draining = draining(root);
+        let starts = Starts::read(root);
         self.idle.iter().any(|j| {
             let dir = root.join(&j.id);
             !j.outgrown
                 && begun(&dir)
-                && ready(&dir, &j.job, None, draining)
+                && ready(&dir, &j.job, None, starts)
                 && self.capacity.admits(&j.job.request, j.starts)
         })
     }
@@ -3152,12 +3220,12 @@ fn survey(root: &Path) -> Result<Survey> {
 }
 
 // Whether a drain for SLOT, or any drain without one, would start the job.
-fn ready(dir: &Path, job: &Submission, slot: Option<&str>, draining: bool) -> bool {
+fn ready(dir: &Path, job: &Submission, slot: Option<&str>, starts: Starts) -> bool {
     slot.is_none_or(|s| (s == "gpu") == job.request.gpu)
         && ["result", "cancel", "paused", "unstartable"]
             .iter()
             .all(|name| !dir.join(name).exists())
-        && (!draining || begun(dir))
+        && starts.allow(dir, job)
         && !deferred(dir)
 }
 
@@ -3175,8 +3243,8 @@ pub fn capacity(root: &Path) -> Result<Capacity> {
     if waiting {
         (capacity.cpus, capacity.memory, capacity.slowed) = (0, 0, 0);
     }
-    let draining = draining(root);
-    idle.retain(|j| ready(&root.join(&j.id), &j.job, None, draining));
+    let starts = Starts::read(root);
+    idle.retain(|j| ready(&root.join(&j.id), &j.job, None, starts));
     idle.sort_by_cached_key(|j| (!j.outgrown, rank(&root.join(&j.id))));
     for job in idle {
         // Nothing starts ahead of a job that waits to run alone.
@@ -3194,7 +3262,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     let guard = File::open(root.join("pending"))?;
     guard.lock()?;
     let survey = survey(root)?;
-    let draining = draining(root);
+    let allowed = Starts::read(root);
     let returning = survey.returning(root);
     let Survey {
         capacity,
@@ -3205,7 +3273,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     // Smaller jobs could otherwise keep one that waits to run alone waiting.
     let alone = idle
         .iter()
-        .any(|j| j.outgrown && ready(&root.join(&j.id), &j.job, None, draining));
+        .any(|j| j.outgrown && ready(&root.join(&j.id), &j.job, None, allowed));
     let mut waiting = Vec::new();
     for Idle {
         id,
@@ -3226,7 +3294,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
             {
                 return Err(err);
             }
-        } else if ready(&dir, &job, slot, draining)
+        } else if ready(&dir, &job, slot, allowed)
             && if suspended || (alone && returning) {
                 !outgrown && begun(&dir)
             } else {
@@ -3346,6 +3414,7 @@ fn settle(root: &Path, id: &str, result: &str) -> Result<()> {
                 "checkpoint",
                 PREFLIGHT,
                 PROGRESS,
+                crate::reboot::LOST,
             ] {
                 let _ = fs::remove_file(dir.join(name));
             }
@@ -3426,7 +3495,12 @@ pub fn pause(mode: Option<&str>) -> Result<()> {
             println!("Queue paused. A running checkpointed job stops after a new checkpoint.");
         }
     } else {
-        for marker in ["paused", "draining"] {
+        match crate::reboot::call_off(&root)? {
+            Some(Phase::Waiting) => println!("The worker does not reboot for its update now."),
+            Some(Phase::Leaving) => println!("The worker already reboots for its update."),
+            None => {}
+        }
+        for marker in ["paused", DRAINING] {
             match fs::remove_file(root.join(marker)) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 other => other?,
@@ -3449,7 +3523,7 @@ pub fn drain_worker() -> Result<()> {
     }
     let pending = File::open(root.join("pending"))?;
     pending.lock()?;
-    publish(&root, "draining", b"")?;
+    publish(&root, DRAINING, b"")?;
     if end_drain(&root)? {
         println!("Queue paused, since it had no jobs to drain.");
     } else {
@@ -3465,7 +3539,14 @@ pub fn status(name: Option<&str>) -> Result<()> {
     settle_drain(&root)?;
     let paused = paused(&root);
     if draining(&root) && name.is_none() {
-        println!("Queue draining");
+        println!(
+            "Queue draining{}",
+            if crate::reboot::pending(&root) {
+                " (for a reboot)"
+            } else {
+                ""
+            }
+        );
     }
     if paused && name.is_none() {
         let cause = pause_cause(&root).map_or_else(String::new, |cause| {

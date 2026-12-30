@@ -267,7 +267,8 @@ fn read_woken(root: &Path) -> Option<(u64, u64)> {
     Some((first.parse().ok()?, last.parse().ok()?))
 }
 
-fn booted() -> Option<u64> {
+/// When this boot began, in seconds since the epoch.
+pub fn booted() -> Option<u64> {
     fs::read_to_string("/proc/stat")
         .ok()?
         .lines()
