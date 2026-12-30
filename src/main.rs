@@ -232,11 +232,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         Some("queue-deliver" | "queue-poll" | "queue-withdraw" | "queue-ack")
     ) {
         let (id, key) = (word(&mut args)?, word(&mut args)?);
-        let extra = args
-            .next()
-            .map(|extra| extra.into_string().map_err(|_| INVALID))
-            .transpose()?;
-        scheduler::worker(first.to_str().unwrap(), &id, &key, extra.as_deref())?;
+        let extra = args.map(|arg| arg.into_string().map_err(|_| INVALID));
+        let extra: Vec<String> = extra.collect::<Result<_, _>>()?;
+        scheduler::worker(first.to_str().unwrap(), &id, &key, &extra)?;
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-reuse" || first == "queue-keep" {

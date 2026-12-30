@@ -32,12 +32,19 @@ const LONGEST: usize = 240;
 /// Asks a worker to add a job's fault to its answer about the job. A worker
 /// from before faults ignores it, and a scheduler from before does not ask.
 pub const ASK: &str = "faults";
+/// Asks it to say so if the job has saved no checkpoint since. A worker that
+/// knows only of faults ignores this too.
+pub const ASK_FAILING: &str = "failing";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fault {
     /// When its run began, which tells one run from the next.
     pub since: u64,
     pub why: String,
+    /// If the worker says that no checkpoint has worked since: for how many
+    /// milliseconds they had failed when the last one did. That grows with
+    /// each further fault.
+    pub failing: Option<u64>,
 }
 
 /// WHY on one line and not too long. Part of it can come from the job.
@@ -157,10 +164,24 @@ fn collect_from(runtime: &Path, dir: &Path) {
     }
 }
 
-/// The line that tells a scheduler of the last fault of the job in DIR.
-pub fn report(dir: &Path) -> Option<String> {
-    let record = Record::read(dir)?;
-    Some(format!("fault {} {}", record.since, record.why))
+/// The line that tells a scheduler of the last fault of the job in DIR, if
+/// it ASKED for that.
+pub fn report(dir: &Path, asked: &[String]) -> Option<String> {
+    let asked = |what: &str| asked.iter().any(|word| word == what);
+    if !asked(ASK) {
+        return None;
+    }
+    let Record {
+        since,
+        failing,
+        last,
+        why,
+    } = Record::read(dir)?;
+    if asked(ASK_FAILING) && !saved_since(dir, last) {
+        let lasted = last.saturating_sub(failing);
+        return Some(format!("failing {since} {lasted} {why}"));
+    }
+    Some(format!("fault {since} {why}"))
 }
 
 /// Part a worker's REPLY from the fault on its last line, if there is one.
@@ -169,10 +190,20 @@ pub fn split(reply: &[u8]) -> (&[u8], Option<Fault>) {
     let start = line.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
     let fault = || {
         let line = std::str::from_utf8(&line[start..]).ok()?;
-        let (since, why) = line.strip_prefix("fault ")?.split_once(' ')?;
+        let (word, line) = line.split_once(' ')?;
+        let (since, why) = line.split_once(' ')?;
+        let (failing, why) = match word {
+            "fault" => (None, why),
+            "failing" => {
+                let (lasted, why) = why.split_once(' ')?;
+                (Some(lasted.parse().ok()?), why)
+            }
+            _ => return None,
+        };
         Some(Fault {
             since: since.parse().ok()?,
             why: brief(why),
+            failing,
         })
     };
     match fault() {
@@ -221,15 +252,25 @@ mod tests {
     #[test]
     fn faults_form_a_run_until_checkpoints_have_worked_for_a_while() {
         let job = Job(scratch("faults"));
-        assert_eq!(report(&job.0), None);
+        let report = |asked: &[&str]| {
+            let asked: Vec<_> = asked.iter().map(|word| (*word).to_owned()).collect();
+            report(&job.0, &asked)
+        };
+        assert_eq!(report(&[ASK]), None);
         assert_eq!(job.fails(1.), 1.);
-        assert_eq!(report(&job.0).unwrap(), "fault 3600000 disk full");
+        // Older schedulers know neither word, or only the first.
+        assert_eq!(report(&[]), None);
+        assert_eq!(report(&[ASK]).unwrap(), "fault 3600000 disk full");
+        let failing = || report(&[ASK, ASK_FAILING]).unwrap();
+        assert_eq!(failing(), "failing 3600000 0 disk full");
         // However long they go on, without a checkpoint they are one run.
         assert_eq!(job.fails(2.), 1.);
+        assert_eq!(failing(), "failing 3600000 3600000 disk full");
         assert_eq!(job.fails(50.), 1.);
         // Nor does it end if they fail every other time.
         for hour in [51., 53., 55., 57.] {
             job.works(hour);
+            assert_eq!(failing(), "fault 3600000 disk full");
             assert_eq!(job.fails(hour + 1.), 1.);
         }
         for hour in 59..64 {
@@ -260,7 +301,7 @@ mod tests {
         let runtime = scratch("faults-runtime");
         let dir = scratch("faults-collected");
         collect_from(&runtime, &dir);
-        assert_eq!(report(&dir), None);
+        assert!(Record::read(&dir).is_none());
         let why = format!("cannot\nsave \x1b[2J{}no room", "x".repeat(3000));
         fs::write(runtime.join(FAULT), why).unwrap();
         collect_from(&runtime, &dir);
@@ -274,7 +315,7 @@ mod tests {
         fs::write(dir.join("secret"), "secret").unwrap();
         std::os::unix::fs::symlink(dir.join("secret"), runtime.join(FAULT)).unwrap();
         collect_from(&runtime, &dir);
-        assert_eq!(report(&dir), None);
+        assert!(Record::read(&dir).is_none());
         assert!(runtime.join(FAULT).symlink_metadata().is_err());
         fs::remove_dir_all(runtime).unwrap();
         fs::remove_dir_all(dir).unwrap();
@@ -285,14 +326,23 @@ mod tests {
         let reply = b"pending running: 3 of 9\nfault 12 no space left\n";
         let (rest, fault) = split(reply);
         assert_eq!(rest, b"pending running: 3 of 9\n");
-        let why = "no space left".to_owned();
-        assert_eq!(fault, Some(Fault { since: 12, why }));
+        let mut expected = Fault {
+            since: 12,
+            why: "no space left".to_owned(),
+            failing: None,
+        };
+        assert_eq!(fault.as_ref(), Some(&expected));
+        let (rest, fault) = split(b"pending paused\nfailing 12 34 no space left\n");
+        assert_eq!(rest, b"pending paused\n");
+        expected.failing = Some(34);
+        assert_eq!(fault, Some(expected));
         // As from a worker that knows of no faults, or a job that has none.
         for reply in [
             &b"done\n"[..],
             b"absent\n",
             b"pending running: fault 12 x\n",
             b"pending queued\nfault x y\n",
+            b"pending queued\nfailing 12 y\n",
             b"",
         ] {
             assert_eq!(split(reply), (reply, None));

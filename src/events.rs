@@ -819,6 +819,14 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn fault(since: u64, why: &str) -> Fault {
+        Fault {
+            since,
+            why: why.to_owned(),
+            failing: None,
+        }
+    }
+
     #[test]
     fn a_run_of_checkpoint_errors_is_announced_once() {
         let root = scratch("faulted");
@@ -831,8 +839,7 @@ mod tests {
             fs::write(dir.join("assigned"), "server key").unwrap();
         }
         let error = |n, since, why: &str| {
-            let why = why.to_owned();
-            checkpoint_error(&root, &id(n), &Fault { since, why }).unwrap();
+            checkpoint_error(&root, &id(n), &fault(since, why)).unwrap();
         };
         error(1, 5, "no space");
         // A run goes on, whatever fails next.
@@ -862,8 +869,7 @@ mod tests {
         for n in 1..=3 {
             job(&root, n, "", &["--notify", "--name", "sweep"], 3);
         }
-        let why = "no space".to_owned();
-        let fault = Fault { since: 5, why };
+        let fault = fault(5, "no space");
         for n in [2, 1, 3] {
             checkpoint_error(&root, &id(n), &fault).unwrap();
         }

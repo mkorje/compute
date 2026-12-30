@@ -258,9 +258,10 @@ pub fn token(s: &str) -> Result<()> {
 }
 
 // The worker keeps an uncollected result safe from retention until acknowledged.
-// EXTRA is the scheduler's name for this worker with a delivery, or what else
-// to report with a poll. Workers have always ignored one that they do not know.
-pub fn worker(action: &str, id: &str, key: &str, extra: Option<&str>) -> Result<()> {
+// EXTRA holds the scheduler's name for this worker with a delivery, or what
+// else to report with a poll. Workers have always ignored what they do not
+// know there.
+pub fn worker(action: &str, id: &str, key: &str, extra: &[String]) -> Result<()> {
     if !queue::is_id(id) {
         return Err("invalid job id".into());
     }
@@ -270,7 +271,7 @@ pub fn worker(action: &str, id: &str, key: &str, extra: Option<&str>) -> Result<
         let data = queue::payload()?;
         queue::store(&data, Some(key), None, Some(id))?;
         // The scheduler's name for this worker, for the job's record.
-        if let Some(host) = extra
+        if let Some(host) = extra.first()
             && crate::validate_name(host).is_ok()
         {
             publish(&dir, "host", host.as_bytes())?;
@@ -305,9 +306,7 @@ pub fn worker(action: &str, id: &str, key: &str, extra: Option<&str>) -> Result<
     } else if queue::root().join("pending").join(id).exists() {
         let job = queue::decode(&fs::read(dir.join("command"))?)?;
         println!("pending {}", crate::jobs::state(&dir, job.request.gpu));
-        if extra == Some(faults::ASK)
-            && let Some(fault) = faults::report(&dir)
-        {
+        if let Some(fault) = faults::report(&dir, extra) {
             println!("{fault}");
         }
     } else {
