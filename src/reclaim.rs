@@ -1,4 +1,5 @@
 //! Remove only abandoned uploads and copies already superseded by a durable result.
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -47,6 +48,29 @@ fn retire_input(root: &Path, name: &str) -> io::Result<()> {
     crate::btrfs::remove(&retired)
 }
 
+// The origins of the inputs that this worker keeps for its jobs whose
+// scheduler has dropped its own copy, each with whether one of those jobs has
+// yet to end and be collected. A day after that, a job no longer keeps them:
+// one that removed or rewrote its inputs leaves their space to this copy.
+fn needed(root: &Path, now: i64) -> io::Result<HashMap<String, bool>> {
+    let mut needed = HashMap::new();
+    for id in crate::queue::ids(root)? {
+        let dir = root.join(id);
+        let origin = crate::jobs::read(&dir, crate::scheduler::KEEPS);
+        let collected = dir.join("collected").symlink_metadata().ok();
+        let age = collected.as_ref().map(|m| now.saturating_sub(m.mtime()));
+        if !origin.is_empty() && age.is_none_or(|age| age <= 86400) {
+            *needed.entry(origin).or_default() |= collected.is_none();
+        }
+    }
+    Ok(needed)
+}
+
+fn is_needed(name: &str, needed: &HashMap<String, bool>) -> bool {
+    name.strip_prefix(".input-")
+        .is_some_and(|origin| needed.contains_key(origin))
+}
+
 pub fn upload_lock(root: &Path) -> io::Result<File> {
     crate::queue::open_job_file(
         &root.join(".uploads.lock"),
@@ -62,13 +86,22 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
     // Receivers hold this shared throughout rsync. The pending lock
     // serializes the subsequent upload rename into a job directory.
     let uploads = upload_lock(root)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    // Whether there was nothing else to remove. Btrfs tells only later how much
+    // space a removal freed.
+    let mut spent = false;
     if uploads.try_lock().is_ok() {
+        spent = true;
         let pending = File::open(root.join("pending"))?;
         pending.lock()?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let needed = if scheduler {
+            HashMap::new()
+        } else {
+            needed(root, now)?
+        };
         // Retiring kept inputs renames them, so list the queue first.
         let entries = fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()?;
         for entry in entries {
@@ -81,11 +114,14 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
                 crate::btrfs::remove(&entry.path())?;
             } else if !scheduler && stale_snapshot(&name, changed, now) {
                 crate::transfer::discard(&entry.path())?;
-            } else if !scheduler && stale_input(&name, changed, now) {
+            } else if !scheduler && stale_input(&name, changed, now) && !is_needed(&name, &needed) {
                 retire_input(root, &name)?;
             } else if !scheduler && stale_offer(&name, changed, now) {
                 crate::btrfs::remove(&entry.path())?;
+            } else {
+                continue;
             }
+            spent = false;
         }
         // Kept inputs and offers only save transfers, so they go first.
         if !scheduler && crate::storage::available(root)? == 0 {
@@ -94,15 +130,18 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
                 if !entry.file_type()?.is_dir() {
                     continue;
                 }
-                if stale_input(&name, 0, i64::MAX) {
+                if stale_input(&name, 0, i64::MAX) && !is_needed(&name, &needed) {
                     retire_input(root, &name)?;
                 } else if stale_offer(&name, 0, i64::MAX) {
                     crate::btrfs::remove(&entry.path())?;
+                } else {
+                    continue;
                 }
+                spent = false;
             }
         }
     }
-    drop(uploads);
+    uploads.unlock()?;
     if crate::storage::available(root)? > 0 {
         return Ok(());
     }
@@ -132,10 +171,31 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
             let path = dir.join(name);
             if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                 crate::btrfs::remove(&path)?;
+                spent = false;
             }
         }
         if crate::storage::available(root)? > 0 {
-            break;
+            return Ok(());
+        }
+    }
+    // Nobody else has these inputs, so give what went before them until the
+    // next run to help, and take no more than it needs. A job that has yet to
+    // end most likely still shares them.
+    if !scheduler && spent && uploads.try_lock().is_ok() {
+        let mut kept = Vec::new();
+        for (origin, in_use) in needed(root, now)? {
+            let name = format!(".input-{origin}");
+            if let Ok(meta) = root.join(&name).symlink_metadata() {
+                kept.push((in_use, meta.ctime(), name));
+            }
+        }
+        kept.sort();
+        for (_, _, name) in kept {
+            retire_input(root, &name)?;
+            crate::transfer::sync(root)?;
+            if crate::storage::available(root)? > 0 {
+                break;
+            }
         }
     }
     Ok(())
@@ -153,6 +213,27 @@ mod tests {
         assert!(stale_input(&format!(".input-{name}.removed"), 0, 3601));
         assert!(!stale_input(&format!(".input-{name}"), 1, 3601));
         assert!(!stale_input(".input-other", 0, 3601));
+    }
+
+    #[test]
+    fn inputs_that_the_scheduler_dropped_stay_for_a_day() {
+        let root = std::env::temp_dir().join(format!("compute-needed-{}", std::process::id()));
+        let (id, other) = ("q-01797914845536547937", "q-01797914845536547938");
+        for id in [id, other] {
+            fs::create_dir_all(root.join(id)).unwrap();
+        }
+        let job = root.join(other);
+        crate::queue::publish(&job, crate::scheduler::KEEPS, id.as_bytes()).unwrap();
+        let running = needed(&root, i64::MAX).unwrap();
+        crate::queue::publish(&job, "collected", b"").unwrap();
+        let end = job.join("collected").metadata().unwrap().mtime();
+        let collected = needed(&root, end + 86400).unwrap();
+        let later = needed(&root, end + 86401).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(running[id] && !collected[id] && later.is_empty());
+        assert!(is_needed(&format!(".input-{id}"), &running));
+        assert!(!is_needed(&format!(".input-{other}"), &running));
+        assert!(!is_needed(&format!(".input-{id}.removed"), &running));
     }
 
     #[test]

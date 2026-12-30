@@ -334,7 +334,7 @@ fn submit(action: &str, args: &[OsString], remote: Option<OsString>) -> Result<(
         let id = if queue::scheduling() {
             let mut origin = None;
             if let Some(source) = &fork {
-                upload = Some(crate::scheduler::fork_input(source)?);
+                upload = Some(crate::scheduler::fork_input(source, target)?);
                 origin = Some(crate::scheduler::origin(&queue::root().join(source)));
             }
             crate::scheduler::hold(

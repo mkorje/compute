@@ -329,7 +329,9 @@ working tree stays for compute fetch.",
         usage: "compute retry ID",
         details: "\
 Submit the job's original command again, from its original inputs and with
-its original placement constraint, and print the new ID.",
+its original placement constraint, and print the new ID. The inputs of a job
+submitted with --release-input come back from the worker that it ran on, if
+that still has them.",
     },
     Page {
         name: "priority",

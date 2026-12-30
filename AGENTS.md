@@ -86,8 +86,12 @@ All client jobs go through one scheduler.
   deliveries, lost withdrawal answers and central result collection.
 - `clean ID` waits for the worker to acknowledge collection, then asks it
   to remove its copy. With --release-input the scheduler drops its input
-  copy once the worker reports the job running, so retry needs a new
-  submission.
+  copy once the worker reports the job running. A retry or fork copies them
+  back from the worker's kept inputs, into a fresh upload that is placed like
+  any other. The delivery names their origin, so that a worker with native
+  workspaces keeps them until a day after collection. Under pressure they go
+  last, and only once nothing else is left to remove. The gate holds the
+  upload lock while it sends them, which keeps reclaim away.
 - Array elements, forks and retries record the job whose original inputs
   they copy. A worker keeps the first copy it receives of an origin's
   inputs, and the scheduler asks it to stage that before sending them

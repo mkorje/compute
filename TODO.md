@@ -302,7 +302,7 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [x] Drop the scheduler's copy of a job's input once the worker reports
   that it started. A handback needs the copy until then. This is opt-in
   with `--release-input`, since manual retry and forks (storage steps 6
-  and 8) use the copy.
+  and 8) otherwise need the worker that ran the job.
 - [x] Avoid the second transfer when a job runs on the submitting host.
   Only the scheduler reaches workers, so its input crossed the network
   twice. The client now offers its input to the local worker as well, and
@@ -321,9 +321,15 @@ on the original worker for reconciliation. The SSH VM tests both paths.
 - [x] Leave the inputs that the client already has out of a fetch too.
   `compute fetch --input DIR` names them, since compute does not record
   where a submission came from. The SSH VM counts the bytes received.
-- [ ] Retry from a pristine snapshot on the worker, which could let the
-  scheduler drop its copy of the inputs by default. Results would then
-  need another way to leave out unchanged inputs.
+- [x] Retry from the worker's pristine copy of the inputs when the scheduler
+  has dropped its own. A worker with native workspaces keeps that copy, which
+  shares its blocks with the job's files, until a day after collection. The
+  SSH VM retries and forks a job submitted with `--release-input`.
+- [ ] Decide whether the scheduler should drop its copy of the inputs by
+  default. A retry would then need the worker that ran the job, awake and
+  not short of space, and results would need another way to leave out
+  unchanged inputs. The scheduler would save the space of one copy for each
+  job until it is cleaned.
 - [x] Fetch a result from the local worker when the job ran on the
   fetching host. The worker passes the client its files, and the scheduler
   sends only what differs from its own copy. The SSH VM counts the bytes the

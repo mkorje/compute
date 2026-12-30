@@ -223,9 +223,13 @@ pub fn reuse(origin: &str, key: &str) -> Result<()> {
         }
         return Err(err.into());
     }
-    // Keep them for another hour.
-    queue::publish(&cache, "used", queue::timestamp().as_bytes())?;
+    renew(origin)?;
     Ok(())
+}
+
+/// Keep the inputs that this worker keeps for ORIGIN for another hour.
+pub fn renew(origin: &str) -> io::Result<()> {
+    queue::publish(&cached(origin), "used", queue::timestamp().as_bytes())
 }
 
 /// Keep a copy of upload KEY, the original inputs of ORIGIN, for later jobs
@@ -316,12 +320,11 @@ pub fn discard(target: &Path) -> io::Result<()> {
     crate::btrfs::remove(target)
 }
 
-/// Copy PART, a tree of the job in DIR, from worker HOST into DEST, below
-/// DIR. Files that the job left as they were are linked from the scheduler's
-/// own copy of its inputs instead of crossing the network again. Client
-/// sessions pull outside the dispatch service, so name the scheduler's SSH
-/// settings.
-/// CLAIM learns how much has arrived.
+/// Copy PART, a tree of the job in DIR, from worker HOST into DEST, on the same
+/// filesystem. Files that the job left as they were are linked from the
+/// scheduler's own copy of its inputs instead of crossing the network again.
+/// Client sessions pull outside the dispatch service, so name the scheduler's
+/// SSH settings. CLAIM learns how much has arrived.
 pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path, claim: Option<&Claim>) -> Result<()> {
     let source = location(queue::DEFAULT_ROOT, Some(host.as_ref()), part)?;
     if !dest.exists() {

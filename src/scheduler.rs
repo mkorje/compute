@@ -60,6 +60,9 @@ const RELEASED: &str = "input_released";
 /// elements and retries share their source's origin, so a worker that
 /// already holds those inputs needs no second copy.
 pub const ORIGIN: &str = "origin";
+/// On a worker, the origin of a job whose scheduler drops its inputs. The
+/// worker keeps them until a day after the job was collected.
+pub const KEEPS: &str = "keeps_inputs";
 /// The key of the copy of a job's inputs that the submitting host's own
 /// worker took. Only that worker knows it.
 pub const OFFER: &str = "offer";
@@ -95,9 +98,7 @@ pub fn clone_input(dir: &Path) -> Result<String> {
     let mut source = dir.join("submitted");
     if !source.try_exists()? {
         if dir.join(RELEASED).exists() {
-            return Err(
-                "the scheduler released its inputs (--release-input), so resubmit it".into(),
-            );
+            return recover_input(dir);
         }
         if dir.join("assigned").exists() && dir.join("result").exists() {
             return Err("missing original inputs".into());
@@ -125,9 +126,43 @@ pub fn clone_input(dir: &Path) -> Result<String> {
     Ok(token)
 }
 
-/// Clone the original inputs of job SOURCE for a new job, without another
-/// upload.
-pub fn fork_input(source: &str) -> Result<String> {
+// The scheduler has dropped the original inputs of the job in DIR, so copy
+// them back from the worker that it went to.
+fn recover_input(dir: &Path) -> Result<String> {
+    let released = "the scheduler released its inputs (--release-input)";
+    let assigned = read(dir, "assigned");
+    let Some((host, _)) = assigned.split_once(' ') else {
+        return Err(format!("{released}, so resubmit it").into());
+    };
+    let root = queue::root();
+    let lock = crate::reclaim::upload_lock(&root)?;
+    lock.lock_shared()?;
+    let token = transfer::upload_token()?;
+    let bytes = read(dir, "input_bytes").parse().unwrap_or(0);
+    let claim = crate::storage::admit(&root, &token, bytes)?;
+    let source = format!(".input-{}/tree/", origin(dir));
+    let dest = root.join(format!(".upload-{token}"));
+    eprintln!("compute: copying the inputs back from {host}");
+    if let Err(err) = transfer::pull(host, &source, &dest, dir, claim.as_ref()) {
+        discard_upload(&token);
+        return Err(format!(
+            "{released}, and {host} did not send them back ({err}). Try again once it is reachable, or resubmit the job if it has no copy left"
+        )
+        .into());
+    }
+    // Whoever gave up on a long copy may ask again, so start nothing.
+    if crate::jobs::reader_gone() {
+        discard_upload(&token);
+        return Err("interrupted".into());
+    }
+    Ok(token)
+}
+
+/// Clone the original inputs of job SOURCE for a new job on TARGET, without
+/// another upload.
+pub fn fork_input(source: &str, target: &str) -> Result<String> {
+    // They may cross the network, so find a wrong target first.
+    eligible(target)?;
     let dir = queue::root().join(source);
     if !queue::is_id(source) || !dir.join("command").is_file() {
         return Err("unknown job to take inputs from".into());
@@ -178,9 +213,13 @@ pub fn discard_upload(key: &str) {
 
 // With --release-input, drop the scheduler's copy of the inputs once the
 // worker reports that the job started, since it can no longer be handed
-// back. Retry then needs a new submission.
+// back. Retry then takes the worker's copy.
 fn release_input(dir: &Path) -> Result<()> {
     if !dir.join(RELEASE).exists() || dir.join(RELEASED).exists() {
+        return Ok(());
+    }
+    // Workers keep no copy of empty files, which take no space here either.
+    if read(dir, "input_bytes") == "0" {
         return Ok(());
     }
     let work = dir.join("work");
@@ -259,9 +298,9 @@ pub fn token(s: &str) -> Result<()> {
 }
 
 // The worker keeps an uncollected result safe from retention until acknowledged.
-// EXTRA holds the scheduler's name for this worker with a delivery, or what
-// else to report with a poll. Workers have always ignored what they do not
-// know there.
+// EXTRA holds the scheduler's name for this worker with a delivery and the
+// origin of inputs to keep, or what else to report with a poll. Workers have
+// always ignored what they do not know there.
 pub fn worker(action: &str, id: &str, key: &str, extra: &[String]) -> Result<()> {
     if !queue::is_id(id) {
         return Err("invalid job id".into());
@@ -270,7 +309,10 @@ pub fn worker(action: &str, id: &str, key: &str, extra: &[String]) -> Result<()>
     let dir = queue::root().join(id);
     if action == "queue-deliver" {
         let data = queue::payload()?;
-        queue::store(&data, Some(key), None, Some(id))?;
+        let keeps = extra.get(1).map(String::as_str);
+        let keeps = keeps.filter(|origin| queue::is_id(origin));
+        let delivery = queue::Delivery { id, keeps };
+        queue::store(&data, Some(key), None, Some(delivery))?;
         // The scheduler's name for this worker, for the job's record.
         if let Some(host) = extra.first()
             && crate::validate_name(host).is_ok()
@@ -731,10 +773,12 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
         crate::nix::copy(&host, Path::new(path), true)?;
     }
     let key = stage_inputs(dir, id, &host)?;
-    let mut child = ssh(&host)
-        .args(["queue-deliver", id, &key, &host])
-        .stdin(Stdio::piped())
-        .spawn()?;
+    let mut deliver = ssh(&host);
+    deliver.args(["queue-deliver", id, &key, &host]);
+    if dir.join(RELEASE).exists() {
+        deliver.arg(origin(dir));
+    }
+    let mut child = deliver.stdin(Stdio::piped()).spawn()?;
     // Pin before any bytes of the command can reach the worker.
     publish(dir, "assigned", format!("{host} {key}").as_bytes())?;
     for name in [WAITING, HELD_SINCE] {

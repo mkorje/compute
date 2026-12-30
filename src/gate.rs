@@ -62,11 +62,13 @@ fn rsync_target<'a>(args: &[&'a str], root: &str) -> Option<(bool, &'a str)> {
     }
     let relative = path.strip_prefix(root)?.strip_prefix('/')?;
     let valid = if sender {
-        // A job, its working tree or snapshot, or a worker's snapshot copy.
+        // A job, its working tree or snapshot, or a worker's copy of either a
+        // snapshot or a job's original inputs.
         let id = relative.strip_suffix('/').unwrap_or_default();
         let id = (id.strip_suffix("/work"))
             .or_else(|| id.strip_suffix("/snapshot"))
             .or_else(|| id.strip_prefix(".snapshot-"))
+            .or_else(|| id.strip_prefix(".input-")?.strip_suffix("/tree"))
             .unwrap_or(id);
         queue::is_id(id)
     } else {
@@ -96,6 +98,12 @@ fn on_disk(root: &Path, sender: bool, relative: &str) -> bool {
 fn rsync_allowed(args: &[&str], root: &str) -> bool {
     rsync_target(args, root)
         .is_some_and(|(sender, relative)| on_disk(Path::new(root), sender, relative))
+}
+
+// The origin of the kept inputs that rsync sends, if it sends any.
+fn kept_input<'a>(args: &[&'a str], root: &str) -> Option<&'a str> {
+    let (_, relative) = rsync_target(args, root)?;
+    relative.strip_prefix(".input-")?.strip_suffix("/tree/")
 }
 
 /// Run the command a scheduler (ROLE worker) or client (ROLE scheduler)
@@ -146,7 +154,15 @@ pub fn serve(role: &str) -> Result<()> {
             command.arg(verb).args(rest);
             command
         }
-        ["rsync", "--server", rest @ ..] if rsync_allowed(rest, root) => {
+        ["rsync", "--server", rest @ ..] if rsync_target(rest, root).is_some() => {
+            if !rsync_allowed(rest, root) {
+                let why = if rest.first() == Some(&"--sender") {
+                    "no such directory"
+                } else {
+                    "the upload already exists"
+                };
+                return Err(format!("{why}: {requested}").into());
+            }
             let mut command = Command::new("rsync");
             command.arg("--server").args(rest);
             if rest.first() != Some(&"--sender") {
@@ -162,6 +178,17 @@ pub fn serve(role: &str) -> Result<()> {
                     .and_then(|path| path.rsplit_once(".upload-"))
                     .and_then(|(_, key)| crate::room::Claim::of(root, key));
                 return crate::transfer::receive(&mut command, root, claim.as_ref());
+            }
+            // Reclaim leaves kept inputs alone meanwhile.
+            if let Some(origin) = kept_input(rest, root) {
+                let lock = crate::reclaim::upload_lock(Path::new(root))?;
+                lock.lock_shared()?;
+                let _ = crate::transfer::renew(origin);
+                let status = command.status()?;
+                if !status.success() {
+                    return Err(format!("rsync failed ({status})").into());
+                }
+                return Ok(());
             }
             command
         }
@@ -228,6 +255,12 @@ mod tests {
         assert!(allowed(&format!(
             "--sender -ltpre.iLsfxCIvu --safe-links . {root}/.snapshot-{ID}/"
         )));
+        // A worker's copy of the inputs, but not one that is incomplete.
+        let sends = |path: &str| allowed(&format!("--sender -ltpre.iLsfxCIvu . {root}/{path}"));
+        assert!(sends(&format!(".input-{ID}/tree/")));
+        assert!(!sends(&format!(".input-{ID}/")));
+        assert!(!sends(&format!(".input-{ID}.removed/tree/")));
+        assert!(!sends(&format!("{ID}/tree/")));
         assert!(!allowed(&format!(
             "--sender -ltpre.iLsfxCIvu . {root}/.snapshot-{ID}/../"
         )));

@@ -339,7 +339,9 @@ older than a day. Workers also drop inputs kept for jobs that share them,
 an hour after their last use, and [copies offered by local
 clients](jobs.md#inputs-and-outputs) after a day. Under disk pressure both
 of these go at once. If space is still short, working trees and
-checkpoints of jobs whose results are safely collected go too.
+checkpoints of jobs whose results are safely collected go too. Inputs that a
+worker keeps [longer](jobs.md#inputs-and-outputs) for a job submitted with
+`--release-input` go only in a run that finds nothing else to remove.
 
 ### Btrfs storage
 

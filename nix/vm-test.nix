@@ -529,6 +529,23 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"grep -qx cached {queue}/{probed}/home/.cache/probe/entry")
         worker.succeed(f"test ! -e {queue}/mode")
 
+    with subtest("a worker keeps the inputs that a scheduler drops"):
+        delivered, key = "q-00000000000000000001", "a" * 32
+        as_tester(f"mkdir {queue}/.upload-{key}")
+        as_tester(f"touch {queue}/.upload-{key}/input")
+        as_tester(f"compute queue-keep {delivered} {key}")
+        # A length and a command.
+        payload = r"\000\000\000\000\000\000\000\0070\000true\000"
+        worker.succeed(
+            f"printf '{payload}' | runuser -u tester -- compute queue-deliver {delivered} {key} here {delivered}"
+        )
+        worker.wait_until_succeeds(f"grep -qx completed {queue}/{delivered}/result", timeout=60)
+        worker.succeed(f"grep -qx {delivered} {queue}/{delivered}/keeps_inputs")
+        worker.succeed(f"test -e {queue}/.input-{delivered}/tree/input")
+        as_tester(f"compute queue-ack {delivered} {key}")
+        as_tester(f"compute worker clean {delivered}")
+        worker.succeed(f"rm -r {queue}/.input-{delivered}")
+
     with subtest("a job's CPU use is reported, and its memory with and without page cache"):
         holding = as_tester("compute worker submit --memory 256M --no-checkpoint -- ${python} ${holder}").strip()
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{holding}/result", timeout=60)

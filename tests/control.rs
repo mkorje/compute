@@ -1347,6 +1347,57 @@ fn a_transfer_keeps_the_space_that_it_still_needs() {
 }
 
 #[test]
+fn inputs_that_the_scheduler_dropped_go_last_under_pressure() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let q = Queue::new("released");
+    let deliver = |id: &str, digit: &str, extra: &[&str]| {
+        let key = digit.repeat(32);
+        let upload = q.0.join(format!(".upload-{key}"));
+        fs::create_dir(&upload).unwrap();
+        fs::write(upload.join("input"), "data").unwrap();
+        q.run(&["queue-keep", id, &key]);
+        let mut child = q
+            .compute(&[&["queue-deliver", id, &key, "here"], extra].concat())
+            .env("COMPUTE_CAPACITY", "diskBackend=auto")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(&7u64.to_be_bytes()).unwrap();
+        pipe.write_all(b"0\0true\0").unwrap();
+        drop(pipe);
+        assert!(child.wait().unwrap().success());
+        q.0.join(id)
+    };
+    let (kept, shared) = ("q-00000000000000000051", "q-00000000000000000052");
+    let job = deliver(kept, "a", &[kept]);
+    deliver(shared, "b", &[]);
+    // Only a queue on Btrfs makes a promise.
+    let native = job.join("work").metadata().unwrap().ino() == 256;
+    assert_eq!(job.join("keeps_inputs").exists(), native);
+    fs::write(job.join("keeps_inputs"), kept).unwrap();
+    let input = |id: &str| q.0.join(format!(".input-{id}/tree/input")).exists();
+    assert!(input(kept) && input(shared));
+    let reclaim = |policy: &str| {
+        let mut cmd = q.compute(&["queue-reclaim"]);
+        assert!(
+            cmd.env("COMPUTE_CAPACITY", policy)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    reclaim("");
+    assert!(input(kept) && input(shared));
+    // What others can send again may have freed enough.
+    reclaim("diskReserve=999999999");
+    assert!(input(kept) && !input(shared));
+    reclaim("diskReserve=999999999");
+    assert!(!input(kept));
+}
+
+#[test]
 fn only_collected_redundant_data_is_reclaimed_under_pressure() {
     let q = Queue::new("reclaim");
     let (id, job) = q.submit(&["--no-checkpoint", "--", "true"]);

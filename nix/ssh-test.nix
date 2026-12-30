@@ -382,10 +382,25 @@ pkgs.testers.runNixOSTest {
         alice(f"compute fetch {job} released")
         t.assertEqual(alice("cat released/copied"), "data\n")
         worker1.succeed(f"test ! -e {central}/{job}/submitted")
-        t.assertIn("--release-input", client.fail(f"su -l alice -c 'compute retry {job}' 2>&1"))
-        forked = client.fail(f"su -l alice -c 'compute submit --input-from {job} -- true' 2>&1")
-        t.assertIn("--release-input", forked)
+        # Their worker still has the inputs, for a retry and for a fork that
+        # runs elsewhere.
+        retried = alice(f"compute retry {job}").strip()
+        worker1.wait_until_succeeds(f"test -e {central}/{retried}/input_released", timeout=60)
+        worker1.succeed(f"touch {queue}/{retried}/work/finish")
+        forked = alice(f"compute submit --host worker2 --input-from {job} --no-checkpoint -- cat input").strip()
+        alice(f"compute wait {retried} {forked}")
+        alice(f"compute fetch {retried} retried")
+        t.assertEqual(alice("cat retried/copied"), "data\n")
+        t.assertEqual(alice(f"compute logs {forked}").strip(), "data")
+        worker1.succeed(f"rm -r {queue}/.input-{job}")
+        uploads = f"find {central} -maxdepth 1 -name '.upload-*' | wc -l"
+        before = worker1.succeed(uploads)
+        for again in [f"retry {job}", f"submit --input-from {job} -- true"]:
+            t.assertIn("--release-input", client.fail(f"su -l alice -c 'compute {again}' 2>&1"))
+        t.assertEqual(worker1.succeed(uploads), before)
         alice(f"compute clean {job}")
+        alice(f"compute clean {retried}")
+        alice(f"compute clean {forked}")
         t.assertIn("needs --input", client.fail("su -l alice -c 'compute submit --release-input -- true' 2>&1"))
 
     with subtest("forks start from another job's original inputs"):

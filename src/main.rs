@@ -211,7 +211,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 let token = arg.into_string().map_err(|_| INVALID)?;
                 // A job ID asks for a copy of that job's original inputs.
                 if queue::is_id(&token) {
-                    let copy = scheduler::fork_input(&token)?;
+                    let copy = scheduler::fork_input(&token, &target)?;
                     origin = Some(scheduler::origin(&queue::root().join(&token)));
                     Some(copy)
                 } else {

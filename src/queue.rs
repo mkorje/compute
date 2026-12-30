@@ -486,11 +486,19 @@ pub fn enqueue(data: &[u8], upload: Option<&str>) -> Result<String> {
     store(data, upload, None, None)
 }
 
+/// A job from a scheduler.
+#[derive(Clone, Copy)]
+pub struct Delivery<'a> {
+    pub id: &'a str,
+    /// The origin of its inputs, if the scheduler is about to drop them.
+    pub keeps: Option<&'a str>,
+}
+
 pub fn store(
     data: &[u8],
     upload: Option<&str>,
     route: Option<(&str, bool, &str)>,
-    delivery: Option<&str>,
+    delivery: Option<Delivery>,
 ) -> Result<String> {
     let job = decode(data)?;
     if route.is_none() {
@@ -515,7 +523,8 @@ pub fn store(
         "q-{:020}",
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     );
-    let id = delivery.or(route.map(|r| r.2)).map_or(id, str::to_owned);
+    let given = delivery.map(|d| d.id).or(route.map(|r| r.2));
+    let id = given.map_or(id, str::to_owned);
     let dir = root.join(&id);
     // A delivery that its scheduler's poll voided has lost its input.
     let source = match upload {
@@ -573,6 +582,11 @@ pub fn store(
         }
     } else {
         crate::roots::try_protect(&dir, &args);
+    }
+    // A native tree shares its blocks with the worker's copy of the inputs, so
+    // keeping that costs nothing until the job changes or removes them.
+    if let Some(origin) = delivery.and_then(|d| d.keeps).filter(|_| native) {
+        publish(&dir, crate::scheduler::KEEPS, origin.as_bytes())?;
     }
     publish(
         &dir,

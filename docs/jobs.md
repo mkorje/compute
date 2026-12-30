@@ -102,9 +102,16 @@ after a day. Name workers after their hosts, since a job submitted with
 `--host` for another name gets no local copy.
 
 `--release-input` lets the scheduler drop its copy of the inputs once the
-worker reports the job running. Such a job cannot be retried from its
-inputs or used with `--input-from`, and its result returns with every
-input still in the working tree.
+worker reports the job running. `compute retry` and `--input-from` then copy
+them back from that worker, which must be reachable and still have them. A
+worker with [native Btrfs workspaces](resources.md#btrfs-storage) keeps them
+until a day after the job's result was collected. That takes no space of its
+own until the job changes or removes its inputs. Clean the job to have the
+worker drop them within the hour. Another worker keeps them only for an hour
+after the last job that shares them was placed there, so a longer job cannot
+be retried. Either may drop them sooner when its disk reaches the reserve. Then
+submit the inputs again. Such a job's result returns with every input still in
+the working tree.
 
 ## Following a job
 
