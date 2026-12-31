@@ -732,10 +732,6 @@ fn manual_pause(root: &Path) -> Option<Vec<u8>> {
     }
 }
 
-pub fn gpu_pause(root: &Path) -> bool {
-    gpu_paused(manual_pause(root))
-}
-
 /// Whether someone wants the GPU that this drain's job may use, even if another
 /// pause holds the queue or the job as well. While the monitor itself holds all
 /// jobs, it says so only if memory is what is short.
@@ -2894,11 +2890,22 @@ fn pause_running(
     };
     let mut retry = Instant::now() + Duration::from_secs(5);
     // ExecStop needs a running job to checkpoint it.
-    while pause_wanted(root, dir)
-        && (!gpu || !checkpointed || gpu_pause(root))
+    while let Some(pause) = Pause::read(root, dir)
         && !crate::shutdown::stopping()
     {
         spare();
+        // Once only the GPU is wanted, or no longer only that, the job's
+        // supervisor or the watch loop decides anew.
+        if checkpointed && pause.gpu != gpu {
+            usage.waited(spared.get());
+            crate::rerun::suspended(dir, false);
+            let _ = fs::remove_file(dir.join(GPU_HELD));
+            if pause.gpu {
+                let _ = fs::remove_file(dir.join(EVICT));
+            }
+            halt(group, false)?;
+            return Ok(None);
+        }
         explain_vram(dir, &mut usage.explained);
         // Suspension frees nothing, so the worker chooses other jobs too. It
         // can also choose one that was suspended for another reason before.
@@ -2915,16 +2922,6 @@ fn pause_running(
             let _ = fs::remove_file(dir.join(GPU_HELD));
             crate::criu::report_wait(dir, None);
             return cancel_running(dir, child).map(Some);
-        }
-        // Once only the GPU is wanted, the job's supervisor or the watch loop
-        // decides anew.
-        if checkpointed && !gpu && Pause::read(root, dir).is_some_and(|pause| pause.gpu) {
-            usage.waited(spared.get());
-            crate::rerun::suspended(dir, false);
-            let _ = fs::remove_file(dir.join(GPU_HELD));
-            let _ = fs::remove_file(dir.join(EVICT));
-            halt(group, false)?;
-            return Ok(None);
         }
         if criu
             && let Some(why) = vram_stuck(root, dir)?
@@ -2967,7 +2964,9 @@ fn pause_running(
         },
         || {
             spare();
-            pause_wanted(root, dir).then(|| "paused".to_owned())
+            // The watch loop decides anew on a new pause of a job that can be
+            // saved, whose state this drain never parks.
+            (!checkpointed && pause_wanted(root, dir)).then(|| "paused".to_owned())
         },
         || dir.join("cancel").exists() || crate::shutdown::stopping(),
         |why| crate::criu::report_wait(dir, why),
@@ -3932,7 +3931,7 @@ mod tests {
         // Reading a directory fails even as root, which ignores file modes.
         fs::remove_file(root.join("paused")).unwrap();
         fs::create_dir(root.join("paused")).unwrap();
-        let (pause, parks) = (Pause::read(&root, &job), gpu_pause(&root));
+        let (pause, parks) = (Pause::read(&root, &job), gpu_paused(manual_pause(&root)));
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(none, None);
         assert_eq!(gpu.as_deref(), Some(&b"--gpu"[..]));

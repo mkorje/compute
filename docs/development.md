@@ -152,7 +152,8 @@ monitor holds them.
   lost image, an image that takes long, a job without paired files, a
   checkpoint that cannot be restored, going back to a chosen one, restores
   that hang while loading an image and after it, a restored job that cannot
-  report itself and a memory hold that checkpoints only the chosen job.
+  report itself, a pause of the GPU that becomes a full one and a memory
+  hold that checkpoints only the chosen job.
   `--only test_clocks` runs just that part. `nix develop` turns off
   address randomization, which crashes programs that a DMTCP job runs, so
   the test turns it back on. Given an earlier build as a second argument,

@@ -646,6 +646,44 @@ def test_lost_child_image(executable, root):
     assert not list(task.glob("**/*.temp")), log()
 
 
+def test_full_pause_after_gpu_pause(executable, root):
+    """A job that a GPU pause suspended is saved once the pause is a full one."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    worker = [executable, "worker"]
+    job_id = subprocess.check_output(
+        [*worker, "submit", "--", sys.executable, "-c", WORKLOAD.replace("STEPS", "50")], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    numbers = job / "work/numbers"
+    lines = lambda: numbers.read_text().splitlines() if numbers.exists() else []
+    runtime = root / "runtime"
+    runtime.mkdir()
+    env = dict(os.environ, COMPUTE_RUNTIME=str(runtime))
+    drain = subprocess.Popen([executable, "queue-drain"], env=env, start_new_session=True)
+    try:
+        wait("the job", lambda: len(lines()) >= 5)
+        subprocess.run([*worker, "pause", "--gpu"], check=True)
+        wait("the GPU pause", lambda: "suspended in memory" in log())
+        before = lines()
+        time.sleep(2)
+        assert lines() == before, log()
+        assert "paused after a checkpoint" not in log(), log()
+        subprocess.run([*worker, "pause"], check=True)
+        wait("the checkpoint", lambda: "paused after a checkpoint" in log())
+        assert not (job / "result").exists(), log()
+        assert not (job / "gpu_wait").exists(), log()
+        subprocess.run([*worker, "resume"], check=True)
+        drain.wait(timeout=60)
+    finally:
+        if drain.poll() is None:
+            os.killpg(drain.pid, signal.SIGKILL)
+        drain.wait()
+    assert (job / "result").read_text() == "completed", log()
+    assert lines() == list(map(str, range(50))), log()
+
+
 def test_memory_eviction(executable, root):
     """A pause for memory alone checkpoints only the job chosen to free it."""
     monitor = root / "monitor"
@@ -736,6 +774,7 @@ TESTS = [
     test_unreported_restore,
     test_slow_dump,
     test_lost_child_image,
+    test_full_pause_after_gpu_pause,
     test_memory_eviction,
 ]
 

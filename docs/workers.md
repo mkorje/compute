@@ -29,10 +29,12 @@ state off the GPU, without a disk checkpoint. The request is
 asynchronous. `compute logs ID` says "released GPU state to host memory"
 once it has happened. If the driver refuses, the CPU threads still pause
 and the log records why. This works for CUDA jobs submitted with `--criu`
-or `--no-checkpoint`. DMTCP jobs only stop their CPU processes. A planned
-shutdown still checkpoints checkpointable jobs, saving a parked CRIU job's
-state directly. A job without checkpoints cannot survive a shutdown. If
-host memory has no room for the state, a job with a recent checkpoint [stops
+or `--no-checkpoint`. DMTCP jobs only stop their CPU processes. If a full
+pause follows, of one job or of all, from you or from the worker's monitor, a
+job with checkpoints is saved and stopped after all. A planned shutdown
+still checkpoints checkpointable jobs, saving a parked CRIU job's state
+directly. A job without checkpoints cannot survive a shutdown. If host
+memory has no room for the state, a job with a recent checkpoint [stops
 instead](resources.md#gpus) and later resumes from it.
 
 One submitted with `--rerun` ends there too, but its command [runs

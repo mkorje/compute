@@ -258,6 +258,9 @@ All client jobs go through one scheduler.
 - Decide how a running job pauses from one reading of the markers and the
   monitor, as Pause::read does. A pause can lift between two readings, and
   a GPU pause would then pass for a full one, which stops the job.
+- A pause for the GPU alone can become a full one and the other way round. A
+  suspended job with checkpoints then goes back to the watch loop, which
+  decides anew, since only a full pause saves and stops it.
 - What a job without --cpus or --memory is expected to use only decides
   what runs beside it. It never limits the job as a request does, since a
   guess must not kill one, so an idle worker takes it in any case. A job
