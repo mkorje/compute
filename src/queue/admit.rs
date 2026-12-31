@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::reboot::Phase;
 use crate::storage::Space;
 
+use super::drain::failed_dumps;
 use super::evict::{KEPT, OUTGROWN, outgrown};
-use super::{DRAINING, Result, Submission, begun, failed_dumps, ids, load, parking, read_job_file};
+use super::{DRAINING, Result, Submission, begun, ids, load, parking, read_job_file};
 
 /// Which jobs a worker still starts.
 #[derive(Clone, Copy, PartialEq)]
@@ -543,7 +544,10 @@ pub fn capacity(root: &Path) -> Result<Capacity> {
 mod tests {
     use super::*;
     use crate::queue::{
-        DUMP_FAILURES, VRAM_BYTES, decode, failed_dump, publish, tests::submission,
+        VRAM_BYTES, decode,
+        drain::{DUMP_FAILURES, failed_dump},
+        publish,
+        tests::submission,
     };
     use std::fs;
     use std::process::ExitStatus;

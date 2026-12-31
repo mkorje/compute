@@ -12,10 +12,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::supervise;
 
 use super::admit::expected;
+use super::drain::{Outcome, cancel_running, finished, save};
 use super::evict::{EVICT, EVICTED, let_go, outgrown};
 use super::{
-    GPU_HELD, GPU_PARKED, GPU_WAIT, Outcome, Result, VRAM_BYTES, cancel_running, exited_vram,
-    finished, load, note, open_job_file, parking, publish, read_job_file, save, scheduling,
+    GPU_HELD, GPU_PARKED, GPU_WAIT, Result, VRAM_BYTES, exited_vram, load, note, open_job_file,
+    parking, publish, read_job_file, scheduling,
 };
 
 /// A copy of a running job's tree asks the job's drain to freeze it by
