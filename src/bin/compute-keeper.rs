@@ -502,11 +502,17 @@ impl Warden {
         result.unwrap_or_else(error)
     }
 
-    /// The job's live processes, which only its own domain can see.
+    /// The job's live processes, which only its own domain can see. That is
+    /// everything below the warden, which waits for its helpers. A process that
+    /// has lost its parent can come to the warden itself.
     fn job_tree(&mut self) -> Vec<u32> {
-        self.live_job()
-            .and_then(|pid| supervise::tree(pid).ok())
-            .unwrap_or_default()
+        if self.live_job().is_none() {
+            return Vec::new();
+        }
+        let own = std::process::id();
+        let mut tree = supervise::tree(own).unwrap_or_default();
+        tree.retain(|&pid| pid != own);
+        tree
     }
 
     fn tree(&mut self) -> Vec<Vec<u8>> {
@@ -681,7 +687,19 @@ impl Warden {
             return Err(invalid("dump fields"));
         };
         let pid = self.live_job().ok_or("no running job to checkpoint")?;
-        for task in supervise::tree(pid)? {
+        let tasks = self.job_tree();
+        // Nothing collects the job after this, so its PID stays its own.
+        if !tasks.contains(&pid) {
+            return Err("no running job to checkpoint".into());
+        }
+        // CRIU would leave these out without a word.
+        if tasks
+            .iter()
+            .any(|&task| task != pid && supervise::is_child(task))
+        {
+            return Err("CRIU cannot save a process of the job that has lost its parent".into());
+        }
+        for task in tasks {
             match caps::held(task) {
                 Ok(false) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}

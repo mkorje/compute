@@ -514,7 +514,8 @@ All client jobs go through one scheduler.
   before /proc shows that it is gone, so check for some seconds whether it goes
   before an error ends the job. A plain job's processes come to the drain when
   their parent exits, so look for them below the drain and not below the job.
-  Those of a CRIU job come to its warden, which loses sight of them.
+  Those of a CRIU job can come to its warden in the same way. CRIU saves only
+  what is below the job's first process, so the warden then refuses to dump.
 - The drain notes what each process of a GPU job holds on the device, beside
   the sum, so that a job waits for no VRAM of a process that has exited. So
   does the monitor, whose pause would otherwise wait for it too.

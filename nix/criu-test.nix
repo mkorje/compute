@@ -62,6 +62,38 @@ let
             hoard = bytearray(b"x") * (512 << 20)
         time.sleep(0.1)
   '';
+  # Counts in its first process and in two whose parents have exited, one of
+  # them in a session whose leader is gone too, until its working directory
+  # holds a file named stop. Given stray, it does not adopt those two.
+  orphans = pkgs.writeText "orphans.py" ''
+    import ctypes, os, sys, time
+
+    def count(name):
+        i = 0
+        while not os.path.exists("stop"):
+            with open(name, "a") as output:
+                print(i, file=output)
+            i += 1
+            time.sleep(0.1)
+
+    def orphan(name, session):
+        parent = os.fork()
+        if parent != 0:
+            os.waitpid(parent, 0)
+            return
+        if session:
+            os.setsid()
+        if os.fork() == 0:
+            count(name)
+        os._exit(0)
+
+    if "stray" in sys.argv:
+        PR_SET_CHILD_SUBREAPER = 36
+        ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
+    orphan("plain", False)
+    orphan("daemon", True)
+    count("numbers")
+  '';
   # Marks a stored submission as a CRIU job, as the job itself could.
   flip = pkgs.writeText "flip.py" ''
     import sys
@@ -81,6 +113,7 @@ pkgs.testers.runNixOSTest {
         static
         flip
         growing
+        orphans
       ];
       memorySize = 2048;
       cores = 2;
@@ -625,6 +658,16 @@ pkgs.testers.runNixOSTest {
         counted = [int(n) for n in worker.succeed(f"cat {queue}/{lost}/work/numbers").split()]
         t.assertEqual(counted, list(range(len(counted))))
         only_keepers_hold_capabilities()
+
+    with subtest("a CRIU job with a process that no checkpoint would hold says so"):
+        stray = as_tester("compute worker submit --criu -- ${python} ${orphans} stray").strip()
+        job, task = f"{queue}/{stray}", f"{queue}/{stray}/compute/jobs/task"
+        wait(f"test -s {job}/work/plain && test -s {job}/work/daemon")
+        as_tester(f"compute worker checkpoint {stray}")
+        wait(f"grep -q 'cannot save a process of the job that has lost its parent' {job}/log")
+        worker.fail(f"test -L {task}/current")
+        t.assertIn("cancelled", as_tester(f"compute worker cancel {stray}"))
+        worker.wait_until_fails("pgrep -u tester -f ${orphans}", timeout=30)
 
     # Everything the first job leaves behind is gone before the next one runs.
     for engine, flag in [("DMTCP", ""), ("CRIU", "--criu")]:
