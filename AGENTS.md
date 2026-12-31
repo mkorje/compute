@@ -341,7 +341,9 @@ All client jobs go through one scheduler.
   directory, temporary directories and /dev. It also scopes the job's signals
   and abstract sockets. The drain enters the ruleset last before exec, after
   the cgroup move, and picks a CRIU job's PID range first. Jobs fail without
-  Landlock.
+  Landlock. Its rules follow symlinks, so `confine` refuses one in place of
+  the job's own trees, and a restore refuses a checkpoint whose working tree
+  is one. A CRIU job's warden has no other domain around it.
 - A checkpointed job's supervisor may write the whole job directory. The
   job and its engine get a domain that adds only the log and the engine's
   state, so the job cannot rewrite its command. DMTCP reads its parent's

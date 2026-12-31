@@ -444,6 +444,32 @@ pkgs.testers.runNixOSTest {
         t.assertNotIn("secret", told)
         worker.succeed(f"grep -qx 'Error: secret of another job' {queue}/secret")
 
+    with subtest("a link in a job's checkpoint cannot lead it into another job"):
+        linked = as_tester(
+            f"compute worker submit --criu --interval 2 -- ${python} ${counting} {queue}/never"
+        ).strip()
+        ltask = f"{queue}/{linked}/compute/jobs/task"
+        worker.wait_until_succeeds(f"test -L {ltask}/current", timeout=60)
+        as_tester("compute worker pause")
+        worker.wait_until_succeeds(
+            f"grep -q 'paused after a checkpoint' {queue}/{linked}/log", timeout=90
+        )
+        # The job could do this too. It would then count in the other one's
+        # directory, and could replace that one's command.
+        for generation in worker.succeed(f"ls -d {ltask}/images/[0-9]*").split():
+            as_tester(
+                f"sh -c 'mv {generation}/work {generation}/kept"
+                f" && ln -s {queue}/{lured} {generation}/work'"
+            )
+        as_tester("compute worker resume")
+        worker.wait_until_succeeds(f"test -e {queue}/{linked}/result", timeout=60)
+        t.assertIn("failed", worker.succeed(f"cat {queue}/{linked}/result"))
+        t.assertIn(
+            "the working tree in the checkpoint is not a directory",
+            worker.succeed(f"cat {queue}/{linked}/log"),
+        )
+        worker.succeed(f"test ! -L {queue}/{linked}/work", f"test ! -e {queue}/{lured}/numbers")
+
     with subtest("editing its command cannot make a DMTCP job a CRIU job"):
         flipped = as_tester(
             f"compute worker submit --interval 2 -- ${python} ${counting} {queue}/never"

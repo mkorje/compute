@@ -49,6 +49,13 @@ pub fn restore_work(dir: &Path, work: &Path) -> io::Result<()> {
     let current = dir.join("current");
     let restored = dir.join("restored");
     clone_tree(&current.join("work"), &restored, false)?;
+    // The job can replace the tree in its checkpoint with a symlink, which
+    // the copy keeps. Its sandbox would then allow writes where that leads.
+    if !restored.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other(
+            "the working tree in the checkpoint is not a directory",
+        ));
+    }
     let previous = dir.join(INTERRUPTED);
     if work.try_exists()? {
         if previous.try_exists()? {

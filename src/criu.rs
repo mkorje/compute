@@ -1490,6 +1490,31 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_refuses_a_link_in_place_of_the_working_tree() {
+        let queue = env::temp_dir().join(format!("compute-criu-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&queue);
+        let (job, other) = (queue.join("job"), queue.join("other"));
+        let work = job.join("work");
+        let task = job.join("compute/jobs/task");
+        let slot = task.join("images/1");
+        for dir in [&work, &slot, &other] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(work.join("numbers"), "1").unwrap();
+        symlink("images/1", task.join("current")).unwrap();
+        // The job can write in its checkpoint.
+        symlink(&other, slot.join("work")).unwrap();
+        // Another attempt finds what this one left.
+        let restored = [(); 2].map(|()| crate::snapshot::restore_work(&task, &work));
+        let kept = work.symlink_metadata().unwrap().is_dir();
+        let numbers = fs::read(work.join("numbers"));
+        fs::remove_dir_all(&queue).unwrap();
+        assert!(restored.iter().all(|restored| restored.is_err()));
+        assert!(kept);
+        assert_eq!(numbers.unwrap(), b"1");
+    }
+
+    #[test]
     fn a_damaged_generation_falls_back_to_the_one_before() {
         let task = env::temp_dir().join(format!("compute-criu-verify-{}", std::process::id()));
         let _ = fs::remove_dir_all(&task);

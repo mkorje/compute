@@ -40,6 +40,10 @@ pub fn confine(dir: &Path, who: Confined) -> io::Result<crate::landlock::Sandbox
         // the job's log by name.
         Confined::Checkpointed => writable.extend([&*work, &home, &report, &state, &log]),
     }
+    // Landlock follows symlinks, so never grant what one of these leads to.
+    if let Some(link) = writable.iter().find(|path| path.is_symlink()) {
+        return Err(io::Error::other(format!("{} is a symlink", link.display())));
+    }
     let queue = dir.parent().unwrap().canonicalize()?;
     for tmp in [Path::new("/tmp"), Path::new("/var/tmp")] {
         if !queue.starts_with(tmp) {
@@ -125,6 +129,27 @@ fn hides_others(mounts: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_never_gets_what_a_link_in_place_of_its_trees_names() {
+        let queue = env::temp_dir().join(format!("compute-confine-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&queue);
+        let (dir, other) = (queue.join("job"), queue.join("other"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&other).unwrap();
+        let refused = |name: &str, who| {
+            std::os::unix::fs::symlink(&other, dir.join(name)).unwrap();
+            let sandbox = confine(&dir, who);
+            fs::remove_file(dir.join(name)).unwrap();
+            sandbox.is_err_and(|err| err.to_string().ends_with(&format!("{name} is a symlink")))
+        };
+        let plain = ["work", "home", PROGRESS].map(|name| refused(name, Confined::Plain));
+        let checkpointed = ["work", "home", PROGRESS, "compute", "log"]
+            .map(|name| refused(name, Confined::Checkpointed));
+        fs::remove_dir_all(&queue).unwrap();
+        assert_eq!(plain, [true; 3]);
+        assert_eq!(checkpointed, [true; 5]);
+    }
 
     #[test]
     fn proc_writes_need_a_proc_that_hides_other_processes() {
