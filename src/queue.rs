@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::reboot::Phase;
 
-pub use admit::{Capacity, capacity, rank};
+pub use admit::{Capacity, End, capacity, rank};
 use admit::{Starts, queued};
 pub use drain::{PREFLIGHT, drain};
 pub use evict::outgrown;
