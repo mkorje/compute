@@ -1,8 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 struct Queue(PathBuf);
 
@@ -82,6 +83,20 @@ fn wait_for(what: &str, condition: impl Fn() -> bool) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         sleep(Duration::from_millis(50));
     }
+}
+
+/// Keep the STATE of a simulated monitor from going stale until the result is
+/// dropped. The real one writes it all the time, and after 20 seconds without
+/// that, the worker pauses its jobs.
+fn keep_fresh(state: PathBuf) -> mpsc::Sender<()> {
+    let (sender, dropped) = mpsc::channel();
+    std::thread::spawn(move || {
+        while dropped.recv_timeout(Duration::from_secs(1)) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let file = fs::File::options().write(true).open(&state);
+            let _ = file.and_then(|file| file.set_modified(SystemTime::now()));
+        }
+    });
+    sender
 }
 
 fn exits(mut drain: Child) {
@@ -825,6 +840,8 @@ fn a_job_that_stops_for_a_moment_keeps_its_place() {
         fs::write(monitor.join("state"), line).unwrap();
     };
     state(100);
+    // This takes longer than a state counts for.
+    let _fresh = keep_fresh(monitor.join("state"));
     let slot = || {
         q.compute(&["queue-drain"])
             .env("COMPUTE_SLOT", "cpu")
