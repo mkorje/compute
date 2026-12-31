@@ -20,10 +20,6 @@ fn words(command: &str) -> Vec<&str> {
     command.split_ascii_whitespace().collect()
 }
 
-fn hex32(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 // rsync's server arguments for the copies in transfer.rs: an upload into a
 // fresh directory, or a download of a job or its working tree. Returns
 // whether rsync sends, and the path below ROOT.
@@ -73,7 +69,7 @@ fn rsync_target<'a>(args: &[&'a str], root: &str) -> Option<(bool, &'a str)> {
         queue::is_id(id)
     } else {
         relative.strip_prefix(".upload-").is_some_and(|key| {
-            hex32(key) && offered.is_none_or(|basis| basis == crate::offer::basis(key))
+            queue::is_token(key) && offered.is_none_or(|basis| basis == crate::offer::basis(key))
         })
     };
     valid.then_some((sender, relative))

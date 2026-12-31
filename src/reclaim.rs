@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 fn stale_upload(name: &str, changed: i64, now: i64) -> bool {
     name.strip_prefix(".upload-")
-        .is_some_and(|t| t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        .is_some_and(crate::queue::is_token)
         && now.saturating_sub(changed) > 86400
 }
 
