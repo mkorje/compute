@@ -376,7 +376,7 @@ pub fn ssh_with(host: &str, options: &[&str]) -> Command {
 }
 
 pub fn token(s: &str) -> Result<()> {
-    if s.len() != 32 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if !queue::is_token(s) {
         return Err("invalid delivery token".into());
     }
     Ok(())

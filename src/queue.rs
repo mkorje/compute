@@ -60,6 +60,11 @@ pub fn is_id(name: &str) -> bool {
         .is_some_and(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether S could be the token of an upload or a delivery.
+pub fn is_token(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 // Not every architecture shares the generic value.
 #[cfg(any(
     target_arch = "aarch64",
@@ -581,9 +586,7 @@ pub fn store(
     let dir = root.join(&id);
     // A delivery that its scheduler's poll voided has lost its input.
     let source = match upload {
-        Some(token) if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            return Err("invalid upload token".into());
-        }
+        Some(token) if !is_token(token) => return Err("invalid upload token".into()),
         Some(token) => {
             let source = root.join(format!(".upload-{token}"));
             if !source.symlink_metadata().is_ok_and(|m| m.is_dir()) {
