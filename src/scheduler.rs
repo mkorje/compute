@@ -676,10 +676,7 @@ fn record_failure(dir: &Path, host: &str, key: &str, error: &str) -> Result<()> 
 fn forget_assignment(dir: &Path, id: &str, host: &str) -> Result<()> {
     // A follower waits for progress before it follows a new assignment.
     for name in ["progress", "assigned"] {
-        match fs::remove_file(dir.join(name)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            other => other?,
-        }
+        queue::remove_if_exists(&dir.join(name))?;
     }
     File::open(dir)?.sync_all()?;
     eprintln!("{id}: returned by {host}");
@@ -813,10 +810,8 @@ fn mind_hours(dir: &Path, host: &str, fleet: &mut select::Fleet) -> Result<()> {
     if dir.join("result").exists()
         || !state.starts_with(&paused_for(crate::pressure::OUTSIDE_HOURS))
     {
-        return match fs::remove_file(marker) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
-        };
+        queue::remove_if_exists(&marker)?;
+        return Ok(());
     }
     let recent = |t: SystemTime| t.elapsed().is_ok_and(|t| t < ASK_HOURS);
     let asked = marker.metadata().and_then(|m| m.modified());
@@ -988,10 +983,7 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
     // Pin before any bytes of the command can reach the worker.
     publish(dir, "assigned", format!("{host} {key}").as_bytes())?;
     for name in [WAITING, HELD_SINCE] {
-        match fs::remove_file(dir.join(name)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            other => other?,
-        }
+        queue::remove_if_exists(&dir.join(name))?;
     }
     let mut pipe = child.stdin.take().unwrap();
     let sent = pipe

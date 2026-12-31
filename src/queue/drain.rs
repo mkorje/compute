@@ -23,7 +23,7 @@ use super::sandbox::{Confined, confine};
 use super::{
     CRIU, ENGINE, GPU_HELD, GPU_PARKED, GPU_WAIT, NO_ENGINE, PROGRESS, Result, Submission, begun,
     decode, end_drain, engine_reason, finish, ids, load, nanos, note, open_job_file, parking,
-    publish, read_job_file, read_job_text, root, timestamp,
+    publish, read_job_file, read_job_text, remove_if_exists, root, timestamp,
 };
 
 pub(super) enum Outcome {
@@ -582,10 +582,7 @@ fn choose_engine(dir: &Path) -> Result<()> {
     });
     match engine {
         Some((engine, why)) => publish(dir, ENGINE, format!("{engine}\n{why}").as_bytes())?,
-        None => match fs::remove_file(dir.join(ENGINE)) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
-            _ => {}
-        },
+        None => drop(remove_if_exists(&dir.join(ENGINE))?),
     }
     Ok(())
 }

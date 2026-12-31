@@ -700,10 +700,7 @@ pub fn return_gpu(
 pub fn report_wait(job: &Path, why: Option<&str>) {
     let _ = match why {
         Some(why) => queue::publish(job, queue::GPU_WAIT, why.as_bytes()),
-        None => match fs::remove_file(job.join(queue::GPU_WAIT)) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            other => other,
-        },
+        None => queue::remove_if_exists(&job.join(queue::GPU_WAIT)).map(drop),
     };
 }
 

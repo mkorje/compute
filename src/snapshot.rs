@@ -473,11 +473,8 @@ pub fn restoring(dir: &Path) -> bool {
 
 /// Record that the job in DIR is back, if it was being restored.
 pub fn restored(dir: &Path) {
-    match fs::remove_file(dir.join(RESTORING)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            eprintln!("compute: cannot record that the job is back: {error}");
-        }
-        _ => {}
+    if let Err(error) = crate::queue::remove_if_exists(&dir.join(RESTORING)) {
+        eprintln!("compute: cannot record that the job is back: {error}");
     }
 }
 
@@ -688,10 +685,7 @@ pub fn again(dir: &Path) -> bool {
 
 /// Forget that an earlier attempt asked for this one.
 pub fn begin_attempt(dir: &Path) -> io::Result<()> {
-    match fs::remove_file(dir.join(AGAIN)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
+    crate::queue::remove_if_exists(&dir.join(AGAIN)).map(drop)
 }
 
 /// When the last of IMAGES got its final name. DMTCP lets the job go on then.

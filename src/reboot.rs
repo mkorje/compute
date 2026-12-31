@@ -107,10 +107,8 @@ pub fn call_off(root: &Path) -> io::Result<Option<Phase>> {
     if was == Some(Phase::Leaving) {
         return Ok(was);
     }
-    match fs::remove_file(root.join(REBOOTING)) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        other => other.map(|()| was),
-    }
+    let removed = queue::remove_if_exists(&root.join(REBOOTING))?;
+    Ok(was.filter(|_| removed))
 }
 
 fn now() -> u64 {
@@ -307,10 +305,7 @@ pub fn refused() -> Result<()> {
     let root = queue::root();
     let pending_jobs = File::open(root.join("pending"))?;
     pending_jobs.lock()?;
-    match fs::remove_file(root.join(REBOOTING)) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        other => other?,
-    }
+    queue::remove_if_exists(&root.join(REBOOTING))?;
     let boot = boot_id().ok_or("cannot read the boot ID")?;
     for entry in fs::read_dir(root.join("pending"))? {
         let dir = root.join(entry?.file_name());

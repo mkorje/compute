@@ -16,7 +16,7 @@ use super::drain::{Outcome, cancel_running, finished, save};
 use super::evict::{EVICT, EVICTED, let_go, outgrown};
 use super::{
     GPU_HELD, GPU_PARKED, GPU_WAIT, Result, VRAM_BYTES, exited_vram, load, note, open_job_file,
-    parking, publish, read_job_file, scheduling,
+    parking, publish, read_job_file, remove_if_exists, scheduling,
 };
 
 /// A copy of a running job's tree asks the job's drain to freeze it by
@@ -82,10 +82,7 @@ pub(super) fn mirror_pause(root: &Path, mirrored: &mut Option<Option<Vec<u8>>>) 
     }
     match &manual {
         Some(mode) => publish(&runtime, MIRRORED_PAUSE, mode)?,
-        None => match fs::remove_file(runtime.join(MIRRORED_PAUSE)) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            other => other?,
-        },
+        None => drop(remove_if_exists(&runtime.join(MIRRORED_PAUSE))?),
     }
     *mirrored = Some(manual);
     Ok(())
