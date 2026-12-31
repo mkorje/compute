@@ -115,7 +115,7 @@ fn give(socket: &UnixStream, key: &str, input: &Path) -> io::Result<bool> {
     if !answered(socket, b"ready")? {
         return Ok(false);
     }
-    give_files(socket, &input, Path::new(""))?;
+    give_files(socket, &input)?;
     send(socket, &[b"done"], &[])?;
     answered(socket, b"kept")
 }
@@ -129,20 +129,24 @@ fn answered(socket: &UnixStream, expected: &[u8]) -> io::Result<bool> {
 }
 
 // rsync brings directories and symlinks anyway, so only files are worth it.
-fn give_files(socket: &UnixStream, input: &Path, below: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(input.join(below))? {
-        let entry = entry?;
-        let path = below.join(entry.file_name());
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            give_files(socket, input, &path)?;
-        } else if kind.is_file() {
-            let file = queue::open_job_file(&input.join(&path), OpenOptions::new().read(true))?;
-            send(
-                socket,
-                &[b"file", path.as_os_str().as_bytes()],
-                &[file.as_fd()],
-            )?;
+// Only one directory is open at a time, however deep they go.
+fn give_files(socket: &UnixStream, tree: &Path) -> io::Result<()> {
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(below) = dirs.pop() {
+        for entry in fs::read_dir(tree.join(&below))? {
+            let entry = entry?;
+            let path = below.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() {
+                let file = queue::open_job_file(&tree.join(&path), OpenOptions::new().read(true))?;
+                send(
+                    socket,
+                    &[b"file", path.as_os_str().as_bytes()],
+                    &[file.as_fd()],
+                )?;
+            }
         }
     }
     Ok(())
@@ -447,7 +451,7 @@ fn hand_back(root: &Path, socket: &UnixStream, id: &str, grant: &str) -> Result<
         return Ok(());
     }
     send(socket, &[b"ready"], &[])?;
-    give_files(socket, &work, Path::new(""))?;
+    give_files(socket, &work)?;
     // The client may clean the job as soon as it has everything.
     drop(lock);
     send(socket, &[b"done"], &[])?;
@@ -552,6 +556,23 @@ mod tests {
         assert!(tree.join("link").symlink_metadata().is_err());
         assert!(!root.join(format!(".offer-{KEY}.partial")).exists());
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_offer_holds_files_at_any_depth() {
+        let (root, input) = scratch("offer-depth");
+        // More levels than most processes may have open files.
+        let bottom = Path::new(&"d/".repeat(1500)).join("data");
+        fs::create_dir_all(input.join(&bottom).parent().unwrap()).unwrap();
+        fs::write(input.join(&bottom), "deep").unwrap();
+        let source = input.clone();
+        offer(&root, move |socket| {
+            assert!(give(&socket, KEY, &source).unwrap());
+        })
+        .unwrap();
+        let held = fs::read_to_string(held(&root, KEY).join(&bottom)).unwrap();
+        crate::btrfs::remove(root.parent().unwrap()).unwrap();
+        assert_eq!(held, "deep");
     }
 
     #[test]

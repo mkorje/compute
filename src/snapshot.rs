@@ -8,18 +8,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant, SystemTime};
 
-// Persist file data and directory entries before publishing the slot.
+// Persist file data and directory entries before publishing the slot. The job
+// decides how deep its directories go, so keep only one of them open at a time.
 fn sync_tree(path: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            sync_tree(&entry.path())?;
-        } else if kind.is_file() {
-            File::open(entry.path())?.sync_all()?;
+    let mut dirs = vec![path.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file() {
+                File::open(entry.path())?.sync_all()?;
+            }
         }
+        File::open(dir)?.sync_all()?;
     }
-    File::open(path)?.sync_all()
+    Ok(())
 }
 
 fn clone_tree(source: &Path, target: &Path, readonly: bool) -> io::Result<()> {
@@ -1662,6 +1667,21 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("work/out")).unwrap(), "3");
         drop(snapshots);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_a_working_tree_of_any_depth() {
+        let dir = std::env::temp_dir().join(format!("compute-depth-{}", std::process::id()));
+        let _ = crate::btrfs::remove(&dir);
+        // More levels than most processes may have open files.
+        let bottom = Path::new(&"d/".repeat(1500)).join("data");
+        let work = dir.join("work");
+        fs::create_dir_all(work.join(&bottom).parent().unwrap()).unwrap();
+        fs::write(work.join(&bottom), "kept").unwrap();
+        save_work(&work, &dir.join("saved")).unwrap();
+        let saved = fs::read_to_string(dir.join("saved").join(&bottom)).unwrap();
+        crate::btrfs::remove(&dir).unwrap();
+        assert_eq!(saved, "kept");
     }
 
     #[test]

@@ -2083,9 +2083,16 @@ fn a_job_may_leave_a_tree_deeper_than_files_can_be_open() {
     fs::create_dir_all(dir.join(".removed-2/nested")).unwrap();
     fs::write(dir.join("result"), "completed").unwrap();
     fs::remove_file(q.0.join("pending").join(&id)).unwrap();
+    let size = limited(&["queue-space", &id]);
+    assert_eq!(size.stdout, b"5\n", "{size:?}");
+    assert_eq!(size.stderr, b"", "{size:?}");
     let other = q.0.join("other");
     chain(&other);
     fs::rename(&other, bottom.join("longer")).unwrap();
+    let size = limited(&["queue-space", &id]);
+    assert_eq!(size.stdout, b"5\n", "{size:?}");
+    let said = String::from_utf8_lossy(&size.stderr);
+    assert!(said.contains("cannot be read"), "{said}");
     let cleaned = limited(&["clean", &id]);
     assert!(cleaned.status.success(), "{cleaned:?}");
     assert!(!dir.exists());

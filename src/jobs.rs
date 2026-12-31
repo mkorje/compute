@@ -204,23 +204,51 @@ pub fn size(path: &Path) -> u64 {
     size_where(path, &|_| true)
 }
 
-// The size of the files at or below PATH that COUNTED accepts.
+// The size of the files at or below PATH that COUNTED accepts. The job decides
+// how deep its directories go, so keep only one of them open at a time.
 fn size_where(path: &Path, counted: &impl Fn(&fs::Metadata) -> bool) -> u64 {
     let Ok(m) = path.symlink_metadata() else {
         return 0;
     };
+    let size = |m: &fs::Metadata| if counted(m) { m.len() } else { 0 };
     if m.is_file() {
-        return if counted(&m) { m.len() } else { 0 };
+        return size(&m);
     }
-    if !m.is_dir() {
-        return 0;
+    let mut dirs = Vec::new();
+    if m.is_dir() {
+        dirs.push(path.to_owned());
     }
-    fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| size_where(&entry.path(), counted))
-        .fold(0, u64::saturating_add)
+    let mut total = 0u64;
+    let mut unread = None;
+    while let Some(dir) = dirs.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // A running job can remove its files meanwhile.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                unread.get_or_insert(err);
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            // This does not follow links.
+            let Ok(m) = entry.metadata() else {
+                continue;
+            };
+            if m.is_file() {
+                total = total.saturating_add(size(&m));
+            } else if m.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    if let Some(err) = unread {
+        eprintln!(
+            "compute: {} takes more space than counted, since part of it cannot be read: {err}",
+            path.display()
+        );
+    }
+    total
 }
 
 /// The size of the files in the working tree of the job in DIR that may
