@@ -78,7 +78,28 @@ pub fn upload_lock(root: &Path) -> io::Result<File> {
     )
 }
 
+// Whether the tree at PATH was REMOVED. One that cannot be must not keep others
+// from making room, so say so and note it in FAILED.
+fn removed(path: &Path, removed: io::Result<()>, failed: &mut bool) -> bool {
+    if let Err(err) = &removed {
+        eprintln!("compute: cannot remove {}: {err}", path.display());
+        *failed = true;
+    }
+    removed.is_ok()
+}
+
+/// Remove what is abandoned, and under disk pressure what is safe elsewhere.
+/// Fails at the end if any of it could not be removed.
 pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
+    let mut failed = false;
+    make_room(root, scheduler, &mut failed)?;
+    if failed {
+        return Err(io::Error::other("some trees could not be removed"));
+    }
+    Ok(())
+}
+
+fn make_room(root: &Path, scheduler: bool, failed: &mut bool) -> io::Result<()> {
     if scheduler {
         crate::events::expire(root)?;
         crate::history::expire(root)?;
@@ -108,36 +129,45 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let (name, changed) = (entry.file_name(), entry.metadata()?.ctime());
-            let name = name.to_string_lossy();
-            if stale_upload(&name, changed, now) {
-                crate::btrfs::remove(&entry.path())?;
+            let meta = match entry.metadata() {
+                // Retiring kept inputs also removes what is left of earlier ones.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            let (name, changed) = (entry.file_name(), meta.ctime());
+            let (name, path) = (name.to_string_lossy(), entry.path());
+            let gone = if stale_upload(&name, changed, now) || stale_offer(&name, changed, now) {
+                crate::btrfs::remove(&path)
             } else if !scheduler && stale_snapshot(&name, changed, now) {
-                crate::transfer::discard(&entry.path())?;
+                crate::transfer::discard(&path)
             } else if !scheduler && stale_input(&name, changed, now) && !is_needed(&name, &needed) {
-                retire_input(root, &name)?;
-            } else if stale_offer(&name, changed, now) {
-                crate::btrfs::remove(&entry.path())?;
+                retire_input(root, &name)
             } else {
                 continue;
+            };
+            if removed(&path, gone, failed) {
+                spent = false;
             }
-            spent = false;
         }
         // Kept inputs and offers only save transfers, so they go first.
         if !scheduler && crate::storage::available(root)? == 0 {
             for entry in fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()? {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !entry.file_type()?.is_dir() {
+                let (name, path) = (entry.file_name(), entry.path());
+                let name = name.to_string_lossy();
+                // Again, it may be gone by now.
+                if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
                     continue;
                 }
-                if stale_input(&name, 0, i64::MAX) && !is_needed(&name, &needed) {
-                    retire_input(root, &name)?;
+                let gone = if stale_input(&name, 0, i64::MAX) && !is_needed(&name, &needed) {
+                    retire_input(root, &name)
                 } else if stale_offer(&name, 0, i64::MAX) {
-                    crate::btrfs::remove(&entry.path())?;
+                    crate::btrfs::remove(&path)
                 } else {
                     continue;
+                };
+                if removed(&path, gone, failed) {
+                    spent = false;
                 }
-                spent = false;
             }
         }
     }
@@ -169,8 +199,9 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
         };
         for name in copies {
             let path = dir.join(name);
-            if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                crate::btrfs::remove(&path)?;
+            if path.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && removed(&path, crate::btrfs::remove(&path), failed)
+            {
                 spent = false;
             }
         }
@@ -191,7 +222,8 @@ pub fn run(root: &Path, scheduler: bool) -> io::Result<()> {
         }
         kept.sort();
         for (_, _, name) in kept {
-            retire_input(root, &name)?;
+            let gone = retire_input(root, &name);
+            removed(&root.join(&name), gone, failed);
             crate::transfer::sync(root)?;
             if crate::storage::available(root)? > 0 {
                 break;

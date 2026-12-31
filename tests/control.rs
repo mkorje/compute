@@ -2100,6 +2100,77 @@ fn a_job_may_leave_a_tree_deeper_than_files_can_be_open() {
 }
 
 #[test]
+fn kept_inputs_go_with_what_an_interrupted_removal_left() {
+    let q = Queue::new("retired");
+    // The filesystem decides which of the two is listed first.
+    let names: Vec<_> = (71..79)
+        .map(|n| (n, format!(".input-q-{n:020}")))
+        .flat_map(|(n, name)| {
+            let left = format!("{name}.removed");
+            if n % 2 == 0 {
+                [left, name]
+            } else {
+                [name, left]
+            }
+        })
+        .collect();
+    for name in &names {
+        fs::create_dir_all(q.0.join(name).join("tree")).unwrap();
+    }
+    let output = q
+        .compute(&["queue-reclaim"])
+        .env("COMPUTE_CAPACITY", "diskReserve=999999999")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(names.iter().all(|name| !q.0.join(name).exists()));
+}
+
+#[test]
+fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let q = Queue::new("stubborn");
+    let [(first, stubborn), (_, other), (_, last)] =
+        [(); 3].map(|()| q.submit(&["--no-checkpoint", "--", "true"]));
+    for dir in [&stubborn, &other, &last] {
+        let id = dir.file_name().unwrap();
+        fs::write(dir.join("result"), "completed").unwrap();
+        fs::remove_file(q.0.join("pending").join(id)).unwrap();
+    }
+    for dir in [&stubborn, &other] {
+        fs::write(dir.join("delivery"), "").unwrap();
+        fs::write(dir.join("collected"), "").unwrap();
+    }
+    let sealed = stubborn.join("work/sealed");
+    fs::create_dir(&sealed).unwrap();
+    fs::write(sealed.join("file"), "").unwrap();
+    let mode = |mode| fs::set_permissions(&sealed, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    // Nothing stops root.
+    if fs::write(sealed.join("probe"), "").is_err() {
+        let output = q
+            .compute(&["queue-reclaim"])
+            .env("COMPUTE_CAPACITY", "diskReserve=999999999")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(&format!("{first}/work")), "{said}");
+        assert!(sealed.exists() && !other.join("work").exists());
+        sleep(Duration::from_secs(1));
+        let output = q
+            .compute(&["clean", "--older-than", "1s"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(&format!("cannot remove {first}")), "{said}");
+        assert!(sealed.exists() && !other.exists() && !last.exists());
+    }
+    mode(0o755);
+}
+
+#[test]
 fn a_running_job_can_be_fetched_from_a_stable_copy() {
     let q = Queue::new("snapshot");
     let script =

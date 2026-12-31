@@ -1026,6 +1026,7 @@ pub fn clean(age: &str) -> Result<()> {
         Default::default()
     };
     let root = queue::root();
+    let mut failed = false;
     for id in queue::ids(&root)? {
         let d = root.join(&id);
         if !pinned.contains(&id)
@@ -1040,9 +1041,17 @@ pub fn clean(age: &str) -> Result<()> {
             if lock.try_lock().is_err() {
                 continue;
             }
-            crate::btrfs::remove(&d)?;
-            println!("{id}");
+            match crate::btrfs::remove(&d) {
+                Ok(()) => println!("{id}"),
+                Err(err) => {
+                    eprintln!("compute: cannot remove {id}: {err}");
+                    failed = true;
+                }
+            }
         }
+    }
+    if failed {
+        return Err("some jobs could not be removed".into());
     }
     Ok(())
 }

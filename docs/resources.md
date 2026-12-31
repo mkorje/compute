@@ -455,7 +455,8 @@ pressure both of these go at once. If space is still short, working trees
 and checkpoints of jobs whose results are safely collected go too. Inputs
 that a worker keeps [longer](jobs.md#inputs-and-outputs) for a job
 submitted with `--release-input` go only in a run that finds nothing else
-to remove.
+to remove. What cannot be removed does not keep the rest: the journal of
+`compute-reclaim`, or `compute-scheduler-reclaim`, names it.
 
 ### Btrfs storage
 
