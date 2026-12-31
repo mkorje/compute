@@ -49,6 +49,18 @@ int cuCheckpointProcessRestore(int pid, void *args) {
 }
 "##;
 
+/// Fails the call whose number FAIL holds.
+const CALLOC: &str = r##"
+#include <stdlib.h>
+
+void *__real_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size) {
+    static int calls;
+    const char *fail = getenv("FAIL");
+    return fail && ++calls == atoi(fail) ? NULL : __real_calloc(count, size);
+}
+"##;
+
 struct Driver(PathBuf);
 
 impl Driver {
@@ -58,18 +70,23 @@ impl Driver {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("driver.c"), DRIVER).unwrap();
+        fs::write(dir.join("calloc.c"), CALLOC).unwrap();
         let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cuda.c");
-        for (source, output, options) in [
+        for (sources, output, options) in [
             (
-                dir.join("driver.c"),
+                vec![dir.join("driver.c")],
                 "libcuda.so.1",
                 &["-shared", "-fPIC"][..],
             ),
-            (helper, "compute-cuda", &["-Wall", "-Wextra", "-Werror"]),
+            (
+                vec![helper, dir.join("calloc.c")],
+                "compute-cuda",
+                &["-Wall", "-Wextra", "-Werror", "-Wl,--wrap=calloc"],
+            ),
         ] {
             let built = Command::new("cc")
                 .args(options)
-                .arg(source)
+                .args(sources)
                 .arg("-o")
                 .arg(dir.join(output))
                 .status()
@@ -96,14 +113,18 @@ impl Driver {
     }
 
     fn run(&self, action: &str) -> Output {
-        Command::new(self.0.join("compute-cuda"))
+        self.helper(action).output().unwrap()
+    }
+
+    fn helper(&self, action: &str) -> Command {
+        let mut helper = Command::new(self.0.join("compute-cuda"));
+        helper
             .args([action, "1", "2", "3"])
             // The driver has never heard of this one.
             .args((action == "suspend").then_some("4"))
             .env("LD_LIBRARY_PATH", &self.0)
-            .env("DRIVER", &self.0)
-            .output()
-            .unwrap()
+            .env("DRIVER", &self.0);
+        helper
     }
 
     /// The exit status of a suspension and the processes it leaves parked.
@@ -145,4 +166,30 @@ fn a_suspension_names_the_processes_that_it_leaves_parked() {
     assert_eq!(driver.states(), "202");
     assert!(driver.run("resume").status.success());
     assert_eq!(driver.states(), "000");
+}
+
+#[test]
+fn a_helper_without_memory_leaves_every_process_alone() {
+    let driver = Driver::new("memory");
+    for (action, before, after) in [("suspend", 0, "222"), ("resume", 2, "000")] {
+        for pid in 1..=3 {
+            driver.set(pid, before);
+        }
+        let mut failures = 0;
+        loop {
+            let fail = (failures + 1).to_string();
+            let output = driver.helper(action).env("FAIL", fail).output().unwrap();
+            if output.status.success() {
+                break;
+            }
+            failures += 1;
+            let why = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{why}");
+            assert_eq!(why, "compute-cuda: out of memory\n");
+            assert!(output.stdout.is_empty());
+            assert_eq!(driver.states(), before.to_string().repeat(3));
+        }
+        assert_ne!(failures, 0);
+        assert_eq!(driver.states(), after);
+    }
 }

@@ -7,8 +7,9 @@
 // suspend skips processes that do not use CUDA and prints each PID whose
 // state is in host memory at the end. If one fails, it resumes the others
 // that it suspended, and the exit status is 1. Those it still prints could
-// not go back, or were suspended before. Exit status 3 means there is no
-// usable driver, so no process can be using CUDA.
+// not go back, or were suspended before. Without memory it touches nothing,
+// prints no PID and exits with 1 too. Exit status 3 means there is no usable
+// driver, so no process can be using CUDA.
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +59,13 @@ int main(int argc, char **argv) {
     }
     int count = argc - 2;
     int *pids = calloc(count + 1, sizeof(int));
+    // Allocate and check everything before any state moves. A failure after
+    // that would strand state in host memory that compute never hears of.
+    char *moved = calloc(count + 1, 1);
+    if (!pids || !moved) {
+        fprintf(stderr, "compute-cuda: out of memory\n");
+        return 1;
+    }
     for (int i = 0; i < count; i++) {
         char *end;
         long pid = strtol(argv[i + 2], &end, 10);
@@ -97,7 +105,6 @@ int main(int argc, char **argv) {
     }
 
     int done = 0, failed = 0;
-    char *moved = calloc(count + 1, 1);
     for (int i = 0; i < count; i++) {
         int state;
         if (get_state(pids[i], &state) != 0) {
