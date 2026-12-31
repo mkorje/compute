@@ -348,6 +348,10 @@ All client jobs go through one scheduler.
   /proc entry, which Landlock hides from a nested domain, so a DMTCP
   job's supervisor enters the job's domain itself once it has restored
   the job's tree. A CRIU job's warden enters it too.
+- The job can replace anything below its engine's state with a symlink, so
+  the drain, ExecStop and the controls, which run outside its sandbox, only
+  read there. They rename or remove that state as a whole. Leave every other
+  change to the job's supervisor, which cannot write to other jobs.
 - libcuda names its threads through /proc, and the CUDA checkpoint API
   finds a process by those threads, so a job may write existing /proc
   files, but only where /proc hides processes it cannot trace, as with

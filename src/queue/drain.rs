@@ -1275,7 +1275,6 @@ fn settle(root: &Path, id: &str, result: &str) -> Result<()> {
             publish(&dir, "retries", (retries + 1).to_string().as_bytes())?;
             let state = dir.join("compute");
             if state.exists() {
-                crate::roots::release(&state.join("jobs/task"))?;
                 fs::rename(&state, dir.join(format!("failed-{retries}")))?;
             }
             for name in [
@@ -1340,5 +1339,29 @@ mod tests {
         drop(usage);
         child.wait().unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_job_that_ends_cannot_lead_the_drain_to_another() {
+        let root = std::env::temp_dir().join(format!("compute-settle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let id = "q-01797914845536547937";
+        let (dir, other) = (root.join(id), root.join("other"));
+        fs::create_dir_all(root.join("pending")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir_all(other.join("roots")).unwrap();
+        fs::write(other.join("roots/path"), "").unwrap();
+        let job = crate::queue::tests::submission(&["--retries", "1", "--", "true"]).unwrap();
+        fs::write(dir.join("command"), job.encode()).unwrap();
+        // First the job is tried again, then it ends.
+        for finished in [false, true] {
+            // A job can replace what lies below its engine's state.
+            fs::create_dir_all(dir.join("compute/jobs")).unwrap();
+            std::os::unix::fs::symlink(&other, dir.join("compute/jobs/task")).unwrap();
+            settle(&root, id, "failed").unwrap();
+            assert_eq!(dir.join("result").exists(), finished);
+            assert!(other.join("roots/path").exists());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }
