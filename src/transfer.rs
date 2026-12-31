@@ -661,6 +661,33 @@ fn copy_out(
     copied
 }
 
+// The files the scheduler collects from a finished job.
+const COLLECTED: [&str; 23] = [
+    "log",
+    "result",
+    "exit",
+    "runtime_ms",
+    "cpu_us",
+    "peak_bytes",
+    "peak_held_bytes",
+    "peak_vram_bytes",
+    "peak_cpu_percent",
+    "disk_bytes",
+    "cpu_starved_ms",
+    "cpu_energy_j",
+    "gpu_energy_j",
+    "restores",
+    "retries",
+    "rerun",
+    "signal",
+    "oom",
+    "started_at",
+    "finished_at",
+    "start_error",
+    "report",
+    "engine",
+];
+
 pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
     // Should the worker refuse to link after all, receive stops at the reserve.
     let linked = crate::scheduler::inputs(dir).is_some();
@@ -668,37 +695,12 @@ pub fn collect(host: &str, id: &str, dir: &Path) -> Result<()> {
     let claim = crate::storage::admit(dir, &upload_token()?, bytes)?;
     let source = location(queue::DEFAULT_ROOT, Some(host.as_ref()), &format!("{id}/"))?;
     let mut metadata = Command::new("rsync");
+    metadata.args(["-rltp", "--safe-links", "--fsync"]);
+    for name in COLLECTED {
+        metadata.arg(format!("--include={name}"));
+    }
     metadata
-        .args([
-            "-rltp",
-            "--safe-links",
-            "--fsync",
-            "--include=log",
-            "--include=result",
-            "--include=exit",
-            "--include=runtime_ms",
-            "--include=cpu_us",
-            "--include=peak_bytes",
-            "--include=peak_held_bytes",
-            "--include=peak_vram_bytes",
-            "--include=peak_cpu_percent",
-            "--include=disk_bytes",
-            "--include=cpu_starved_ms",
-            "--include=cpu_energy_j",
-            "--include=gpu_energy_j",
-            "--include=restores",
-            "--include=retries",
-            "--include=rerun",
-            "--include=signal",
-            "--include=oom",
-            "--include=started_at",
-            "--include=finished_at",
-            "--include=start_error",
-            "--include=report",
-            "--include=engine",
-            "--exclude=*",
-            "--",
-        ])
+        .args(["--exclude=*", "--"])
         .arg(&source)
         .arg(dir.join("received"));
     receive(&mut metadata, dir, None)?;
