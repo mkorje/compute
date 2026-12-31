@@ -642,6 +642,9 @@ pkgs.testers.runNixOSTest {
                 as_tester(f"compute worker pause {doomed.removeprefix(f'{queue}/')}")
                 wait(f"grep -q 'cannot checkpoint for pause' {doomed}/log")
                 wait(f"grep -q 'suspended in memory' {doomed}/log")
+                count = f"wc -l < {doomed}/work/numbers"
+                counted = worker.succeed("sleep 1", count)
+                t.assertEqual(worker.succeed("sleep 2", count), counted)
                 as_tester(f"compute worker resume {doomed.removeprefix(f'{queue}/')}")
                 wait(f"grep -q 'compute: resumed' {doomed}/log")
             # Grow between two dumps, since a DMTCP job that is killed during

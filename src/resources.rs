@@ -150,11 +150,17 @@ impl Budget {
         held_in(&self.path)
     }
 
-    /// Freeze or thaw every process of the job. Freezing returns once the
-    /// kernel reports the whole group frozen.
-    pub fn freeze(&self, frozen: bool) -> io::Result<()> {
+    /// Have the kernel freeze or thaw every process of the job. One that is
+    /// waiting for the disk, for example, only freezes after that.
+    pub fn hold(&self, frozen: bool) -> io::Result<()> {
         let control = self.path.join("cgroup.freeze");
-        fs::write(&control, if frozen { "1" } else { "0" })?;
+        fs::write(control, if frozen { "1" } else { "0" })
+    }
+
+    /// The same, but freezing returns once the kernel reports the whole group
+    /// frozen.
+    pub fn freeze(&self, frozen: bool) -> io::Result<()> {
+        self.hold(frozen)?;
         if !frozen {
             return Ok(());
         }
@@ -165,7 +171,7 @@ impl Budget {
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
-                let _ = fs::write(&control, "0");
+                let _ = self.hold(false);
                 return Err(io::Error::other("the job's processes did not freeze"));
             }
             std::thread::sleep(std::time::Duration::from_millis(10));

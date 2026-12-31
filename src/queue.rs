@@ -2305,7 +2305,8 @@ fn watch(
                 eprintln!("compute: cannot compare a job with its expected size: {err}");
             }
             if crate::storage::check(root, 0).is_err() {
-                supervise::signal_all(supervise::SIGSTOP)?;
+                let group = usage.group().filter(|_| criu);
+                halt(group, true)?;
                 note(dir, "disk reserve reached, suspended without checkpoint");
                 while crate::storage::check(root, 0).is_err() {
                     if dir.join("cancel").exists() {
@@ -2315,7 +2316,7 @@ fn watch(
                     crate::faults::collect(dir);
                     std::thread::sleep(Duration::from_secs(1));
                 }
-                supervise::signal_all(supervise::SIGCONT)?;
+                halt(group, false)?;
                 note(dir, "disk space recovered");
             }
         }
@@ -2394,7 +2395,9 @@ fn watch(
             if criu {
                 mirror_pause(root, &mut mirrored)?;
             }
-            if let Some(outcome) = pause_running(root, dir, child, checkpointed, pause, usage)? {
+            if let Some(outcome) =
+                pause_running(root, dir, child, checkpointed, criu, pause, usage)?
+            {
                 return Ok(outcome);
             }
         }
@@ -2730,12 +2733,29 @@ fn give_up_gpu(root: &Path, dir: &Path, child: &mut Child) -> Result<Option<Outc
     Ok(Some(Outcome::Paused))
 }
 
+/// Stop or continue the job's processes. Where /proc hides the warden of a
+/// CRIU job from this process, it cannot find the job below that, so such a
+/// job has to give its GROUP.
+fn halt(group: Option<&crate::resources::Budget>, stop: bool) -> Result<()> {
+    if stop {
+        supervise::signal_all(supervise::SIGSTOP)?;
+    }
+    if let Some(group) = group {
+        group.hold(stop)?;
+    }
+    if !stop {
+        supervise::signal_all(supervise::SIGCONT)?;
+    }
+    Ok(())
+}
+
 // Checkpoint and stop a job to free its memory, or else suspend it in place.
 fn pause_running(
     root: &Path,
     dir: &Path,
     child: &mut Child,
     checkpointed: bool,
+    criu: bool,
     Pause { gpu, evicting }: Pause,
     usage: &mut crate::jobs::Usage<'_>,
 ) -> Result<Option<Outcome>> {
@@ -2800,7 +2820,8 @@ fn pause_running(
     } else {
         Some(Vec::new())
     };
-    supervise::signal_all(supervise::SIGSTOP)?;
+    let group = usage.group().filter(|_| criu);
+    halt(group, true)?;
     crate::rerun::suspended(dir, true);
     note(dir, "suspended in memory");
     // A job held for the sake of others, or until the worker's hours or mains
@@ -2836,9 +2857,9 @@ fn pause_running(
         if suspended.is_none() && Instant::now() >= retry {
             retry = Instant::now() + Duration::from_secs(5);
             // The driver needs the job's threads to answer while it parks.
-            supervise::signal_all(supervise::SIGCONT)?;
+            halt(group, false)?;
             suspended = release(usage.sample_gpu());
-            supervise::signal_all(supervise::SIGSTOP)?;
+            halt(group, true)?;
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -2855,12 +2876,7 @@ fn pause_running(
         crate::criu::Helper::Drain { pid, state: dir },
         footprint,
         |run| {
-            let signal = if run {
-                supervise::SIGCONT
-            } else {
-                supervise::SIGSTOP
-            };
-            let _ = supervise::signal_all(signal);
+            let _ = halt(group, !run);
         },
         || {
             spare();
@@ -2874,7 +2890,7 @@ fn pause_running(
     match restored {
         Ok(true) => note(dir, "resumed"),
         Ok(false) if dir.join("cancel").exists() => return cancel_running(dir, child).map(Some),
-        Ok(false) => supervise::signal_all(supervise::SIGCONT)?,
+        Ok(false) => halt(group, false)?,
         Err(err) => {
             supervise::kill_all(child)?;
             return Err(err);

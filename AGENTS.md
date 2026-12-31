@@ -455,6 +455,10 @@ All client jobs go through one scheduler.
   There /proc hides the job's processes and the CUDA driver refuses its
   requests, as a GPU experiment showed, so the warden lists and signals
   the job's processes and runs the CUDA helper.
+- The module's ProtectProc hides the keeper and wardens from the drain too,
+  and with them the job below, so the drain's signals reach only the job's
+  supervisor. Suspend a CRIU job by freezing its cgroup as well, and expect
+  its processes to be gone only once the cgroup is.
 - compute refuses a job whose command and records disagree on whether it
   uses CRIU. CRIU restores image capabilities unchecked, so
   compute-keeper, run as the pre-resume script, kills restored processes
