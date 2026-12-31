@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::reboot::Phase;
+use crate::sys::{O_NOFOLLOW, O_NONBLOCK};
 
 pub use admit::{Capacity, End, capacity, rank};
 use admit::{Starts, queued};
@@ -65,22 +66,6 @@ pub fn is_token(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-// Not every architecture shares the generic value.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "powerpc",
-    target_arch = "powerpc64"
-))]
-pub const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(not(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "powerpc",
-    target_arch = "powerpc64"
-)))]
-pub const O_NOFOLLOW: i32 = 0o400_000;
-
 /// The file where a job reports one line of progress, as $COMPUTE_PROGRESS.
 pub const PROGRESS: &str = "report";
 /// The VRAM a GPU job last occupied, in bytes. Parking and dumps move this
@@ -124,9 +109,6 @@ pub fn exited_vram(dir: &Path, living: Option<&[u32]>) -> u64 {
         })
         .sum()
 }
-
-// Shared by x86, Arm, RISC-V and PowerPC.
-pub const O_NONBLOCK: i32 = 0o4000;
 
 /// Open a regular file in a job directory. A job can plant a symlink or a
 /// FIFO there, and controls and the drain run outside the job's sandbox, so

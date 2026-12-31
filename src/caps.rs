@@ -10,6 +10,8 @@ use std::ffi::{c_int, c_ulong};
 use std::fs;
 use std::io;
 
+use crate::sys::prctl;
+
 #[repr(C)]
 struct Header {
     version: u32,
@@ -25,7 +27,6 @@ struct Data {
 }
 
 unsafe extern "C" {
-    fn prctl(option: c_int, ...) -> c_int;
     fn capget(header: *mut Header, data: *mut Data) -> c_int;
     fn capset(header: *mut Header, data: *const Data) -> c_int;
 }

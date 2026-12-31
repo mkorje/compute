@@ -12,9 +12,11 @@
 //! capabilities would not reach into a user namespace. Downtime passes like
 //! a suspend that the job never sees, while CLOCK_REALTIME still follows
 //! the host.
-use std::ffi::{CStr, c_char, c_int, c_long, c_void};
+use std::ffi::{CStr, c_char, c_int, c_long};
 use std::fmt::Write;
 use std::io;
+
+use crate::sys::{O_CLOEXEC, O_WRONLY, close, write};
 
 #[repr(C)]
 struct Timespec {
@@ -26,8 +28,6 @@ unsafe extern "C" {
     fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
     fn unshare(flags: c_int) -> c_int;
     fn open(path: *const c_char, flags: c_int, ...) -> c_int;
-    fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
-    fn close(fd: c_int) -> c_int;
     fn getuid() -> u32;
     fn getgid() -> u32;
 }
@@ -36,8 +36,6 @@ const CLOCK_MONOTONIC: c_int = 1;
 const CLOCK_BOOTTIME: c_int = 7;
 const CLONE_NEWTIME: c_int = 0x80;
 const CLONE_NEWUSER: c_int = 0x1000_0000;
-const O_WRONLY: c_int = 1;
-const O_CLOEXEC: c_int = 0o2_000_000;
 const NANOS: i128 = 1_000_000_000;
 // The kernel keeps a namespace's clocks below half of KTIME_MAX.
 const LIMIT: i128 = (i64::MAX as i128 / NANOS / 2) * NANOS;

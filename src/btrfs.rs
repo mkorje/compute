@@ -14,15 +14,14 @@ use std::{
     process::Command,
 };
 
+use crate::sys::{O_CLOEXEC, O_NOFOLLOW, O_PATH, openat};
+
 unsafe extern "C" {
-    fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     fn unlinkat(dir: c_int, path: *const c_char, flags: c_int) -> c_int;
     fn renameat(from: c_int, old: *const c_char, to: c_int, new: *const c_char) -> c_int;
 }
 
 const AT_REMOVEDIR: c_int = 0x200;
-const O_CLOEXEC: c_int = 0o2_000_000;
-const O_PATH: c_int = 0o10_000_000;
 
 /// How many levels of a tree to remove at once, each of which takes two
 /// descriptors.
@@ -115,7 +114,7 @@ fn open_dir_at(dir: &File, name: &CStr) -> io::Result<File> {
         openat(
             dir.as_raw_fd(),
             name.as_ptr(),
-            O_PATH | crate::queue::O_NOFOLLOW | O_CLOEXEC,
+            O_PATH | O_NOFOLLOW | O_CLOEXEC,
         )
     };
     if fd < 0 {

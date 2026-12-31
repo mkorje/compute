@@ -1,6 +1,7 @@
 //! Durable job metadata and management commands for the local worker.
 use crate::energy;
 use crate::queue::{self, publish};
+use crate::sys;
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -1115,21 +1116,6 @@ fn exit_code(dir: &Path) -> i32 {
     }
 }
 
-#[repr(C)]
-struct PollFd {
-    fd: std::ffi::c_int,
-    events: std::ffi::c_short,
-    revents: std::ffi::c_short,
-}
-
-unsafe extern "C" {
-    fn poll(
-        fds: *mut PollFd,
-        count: std::ffi::c_ulong,
-        timeout: std::ffi::c_int,
-    ) -> std::ffi::c_int;
-}
-
 /// The exit status of a command whose reader went away, as after SIGPIPE.
 pub const READER_GONE: i32 = 141;
 
@@ -1137,15 +1123,15 @@ pub const READER_GONE: i32 = 141;
 /// of a command's pipes when the client's channel closes, so a remote
 /// command that writes nothing for a while can still notice and exit.
 pub fn reader_gone() -> bool {
-    const POLLERR: std::ffi::c_short = 0x8;
-    const POLLHUP: std::ffi::c_short = 0x10;
-    let mut out = PollFd {
+    const POLLERR: i16 = 0x8;
+    const POLLHUP: i16 = 0x10;
+    let mut out = sys::PollFd {
         fd: 1,
         events: 0,
         revents: 0,
     };
     // SAFETY: one valid pollfd and a zero timeout.
-    unsafe { poll(&mut out, 1, 0) == 1 && out.revents & (POLLERR | POLLHUP) != 0 }
+    unsafe { sys::poll(&mut out, 1, 0) == 1 && out.revents & (POLLERR | POLLHUP) != 0 }
 }
 
 /// Wait until every job, or with ANY the first of them, has finished. With

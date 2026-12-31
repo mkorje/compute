@@ -113,7 +113,7 @@ fn executable(file: &Path) -> bool {
 fn open(path: &Path) -> io::Result<File> {
     let file = File::options()
         .read(true)
-        .custom_flags(crate::queue::O_NONBLOCK)
+        .custom_flags(crate::sys::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());

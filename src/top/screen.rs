@@ -3,6 +3,8 @@ use std::ffi::{c_int, c_ulong};
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::sys::ioctl;
+
 /// The C library's struct termios, which is the same on every architecture
 /// that runs NixOS.
 #[repr(C)]
@@ -26,7 +28,6 @@ unsafe extern "C" {
     fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int;
     fn tcsetattr(fd: c_int, when: c_int, attributes: *const Termios) -> c_int;
     fn cfmakeraw(attributes: *mut Termios);
-    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn signal(number: c_int, handler: extern "C" fn(c_int)) -> usize;
 }
 

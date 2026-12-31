@@ -110,6 +110,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/criu.rs`, `src/cuda.c` | CRIU checkpoints and CUDA state |
 | `src/clock.rs`, `src/compat.rs`, `src/stall.rs` | A restored job's clocks, what changed on its host, and restores that hang |
 | `src/bin/compute-keeper.rs`, `src/keeper.rs`, `src/caps.rs` | The CRIU helper that holds capabilities |
+| `src/sys.rs` | What several modules need of the C library |
 | `src/landlock.rs`, `src/gate.rs` | The job sandbox and the SSH forced command |
 | `src/pressure.rs`, `src/pressure/gpu.rs` | The resource monitor |
 | `src/energy.rs` | The energy that a job uses |

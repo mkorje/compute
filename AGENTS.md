@@ -24,6 +24,8 @@ there and out of the repository, which should suit any fleet.
   CLAUDE.md a relative symlink to AGENTS.md. Keep reusable NixOS and Home
   Manager modules in this flake, and host configuration outside it.
 - Prefer general fixes to special cases for a single symptom.
+- compute has no dependencies. Declare a C function in the module that needs
+  it, and move it to src/sys.rs once a second one does.
 - Ask before suspending, rebooting or deploying to a real machine, and
   before commands that reach a whole fleet, such as `compute pause`
   without --host. If COMPUTE_SCHEDULER is set in your shell, a development

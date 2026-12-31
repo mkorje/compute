@@ -111,11 +111,8 @@ struct Follower(Child);
 
 impl Drop for Follower {
     fn drop(&mut self) {
-        unsafe extern "C" {
-            fn kill(pid: c_int, signal: c_int) -> c_int;
-        }
         // SAFETY: the child has not been waited for, so the group is its own.
-        unsafe { kill(-(self.0.id() as c_int), crate::supervise::SIGKILL) };
+        unsafe { crate::sys::kill(-(self.0.id() as c_int), crate::supervise::SIGKILL) };
         let _ = self.0.wait();
     }
 }
