@@ -41,14 +41,22 @@ pub fn adopt_orphans() -> io::Result<()> {
     }
 }
 
-// The state and parent of PID, unless it has vanished.
+// The state and parent of PID, unless it has vanished. One whose main thread
+// has ended looks like a zombie, but lives on in its other threads.
 fn stat(pid: c_int) -> Option<(u8, c_int)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name is parenthesized and may contain spaces or parentheses.
     let (_, rest) = stat.rsplit_once(')')?;
     let mut fields = rest.split_whitespace();
     let state = fields.next()?.as_bytes()[0];
-    Some((state, fields.next()?.parse().ok()?))
+    let parent = fields.next()?.parse().ok()?;
+    let threads: u32 = fields.nth(15)?.parse().ok()?;
+    let state = if state == b'Z' && threads > 1 {
+        b'S'
+    } else {
+        state
+    };
+    Some((state, parent))
 }
 
 /// Whether PID is a child of this process. Its PID cannot be reused until
