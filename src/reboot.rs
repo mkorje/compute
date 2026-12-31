@@ -402,7 +402,7 @@ fn drain(root: &Path, plan: &Plan, poll: Duration) -> Result<Drained> {
                     &root.join(&job.id),
                     &format!("the worker is about to reboot for an update, which {ends} this job"),
                 );
-                println!("{} {lost}, since it has no checkpoint", job.id);
+                println!("{} {lost}, since it {}", job.id, unsaved(job));
             }
             renew(root, Phase::Leaving, LEAVING)?;
             println!("Ready to reboot");
@@ -427,13 +427,18 @@ fn span(length: Duration) -> String {
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
-/// Say in the journal and in the job's log that the reboot waits for JOB.
-fn tell(root: &Path, job: &queue::Exposed, plan: &Plan) {
-    let why = if job.checkpointed {
+/// Why JOB would not survive a reboot, as in "it has no checkpoints".
+fn unsaved(job: &queue::Exposed) -> &'static str {
+    if job.checkpointed {
         "has saved no checkpoint yet"
     } else {
         "has no checkpoints"
-    };
+    }
+}
+
+/// Say in the journal and in the job's log that the reboot waits for JOB.
+fn tell(root: &Path, job: &queue::Exposed, plan: &Plan) {
+    let why = unsaved(job);
     let limit = match plan.deadline {
         Some(limit) => format!("for at most {}", span(limit)),
         None if plan.window.is_some() => "until its time for reboots is over".into(),

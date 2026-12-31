@@ -103,12 +103,12 @@ default, null, sets no limit. The job's log says from the start of the wait
 that it would not survive the reboot and how long the worker waits. A lost job
 ends as `interrupted (the worker rebooted for an update)` and is not retried,
 unless it was to have checkpoints and no [engine](checkpoints.md) could save
-its program. `journalctl -u compute-reboot` names it too. One that takes
-checkpoints but could not save its first in time ends as `failed (the worker
-rebooted for an update before the first checkpoint)`, unless it has a retry
-left. A job without a checkpoint that is paused, by you or by the worker's
-hours, can neither finish nor save one, so without a deadline the worker waits
-for that as well.
+its program. `journalctl -u compute-reboot` names it too, and says whether it
+has no checkpoints or has saved none yet. One that takes checkpoints but could
+not save its first in time ends as `failed (the worker rebooted for an update
+before the first checkpoint)`, unless it has a retry left. A job without a
+checkpoint that is paused, by you or by the worker's hours, can neither finish
+nor save one, so without a deadline the worker waits for that as well.
 
 If `system.autoUpgrade.rebootWindow` is set, the worker drains and reboots only
 within it. If it closes before the jobs allow the reboot, the worker goes back

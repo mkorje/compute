@@ -1302,6 +1302,20 @@ fn a_reboot_waits_for_the_copy_that_belongs_to_a_checkpoint() {
 }
 
 #[test]
+fn a_reboot_says_why_it_may_end_a_job_that_takes_checkpoints() {
+    let q = Queue::new("reboot-unsaved");
+    let (id, job) = q.submit(&["--", "true"]);
+    // As its drain does while it runs.
+    fs::write(job.join("cores"), "").unwrap();
+    let lock = fs::File::open(&job).unwrap();
+    lock.lock().unwrap();
+    let (code, said) = ended(reboot(&q, &["--deadline", "1"]));
+    assert_eq!(code, Some(0), "{said}");
+    let why = format!("{id} may be lost, since it has saved no checkpoint yet");
+    assert!(said.contains(&why), "{said}");
+}
+
+#[test]
 fn a_reboot_that_is_no_longer_needed_is_called_off() {
     use std::os::unix::fs::symlink;
     let q = Queue::new("reboot-needless");
@@ -1334,7 +1348,8 @@ fn a_reboot_past_its_deadline_says_which_job_it_ends() {
     let (code, said) = ended(reboot(&q, &["--deadline", "2"]));
     assert_eq!(code, Some(0), "{said}");
     assert!(begun.elapsed() >= Duration::from_secs(2));
-    assert!(said.contains(&format!("{id} is lost")), "{said}");
+    let why = format!("{id} is lost, since it has no checkpoints");
+    assert!(said.contains(&why), "{said}");
     assert!(read(&running.join("log")).contains("at most 2 seconds"));
     // The machine goes down with the job.
     drain.kill().unwrap();
