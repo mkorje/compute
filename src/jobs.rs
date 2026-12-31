@@ -1115,11 +1115,6 @@ fn exit_code(dir: &Path) -> i32 {
     }
 }
 
-/// Wait until every job, or with ANY the first of them, has finished. With
-/// several jobs or ANY, report each finished job on its own line, as a JSON
-/// record with JSON. A single job prints only its JSON record, if asked.
-/// Returns the first nonzero exit status of the reported jobs, in the order
-/// given, or zero.
 #[repr(C)]
 struct PollFd {
     fd: std::ffi::c_int,
@@ -1153,6 +1148,11 @@ pub fn reader_gone() -> bool {
     unsafe { poll(&mut out, 1, 0) == 1 && out.revents & (POLLERR | POLLHUP) != 0 }
 }
 
+/// Wait until every job, or with ANY the first of them, has finished. With
+/// several jobs or ANY, report each finished job on its own line, as a JSON
+/// record with JSON. A single job prints only its JSON record, if asked.
+/// Returns the first nonzero exit status of the reported jobs, in the order
+/// given, or zero.
 pub fn wait(ids: &[&str], any: bool, json: bool) -> Result<i32> {
     let root = queue::root();
     for id in ids {
