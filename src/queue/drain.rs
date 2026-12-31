@@ -22,7 +22,7 @@ use super::pause::{
 use super::sandbox::{Confined, confine};
 use super::{
     CRIU, ENGINE, GPU_HELD, GPU_PARKED, GPU_WAIT, NO_ENGINE, PROGRESS, Result, Submission, begun,
-    decode, end_drain, engine_reason, finish, ids, load, nanos, note, open_job_file, parking,
+    decode, end_drain, engine_reason, finish, ids, load, nanos, note, now, open_job_file, parking,
     publish, read_job_file, read_job_text, remove_if_exists, root, timestamp,
 };
 
@@ -73,7 +73,7 @@ fn start_failed(root: &Path, id: &str, error: &str) -> Result<()> {
         }
         _ => return finish(root, id, &format!("failed to start ({error})")),
     };
-    let after = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + delay;
+    let after = now() + delay;
     publish(&dir, "not_before", after.to_string().as_bytes())?;
     Ok(())
 }

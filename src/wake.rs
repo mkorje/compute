@@ -1,12 +1,12 @@
 //! Wake workers with magic packets, and tell each that answers when
 //! compute woke it, so that it can return to the state it left.
 use crate::hours::{Closed, render, stretches};
+use crate::queue::now;
 use std::error::Error;
 use std::fs;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 // A worker that has not answered for this long was not woken by compute.
 const STALE: u64 = 3600;
@@ -44,12 +44,6 @@ pub fn send(name: &str) -> Result<(), Box<dyn Error>> {
         eprintln!("compute: cannot record the wake of {name}: {err}");
     }
     Ok(())
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 fn woken_dir() -> PathBuf {

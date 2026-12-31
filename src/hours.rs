@@ -2,7 +2,8 @@
 //! the worker's own clock and time zone, so a window keeps its wall-clock
 //! times when daylight saving starts or ends.
 use std::ffi::{c_char, c_int, c_long};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::queue::now;
 
 const DAY: u32 = 24 * 60;
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -60,12 +61,6 @@ fn local(time: u64) -> Option<Local> {
 fn refresh_zone() {
     // SAFETY: nothing in compute changes the environment while it runs.
     unsafe { tzset() }
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// A window that opens on some days of the week.

@@ -169,12 +169,16 @@ pub fn sync_job_dir(path: &Path) -> io::Result<()> {
     dir.sync_all()
 }
 
-/// Seconds since the Unix epoch, as recorded in job files.
-pub fn timestamp() -> String {
+/// The current time, in seconds since the Unix epoch.
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |t| t.as_secs())
-        .to_string()
+}
+
+/// Seconds since the Unix epoch, as recorded in job files.
+pub fn timestamp() -> String {
+    now().to_string()
 }
 
 /// Remove the file at PATH, and return whether there was one.
