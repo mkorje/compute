@@ -1280,138 +1280,156 @@ impl<'a> Supervisor<'a> {
                 shutdown::unregister();
                 return Ok(status);
             }
-            // A stop saves a job with parked state without returning it.
-            if !self.stop_requested() && (!self.parked.is_empty() || self.gpu_paused()) {
-                let started = Instant::now();
-                let mut short = false;
-                if self.parked.is_empty() {
-                    let pids = self.park();
-                    short = pids.is_none();
-                    self.parked = pids.unwrap_or_default();
-                    signal_job("stop");
-                    eprintln!("compute: suspended in memory");
-                } else {
-                    signal_job("stop");
-                }
-                let mut retry = Instant::now() + Duration::from_secs(5);
-                while self.gpu_paused() && !self.stop_requested() {
-                    std::thread::sleep(Duration::from_millis(200));
-                    if short && Instant::now() >= retry {
-                        retry = Instant::now() + Duration::from_secs(5);
-                        // The driver needs the job's threads to answer.
-                        signal_job("continue");
-                        let pids = self.park();
-                        short = pids.is_none();
-                        self.parked = pids.unwrap_or_default();
-                        signal_job("stop");
-                    }
-                }
-                self.held(None);
-                // Parked state waits stopped in host memory until the device
-                // has room, unless the unit stops first.
-                if !self.parked.is_empty() {
-                    match return_gpu(
-                        &self.parked,
-                        Helper::Warden,
-                        |living| {
-                            let exited =
-                                self.job.as_ref().map(|job| queue::exited_vram(job, living));
-                            self.footprint().saturating_sub(exited.unwrap_or(0))
-                        },
-                        run_or_stop,
-                        || self.hold(),
-                        || self.stop_requested(),
-                        |why| self.report(why),
-                    ) {
-                        Ok(true) => {
-                            self.parked.clear();
-                            mark_parked(self.dir, false);
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            signal_job("kill");
-                            shutdown::unregister();
-                            return Err(err);
-                        }
-                    }
-                }
-                self.pace.waited(started.elapsed());
-                if self.parked.is_empty() {
-                    signal_job("continue");
-                    if self.restoring {
-                        self.restoring = false;
-                        crate::snapshot::restored(self.dir);
-                    } else if !self.stop_requested() {
-                        eprintln!("compute: resumed");
-                    }
+            match self.pause().and_then(|()| self.save()) {
+                // A checkpoint takes a while, so look at the job again at once.
+                Ok(true) => {}
+                Ok(false) => std::thread::sleep(Duration::from_millis(200)),
+                // The job cannot go on.
+                Err(err) => {
+                    signal_job("kill");
+                    shutdown::unregister();
+                    return Err(err);
                 }
             }
-            // Each "stop" is a request of its own. The unit's own stop outlasts
-            // one that was refused, and must not ask again.
-            let asked = self
-                .runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime.join("stop").exists());
-            self.refused &= !asked && self.stop_requested();
-            let stop = self.stop_requested() && !self.refused;
-            let running = self.parked.is_empty();
-            let manual = running
-                && self
-                    .job
-                    .as_ref()
-                    .is_some_and(|job| fs::remove_file(job.join("checkpoint")).is_ok());
-            if stop || manual || (running && self.pace.due()) {
-                let room = crate::storage::checkpoint(self.dir)
-                    .map_err(|err| err.to_string())
-                    .and_then(|()| {
-                        // A pause can have parked only a part.
-                        let moves = if running {
-                            self.footprint()
-                        } else {
-                            on_device(Helper::Warden)
-                        };
-                        crate::resources::parking_room(moves)
-                            .map_err(|why| format!("GPU state {why}"))
-                    });
-                if let Err(err) = room {
-                    eprintln!("compute: skipping checkpoint: {err}");
-                    self.refuse(stop, &err);
-                    self.pace.done(false);
-                    continue;
-                }
-                // CRIU saves stopped processes as stopped.
-                if !running {
-                    signal_job("continue");
-                }
-                let saved = checkpoint(self.dir, !stop, &mut self.parked);
-                self.pace.done(matches!(saved, Ok(Saved::Yes)));
-                match saved {
-                    Ok(Saved::Yes) if stop => {
-                        mark(self.runtime.as_deref(), "stopped", "");
-                        // CRIU killed the job. Whoever asked now stops this process.
-                        loop {
-                            std::thread::sleep(Duration::from_millis(200));
-                        }
-                    }
-                    Ok(Saved::Yes) => {
-                        if manual {
-                            eprintln!("compute: manual checkpoint complete");
-                        }
-                    }
-                    Ok(Saved::No(err)) => {
-                        eprintln!("compute: checkpoint failed: {err}");
-                        self.refuse(stop, &err);
-                    }
-                    Err(err) => {
-                        signal_job("kill");
-                        shutdown::unregister();
-                        return Err(err);
-                    }
-                }
-                continue;
-            }
-            std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// Suspend the job while the GPU is paused, and return any GPU state that is
+    /// parked, also after a restore or a stop that failed. A new stop comes
+    /// first, and saves a job with parked state without returning it.
+    fn pause(&mut self) -> Result<()> {
+        if self.stop_requested() || (self.parked.is_empty() && !self.gpu_paused()) {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let mut short = false;
+        if self.parked.is_empty() {
+            let pids = self.park();
+            short = pids.is_none();
+            self.parked = pids.unwrap_or_default();
+            signal_job("stop");
+            eprintln!("compute: suspended in memory");
+        } else {
+            signal_job("stop");
+        }
+        let mut retry = Instant::now() + Duration::from_secs(5);
+        while self.gpu_paused() && !self.stop_requested() {
+            std::thread::sleep(Duration::from_millis(200));
+            if short && Instant::now() >= retry {
+                retry = Instant::now() + Duration::from_secs(5);
+                // The driver needs the job's threads to answer.
+                signal_job("continue");
+                let pids = self.park();
+                short = pids.is_none();
+                self.parked = pids.unwrap_or_default();
+                signal_job("stop");
+            }
+        }
+        self.held(None);
+        if !self.parked.is_empty() {
+            self.return_parked()?;
+        }
+        self.pace.waited(started.elapsed());
+        if self.parked.is_empty() {
+            signal_job("continue");
+            if self.restoring {
+                self.restoring = false;
+                crate::snapshot::restored(self.dir);
+            } else if !self.stop_requested() {
+                eprintln!("compute: resumed");
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the parked state once nothing holds the job and the device has
+    /// room, unless the unit stops first. It waits in host memory until then,
+    /// with the job stopped.
+    fn return_parked(&mut self) -> Result<()> {
+        let returned = return_gpu(
+            &self.parked,
+            Helper::Warden,
+            |living| {
+                let exited = self.job.as_ref().map(|job| queue::exited_vram(job, living));
+                self.footprint().saturating_sub(exited.unwrap_or(0))
+            },
+            run_or_stop,
+            || self.hold(),
+            || self.stop_requested(),
+            |why| self.report(why),
+        )?;
+        if returned {
+            self.parked.clear();
+            mark_parked(self.dir, false);
+        }
+        Ok(())
+    }
+
+    /// Save the job if a checkpoint is due or someone asks for one, and return
+    /// whether it was time for that. A stop then ends the job, and this waits
+    /// for the end of its own process. An error means that the job cannot
+    /// continue.
+    fn save(&mut self) -> Result<bool> {
+        // Each "stop" is a request of its own. The unit's own stop outlasts
+        // one that was refused, and must not ask again.
+        let asked = self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.join("stop").exists());
+        self.refused &= !asked && self.stop_requested();
+        let stop = self.stop_requested() && !self.refused;
+        let running = self.parked.is_empty();
+        let manual = running
+            && self
+                .job
+                .as_ref()
+                .is_some_and(|job| fs::remove_file(job.join("checkpoint")).is_ok());
+        if !(stop || manual || (running && self.pace.due())) {
+            return Ok(false);
+        }
+        let room = crate::storage::checkpoint(self.dir)
+            .map_err(|err| err.to_string())
+            .and_then(|()| {
+                // A pause can have parked only a part.
+                let moves = if running {
+                    self.footprint()
+                } else {
+                    on_device(Helper::Warden)
+                };
+                crate::resources::parking_room(moves).map_err(|why| format!("GPU state {why}"))
+            });
+        if let Err(err) = room {
+            eprintln!("compute: skipping checkpoint: {err}");
+            self.refuse(stop, &err);
+            self.pace.done(false);
+            return Ok(true);
+        }
+        // CRIU saves stopped processes as stopped.
+        if !running {
+            signal_job("continue");
+        }
+        let saved = checkpoint(self.dir, !stop, &mut self.parked);
+        self.pace.done(matches!(saved, Ok(Saved::Yes)));
+        match saved {
+            Ok(Saved::Yes) if stop => {
+                mark(self.runtime.as_deref(), "stopped", "");
+                // CRIU killed the job. Whoever asked now stops this process.
+                loop {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            Ok(Saved::Yes) => {
+                if manual {
+                    eprintln!("compute: manual checkpoint complete");
+                }
+            }
+            Ok(Saved::No(err)) => {
+                eprintln!("compute: checkpoint failed: {err}");
+                self.refuse(stop, &err);
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(true)
     }
 }
 
