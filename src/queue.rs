@@ -177,6 +177,15 @@ pub fn timestamp() -> String {
         .to_string()
 }
 
+/// Remove the file at PATH, and return whether there was one.
+pub fn remove_if_exists(path: &Path) -> io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Publish a terminal result, after the time it was reached.
 pub fn conclude(dir: &Path, result: &str) -> io::Result<()> {
     if !dir.join("finished_at").exists() {
@@ -188,10 +197,7 @@ pub fn conclude(dir: &Path, result: &str) -> io::Result<()> {
 pub fn publish(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
     // Never write through a file left behind, which may be a planted symlink.
-    match fs::remove_file(&tmp) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-        _ => {}
-    }
+    remove_if_exists(&tmp)?;
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     file.write_all(data)?;
     file.sync_all()?;
@@ -202,10 +208,7 @@ pub fn publish(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
 /// Point the symlink NAME in DIR at TARGET, atomically and durably.
 pub fn repoint(dir: &Path, name: &str, target: &Path) -> io::Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
-    match fs::remove_file(&tmp) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-        _ => {}
-    }
+    remove_if_exists(&tmp)?;
     std::os::unix::fs::symlink(target, &tmp)?;
     fs::rename(tmp, dir.join(name))?;
     File::open(dir)?.sync_all()
@@ -854,10 +857,7 @@ fn finish(root: &Path, id: &str, result: &str) -> Result<()> {
     crate::roots::release(&dir)?;
     crate::roots::release(&dir.join("compute/jobs/task"))?;
     let pending = root.join("pending");
-    match fs::remove_file(pending.join(id)) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        other => other?,
-    }
+    remove_if_exists(&pending.join(id))?;
     File::open(&pending)?.sync_all()?;
     Ok(())
 }
@@ -934,10 +934,7 @@ pub fn pause(mode: Option<&str>) -> Result<()> {
             None => {}
         }
         for marker in ["paused", DRAINING] {
-            match fs::remove_file(root.join(marker)) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                other => other?,
-            }
+            remove_if_exists(&root.join(marker))?;
         }
         File::open(&root)?.sync_all()?;
         if automatic_pause().is_some() {
