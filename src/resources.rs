@@ -253,8 +253,7 @@ impl Budget {
         }
         Ok(Some(budget))
     }
-}
-impl Budget {
+
     /// Raise the memory limit so that the job can also hold BYTES of GPU
     /// state in host memory. Parking and dumps move that state into the
     /// job's own memory. The limit never drops below its usage.
