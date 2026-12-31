@@ -2164,10 +2164,15 @@ fn kept_inputs_go_with_what_an_interrupted_removal_left() {
 
 #[test]
 fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
+    use std::os::unix::fs::PermissionsExt;
     let q = Queue::new("stubborn");
-    let [(first, stubborn), (_, other), (_, last)] =
-        [(); 3].map(|()| q.submit(&["--no-checkpoint", "--", "true"]));
-    for dir in [&stubborn, &other, &last] {
+    let [
+        (closed_id, closed),
+        (first, stubborn),
+        (_, other),
+        (_, last),
+    ] = [(); 4].map(|()| q.submit(&["--no-checkpoint", "--", "true"]));
+    for dir in [&closed, &stubborn, &other, &last] {
         let id = dir.file_name().unwrap();
         fs::write(dir.join("result"), "completed").unwrap();
         fs::remove_file(q.0.join("pending").join(id)).unwrap();
@@ -2176,6 +2181,10 @@ fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
         fs::write(dir.join("delivery"), "").unwrap();
         fs::write(dir.join("collected"), "").unwrap();
     }
+    // Nobody but root can open the first to lock it.
+    let mode = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o300);
+    let root = fs::read_dir(&closed).is_ok();
     // Removal opens a few directories at once, here more than it may.
     let deep = stubborn.join("work").join("d/".repeat(50));
     fs::create_dir_all(&deep).unwrap();
@@ -2187,6 +2196,7 @@ fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
     assert!(!output.status.success());
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(said.contains(&format!("{first}/work")), "{said}");
+    assert!(root || said.contains(&closed_id), "{said}");
     assert!(deep.exists() && !other.join("work").exists());
     sleep(Duration::from_secs(1));
     let output = q
@@ -2199,7 +2209,14 @@ fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
         said.contains(&format!("files of {first} are left")),
         "{said}"
     );
-    // The jobs are gone, and what is left of the first goes later.
+    assert!(
+        root || said.contains(&format!("cannot open {closed_id}")),
+        "{said}"
+    );
+    if !root {
+        mode(0o755);
+    }
+    // The others are gone, and what is left of the first goes later.
     assert!([&stubborn, &other, &last].iter().all(|dir| !dir.exists()));
     let left = || {
         let entries = fs::read_dir(&q.0).unwrap().flatten();

@@ -210,7 +210,15 @@ fn make_room(root: &Path, scheduler: bool, failed: &mut bool) -> io::Result<()> 
         if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        let lock = File::open(&dir)?;
+        let lock = match File::open(&dir) {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                eprintln!("compute: cannot open {}: {err}", dir.display());
+                *failed = true;
+                continue;
+            }
+        };
         if lock.try_lock().is_err()
             || root.join("pending").join(&id).exists()
             || dir.join("route").exists()

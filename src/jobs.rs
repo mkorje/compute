@@ -1037,7 +1037,14 @@ pub fn clean(age: &str) -> Result<()> {
             && (!d.join("delivery").exists() || d.join("collected").exists())
             && !d.is_symlink()
         {
-            let lock = File::open(&d)?;
+            let lock = match File::open(&d) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    eprintln!("compute: cannot open {id}: {err}");
+                    failed = true;
+                    continue;
+                }
+            };
             if lock.try_lock().is_err() {
                 continue;
             }
