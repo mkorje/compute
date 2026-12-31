@@ -87,17 +87,20 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     }
     // Usage errors name the command as the user typed it.
     let topic = action;
-    let remote = if client {
-        let name = env::var("COMPUTE_SCHEDULER")
-            .map_err(|_| "set COMPUTE_SCHEDULER to the scheduler SSH alias")?;
-        validate_name(&name)?;
-        if name.starts_with('-') {
-            return Err("invalid scheduler alias".into());
-        }
-        Some(OsString::from(name))
-    } else {
-        None
-    };
+    let remote = client.then(scheduler).transpose()?;
+    // These read their arguments themselves, and forward what they need.
+    let rest = &args[1..];
+    match action {
+        "wait" => return wait(rest, remote),
+        "events" => return crate::events::command(rest, remote.as_deref()),
+        "counts" => return crate::counts::command(rest, remote.as_deref()),
+        "stats" => return crate::stats::command(rest, remote.as_deref()),
+        "top" => return crate::top::command(rest, remote.as_deref()),
+        "feed" if remote.is_none() && rest.is_empty() => return crate::top::feed::serve(),
+        "fetch" => return fetch(rest, remote),
+        "submit" | "sweep" => return submit(action, rest, remote),
+        _ => {}
+    }
     if action == "logs" && args.get(1).is_some_and(|a| a == "-f") {
         args.remove(1);
         args[0] = "follow".into();
@@ -105,30 +108,6 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     }
     if action == "inspect" && args.get(1).is_some_and(|a| a == "--json") && args.len() == 3 {
         args.swap(1, 2);
-    }
-    if action == "wait" {
-        return wait(&args[1..], remote);
-    }
-    if action == "events" {
-        return crate::events::command(&args[1..], remote.as_deref());
-    }
-    if action == "counts" {
-        return crate::counts::command(&args[1..], remote.as_deref());
-    }
-    if action == "stats" {
-        return crate::stats::command(&args[1..], remote.as_deref());
-    }
-    if action == "top" {
-        return crate::top::command(&args[1..], remote.as_deref());
-    }
-    if action == "feed" && remote.is_none() && args.len() == 1 {
-        return crate::top::feed::serve();
-    }
-    if action == "fetch" {
-        return fetch(&args[1..], remote);
-    }
-    if matches!(action, "submit" | "sweep") {
-        return submit(action, &args[1..], remote);
     }
     // Worker-wide controls can name one worker instead of the whole fleet.
     let mut worker = None;
@@ -245,6 +224,17 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         }
         _ => Err(usage(topic).into()),
     }
+}
+
+/// The SSH alias of the scheduler that this client uses.
+fn scheduler() -> Result<OsString, Box<dyn Error>> {
+    let name = env::var("COMPUTE_SCHEDULER")
+        .map_err(|_| "set COMPUTE_SCHEDULER to the scheduler SSH alias")?;
+    validate_name(&name)?;
+    if name.starts_with('-') {
+        return Err("invalid scheduler alias".into());
+    }
+    Ok(name.into())
 }
 
 fn fetch(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error>> {
