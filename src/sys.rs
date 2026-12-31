@@ -1,7 +1,8 @@
 //! What more than one module needs of the C library, declared once. compute
 //! has no dependencies, so each module declares what it alone needs.
-use std::ffi::{c_char, c_int, c_ulong, c_void};
+use std::ffi::{c_char, c_int, c_long, c_ulong, c_void};
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::RawFd;
 
 /// What poll waits for on a descriptor, and what it found.
@@ -12,11 +13,28 @@ pub struct PollFd {
     pub revents: i16,
 }
 
+/// The C library's struct tm.
+#[repr(C)]
+pub struct Tm {
+    pub second: c_int,
+    pub minute: c_int,
+    pub hour: c_int,
+    pub day: c_int,
+    pub month: c_int,
+    pub year: c_int,
+    pub weekday: c_int,
+    yearday: c_int,
+    dst: c_int,
+    offset: c_long,
+    zone: *const c_char,
+}
+
 unsafe extern "C" {
     pub fn close(fd: c_int) -> c_int;
     pub fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
     pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     pub fn kill(pid: c_int, signal: c_int) -> c_int;
+    fn localtime_r(time: *const i64, tm: *mut Tm) -> *mut Tm;
     pub fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     pub fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
     pub fn prctl(option: c_int, ...) -> c_int;
@@ -92,5 +110,19 @@ pub fn set_cpus(mask: &[usize]) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+/// SECONDS since the epoch in this host's time zone.
+pub fn local_time(seconds: i64) -> Option<Tm> {
+    let mut tm = MaybeUninit::uninit();
+    // SAFETY: localtime_r reads the time and fills the whole struct, unless
+    // it returns null.
+    unsafe {
+        if localtime_r(&seconds, tm.as_mut_ptr()).is_null() {
+            None
+        } else {
+            Some(tm.assume_init())
+        }
     }
 }

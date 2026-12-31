@@ -1,9 +1,8 @@
 //! The hours in which a worker may run jobs, such as overnight. They follow
 //! the worker's own clock and time zone, so a window keeps its wall-clock
 //! times when daylight saving starts or ends.
-use std::ffi::{c_char, c_int, c_long};
-
 use crate::queue::now;
+use crate::sys::local_time;
 
 const DAY: u32 = 24 * 60;
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -11,24 +10,8 @@ const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 /// and lasts less than another, and clock changes add an hour or so.
 const HORIZON: u64 = 15 * DAY as u64;
 
-#[repr(C)]
-struct Tm {
-    tm_sec: c_int,
-    tm_min: c_int,
-    tm_hour: c_int,
-    tm_mday: c_int,
-    tm_mon: c_int,
-    tm_year: c_int,
-    tm_wday: c_int,
-    tm_yday: c_int,
-    tm_isdst: c_int,
-    tm_gmtoff: c_long,
-    tm_zone: *const c_char,
-}
-
 unsafe extern "C" {
     fn tzset();
-    fn localtime_r(time: *const i64, tm: *mut Tm) -> *mut Tm;
 }
 
 /// A time of the week on a local clock.
@@ -42,18 +25,10 @@ struct Local {
 
 /// The local time at TIME, in seconds since the epoch.
 fn local(time: u64) -> Option<Local> {
-    let mut tm = std::mem::MaybeUninit::<Tm>::uninit();
-    // SAFETY: localtime_r reads the time and fills the whole struct, unless
-    // it returns null.
-    let tm = unsafe {
-        if localtime_r(&(time as i64), tm.as_mut_ptr()).is_null() {
-            return None;
-        }
-        tm.assume_init()
-    };
+    let tm = local_time(time as i64)?;
     Some(Local {
-        day: tm.tm_wday as usize,
-        minute: (tm.tm_hour * 60 + tm.tm_min) as u32,
+        day: tm.weekday as usize,
+        minute: (tm.hour * 60 + tm.minute) as u32,
     })
 }
 

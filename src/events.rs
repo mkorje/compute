@@ -11,7 +11,7 @@ use crate::faults::{CALM, Fault, LASTING};
 use crate::jobs::{self, quote, read};
 use crate::queue::{self, Submission, publish};
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString, c_int};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -784,26 +784,7 @@ fn forget_returned(events: &mut Vec<(String, String)>) {
 
 /// SECONDS since the epoch in this host's time zone.
 fn local(seconds: i64) -> String {
-    #[repr(C)]
-    struct Tm {
-        second: c_int,
-        minute: c_int,
-        hour: c_int,
-        day: c_int,
-        month: c_int,
-        year: c_int,
-        weekday: c_int,
-        yearday: c_int,
-        dst: c_int,
-        offset: std::ffi::c_long,
-        zone: *const std::ffi::c_char,
-    }
-    unsafe extern "C" {
-        fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
-    }
-    let mut out = std::mem::MaybeUninit::<Tm>::zeroed();
-    // SAFETY: both pointers are live, and Tm has the C library's layout.
-    let Some(tm) = (unsafe { localtime_r(&seconds, out.as_mut_ptr()).as_ref() }) else {
+    let Some(tm) = crate::sys::local_time(seconds) else {
         return seconds.to_string();
     };
     format!(
