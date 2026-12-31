@@ -454,8 +454,8 @@ fn prepare(
         let session = crate::criu::session()?;
         let fd = session.as_raw_fd();
         command.env(crate::keeper::SOCKET, fd.to_string());
-        // SAFETY: inherit only makes a system call.
-        unsafe { command.pre_exec(move || crate::criu::inherit(fd)) };
+        // SAFETY: set_inherited only makes a system call.
+        unsafe { command.pre_exec(move || crate::sys::set_inherited(fd, true)) };
         keeper = Some(session);
     } else if interval != 0
         && state.exists()
