@@ -34,7 +34,13 @@ struct Processes {
     sm: f64,
     video: f64,
     own_video: f64,
-    own_mib: f64,
+    /// The VRAM in MiB that each of the job's processes holds.
+    own: Vec<(u32, f64)>,
+}
+
+/// The VRAM in MiB that processes hold together.
+fn total(held: &[(u32, f64)]) -> f64 {
+    held.iter().map(|(_, mib)| mib).sum()
 }
 
 fn processes(text: &str, ours: &str) -> Option<Processes> {
@@ -59,7 +65,7 @@ fn processes(text: &str, ours: &str) -> Option<Processes> {
         if id == "-" {
             continue;
         }
-        id.parse::<u32>().ok()?;
+        let number = id.parse::<u32>().ok()?;
         let value = |n: usize| {
             fields
                 .get(n)
@@ -68,7 +74,7 @@ fn processes(text: &str, ours: &str) -> Option<Processes> {
         };
         if ours.split_whitespace().any(|v| v == id) {
             p.own_video += value(enc) + value(dec);
-            p.own_mib += value(fb);
+            p.own.push((number, value(fb)));
         } else {
             p.external += 1;
             p.sm += value(sm);
@@ -252,11 +258,11 @@ pub(super) struct Monitor {
     program: String,
     workload: PathBuf,
     proc: PathBuf,
-    // Once a job is parked its memory looks free. Retain the pre-park
-    // footprint until resume or the end of the service workload.
-    parked_mib: f64,
-    // What the job held in the last sample that could tell.
-    own_mib: f64,
+    // Once a job is parked its memory looks free. Retain what each of its
+    // processes held before that until resume or until they have exited.
+    parked: Vec<(u32, f64)>,
+    // What they held in the last sample that could tell.
+    own: Vec<(u32, f64)>,
     // What other programs held before the job took any, or less if some of
     // them have ended since.
     others_mib: Option<f64>,
@@ -286,8 +292,8 @@ impl Default for Monitor {
             program: "/run/current-system/sw/bin/nvidia-smi".into(),
             workload: Path::new(crate::resources::SLICE).join("compute-gpu.service/workload"),
             proc: "/proc".into(),
-            parked_mib: 0.,
-            own_mib: 0.,
+            parked: Vec::new(),
+            own: Vec::new(),
             others_mib: None,
             plays: 0,
             recent: VecDeque::new(),
@@ -371,6 +377,7 @@ impl Monitor {
         };
         let ours = self.ours();
         let running = !ours.is_empty();
+        self.forget_exited(&ours);
         let reading = self.evaluate(device, processes(&tasks, &ours), running, mode, limits);
         (self.held, self.sampled) = (held, Some(answered));
         self.watch.follow(&self.program, running);
@@ -446,6 +453,12 @@ impl Monitor {
             })
     }
 
+    /// Need no room for parked processes that are not among OURS any more.
+    fn forget_exited(&mut self, ours: &str) {
+        self.parked
+            .retain(|&(pid, _)| ours.split_whitespace().any(|v| v.parse() == Ok(pid)));
+    }
+
     /// Decide by the last sample, but for the VRAM still FREE.
     fn yield_vram(&mut self, free: f64, mode: &str, limits: Limits) -> Reading {
         self.device.free = Some(free);
@@ -496,7 +509,7 @@ impl Monitor {
         let video = self.device.enc.unwrap_or(0.) + self.device.dec.unwrap_or(0.);
         if video > 0. && p.video + p.own_video == 0. {
             self.look_for_video();
-            let parked = self.parked_mib > 0. && p.own_mib == 0.;
+            let parked = total(&self.parked) > 0. && total(&p.own) == 0.;
             if parked || self.plays == 0 {
                 p.video = video;
             }
@@ -548,15 +561,18 @@ impl Monitor {
             metric(p.map(|v| v.video)),
             p.map_or("unknown", |_| demand.name()),
         );
-        let previous = self.own_mib;
+        let previous = total(&self.own);
         if !running {
-            (self.parked_mib, self.own_mib) = (0., 0.);
+            self.parked.clear();
+            self.own.clear();
         }
-        let own = p.map_or(0., |v| v.own_mib);
-        if p.is_some() && running {
-            self.own_mib = own;
+        let own = p.map_or(0., |v| total(&v.own));
+        if let Some(p) = p
+            && running
+        {
+            self.own.clone_from(&p.own);
         }
-        let required = (self.parked_mib - own).max(0.);
+        let required = (total(&self.parked) - own).max(0.);
         let high = |value: Option<f64>, threshold: Option<f64>| {
             threshold.is_some_and(|max| value.is_none_or(|n| n >= max))
         };
@@ -578,19 +594,21 @@ impl Monitor {
             Response::default()
         };
         if response.0 == Level::Park {
-            self.parked_mib = self.parked_mib.max(self.own_mib);
+            if total(&self.own) > total(&self.parked) {
+                self.parked.clone_from(&self.own);
+            }
         } else if own > 0. {
-            self.parked_mib = 0.;
+            self.parked.clear();
         }
         self.alarm = least.filter(|_| running && response == Response::default());
-        if let (Some(p), Some(free), Some(total)) = (p, free, self.device.total) {
-            let total = total as f64 / (1 << 20) as f64;
+        if let (Some(_), Some(free), Some(vram)) = (p, free, self.device.total) {
+            let vram = vram as f64 / (1 << 20) as f64;
             // The device answers before the processes. A program of the job that
             // ended in between held VRAM in the last sample too.
-            if self.parked_mib == 0. {
+            if total(&self.parked) == 0. {
                 // The smaller reading can only make others seem to hold more.
-                let others = (total - free - p.own_mib.min(previous)).max(0.);
-                self.others_mib = if p.own_mib == 0. && previous == 0. {
+                let others = (vram - free - own.min(previous)).max(0.);
+                self.others_mib = if own == 0. && previous == 0. {
                     Some(others)
                 } else {
                     // They can also have ended while the job runs.
@@ -599,10 +617,10 @@ impl Monitor {
             }
             // Whatever others have taken since can become free again.
             let room = (self.others_mib.zip(limits.reserve))
-                .map(|(others, reserve)| (total - others - reserve).max(0.))
-                .filter(|&room| short && self.parked_mib > room);
+                .map(|(others, reserve)| (vram - others - reserve).max(0.))
+                .filter(|&room| short && total(&self.parked) > room);
             if let Some(room) = room {
-                let held = self.parked_mib;
+                let held = total(&self.parked);
                 summary.push_str(&format!(" {JOB_VRAM}={held:.0} {ROOM}={room:.0}"));
             }
         }
@@ -679,7 +697,10 @@ mod tests {
     fn attribution() {
         let table = "# gpu pid type sm mem enc dec jpg ofa fb ccpm command\n# Idx ...\n0 11 C 99 70 75 85 - - 4096 0 own\n0 22 G 8 - 0 12 - - 123 0 video";
         let p = processes(table, "11\n").unwrap();
-        assert_eq!((p.external, p.sm, p.video, p.own_mib), (1, 8., 12., 4096.));
+        assert_eq!(
+            (p.external, p.sm, p.video, total(&p.own)),
+            (1, 8., 12., 4096.)
+        );
         let limits = || Limits {
             sm: Some(25.),
             video: Some(10.),
@@ -885,7 +906,7 @@ mod tests {
         let mut monitor = Monitor::default();
         let mut sample = |own_mib: Option<f64>| {
             let known = own_mib.map(|own_mib| Processes {
-                own_mib,
+                own: vec![(11, own_mib)],
                 ..Default::default()
             });
             let limits = Limits {
@@ -914,7 +935,7 @@ mod tests {
         assert_eq!(sample(Some(4000.)).response, Response::default());
         // Two of the last few are too many. What the job held is still known.
         assert_eq!(sample(None).response, Response(Level::Park, "external-gpu"));
-        assert_eq!(monitor.parked_mib, 4000.);
+        assert_eq!(total(&monitor.parked), 4000.);
         // A monitor that has never seen the processes parks the job at once.
         let mut monitor = Monitor::default();
         let limits = || Limits {
@@ -933,7 +954,7 @@ mod tests {
             m.evaluate(
                 Device::parse(free),
                 Some(Processes {
-                    own_mib,
+                    own: vec![(11, own_mib)],
                     ..Default::default()
                 }),
                 true,
@@ -956,7 +977,7 @@ mod tests {
         // Whether it parks, and what the state then says of the job.
         let sample = |m: &mut Monitor, free: u32, own_mib| {
             let known = Processes {
-                own_mib,
+                own: vec![(11, own_mib)],
                 ..Default::default()
             };
             let limits = Limits {
@@ -996,6 +1017,44 @@ mod tests {
         assert_eq!(sample(&mut m, 700, 5000.), (true, None));
         assert_eq!(sample(&mut m, 5700, 0.), (true, None));
         assert_eq!(sample(&mut m, 6192, 0.), (false, None));
+    }
+
+    #[test]
+    fn a_parked_job_needs_no_room_for_a_process_that_has_exited() {
+        let mut monitor = Monitor::default();
+        let mut sample = |free: u32, own: &str, ours: &str| {
+            let table = format!("# gpu pid type sm enc dec fb command\n{own}");
+            let limits = Limits {
+                reserve: Some(1000.),
+                ..Default::default()
+            };
+            let device = Device::parse(&format!("{free},50,100,50,0,0,8192"));
+            monitor.forget_exited(ours);
+            let processes = processes(&table, ours);
+            monitor
+                .evaluate(device, processes, true, "background", limits)
+                .response
+        };
+        let both = "0 11 C 50 - - 3000 train\n0 12 C 50 - - 2000 train\n";
+        assert_eq!(sample(2000, both, "11 12"), Response::default());
+        assert_eq!(sample(900, both, "11 12"), SHORT);
+        // A game took some of what the job left.
+        assert_eq!(sample(4500, "", "11 12"), SHORT);
+        assert_eq!(sample(4500, "", "11"), Response::default());
+        // Nor does the job return while others need the rest.
+        assert_eq!(sample(900, "", "11"), SHORT);
+        assert_eq!(sample(3900, "", "11"), SHORT);
+        // One that never held any still runs.
+        assert_eq!(sample(1000, "", "10"), Response::default());
+
+        // The job can take more until it has parked.
+        let grown = "0 11 C 50 - - 4000 train\n0 12 C 50 - - 2000 train\n\
+                     0 13 C 50 - - 1000 train\n";
+        assert_eq!(sample(2000, both, "11 12"), Response::default());
+        assert_eq!(sample(900, both, "11 12"), SHORT);
+        assert_eq!(sample(100, grown, "11 12 13"), SHORT);
+        assert_eq!(sample(7100, "", "11 12 13"), SHORT);
+        assert_eq!(sample(7100, "", "11 12"), Response::default());
     }
 
     /// A monitor of a job that holds VRAM on a test double of the device.
@@ -1094,7 +1153,7 @@ mod tests {
         // What the job leaves is no room for others, nor for the job.
         desk.put("state", 1500, 0);
         assert_eq!(desk.sample(), SHORT);
-        assert_eq!(desk.1.parked_mib, 1000.);
+        assert_eq!(total(&desk.1.parked), 1000.);
         desk.put("state", 2024, 0);
         assert_eq!(desk.sample(), Response::default());
     }
@@ -1104,7 +1163,7 @@ mod tests {
         // The sample itself still found enough.
         desk.put("next", 500, 1000);
         assert_eq!(desk.sample(), SHORT);
-        assert_eq!(desk.1.parked_mib, 1000.);
+        assert_eq!(total(&desk.1.parked), 1000.);
     }
     #[test]
     fn vram_that_the_job_takes_waits_for_the_next_sample() {
@@ -1117,7 +1176,7 @@ mod tests {
         assert_eq!(desk.sample(), SHORT);
         // A peak can pass before the driver says what the job holds.
         desk.put("state", 6000, 1000);
-        desk.1.parked_mib = 0.;
+        desk.1.parked.clear();
         assert_eq!(desk.sample(), Response::default());
         desk.put("after", 6000, 1000);
         desk.put("state", 500, 6500);

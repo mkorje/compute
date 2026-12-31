@@ -509,7 +509,8 @@ All client jobs go through one scheduler.
   their parent exits, so look for them below the drain and not below the job.
   Those of a CRIU job come to its warden, which loses sight of them.
 - The drain notes what each process of a GPU job holds on the device, beside
-  the sum, so that a job waits for no VRAM of a process that has exited.
+  the sum, so that a job waits for no VRAM of a process that has exited. So
+  does the monitor, whose pause would otherwise wait for it too.
 - The supervisor takes a `stop` file away just before it answers that the
   stop failed. The answer goes to everyone who had asked by then, and a file
   that comes later is a new request, which it must not ignore.
