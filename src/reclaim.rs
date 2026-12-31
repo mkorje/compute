@@ -1,4 +1,5 @@
-//! Remove only abandoned uploads and copies already superseded by a durable result.
+//! Remove only abandoned uploads, copies already superseded by a durable result
+//! and what is left of removed jobs.
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
@@ -31,6 +32,33 @@ fn stale_input(name: &str, changed: i64, now: i64) -> bool {
 // An offer that no job claimed, or that was left behind by one that did.
 fn stale_offer(name: &str, changed: i64, now: i64) -> bool {
     crate::offer::is_offer(name) && now.saturating_sub(changed) > 86400
+}
+
+// What is left of a job that was removed, named after it and a random token.
+fn is_removed_job(name: &str) -> bool {
+    name.strip_prefix(".cleaned-")
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(id, _)| crate::queue::is_id(id))
+}
+
+/// Remove the job in DIR, whose lock the caller holds. A removal that fails or
+/// is interrupted could take the job's record and leave other files, so rename
+/// the job out of the queue first. The next run removes what is left of it.
+pub fn remove_job(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let id = dir.file_name().unwrap_or_default().to_string_lossy();
+    let token = crate::transfer::upload_token()?;
+    let removed = dir.with_file_name(format!(".cleaned-{id}.{token}"));
+    fs::rename(dir, &removed).map_err(|err| format!("cannot remove {id}: {err}"))?;
+    crate::btrfs::remove(&removed)
+        .map_err(|err| format!("some files of {id} are left: {err}").into())
+}
+
+// Whether the removal of the job at PATH is still going on, or done by now.
+fn being_removed(path: &Path) -> bool {
+    match File::open(path) {
+        Ok(dir) => dir.try_lock().is_err() || !path.exists(),
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 // Rename kept inputs out of use before removing them, since an interrupted
@@ -139,6 +167,7 @@ fn make_room(root: &Path, scheduler: bool, failed: &mut bool) -> io::Result<()> 
             let gone = if stale_upload(&name, changed, now)
                 || stale_offer(&name, changed, now)
                 || !scheduler && stale_snapshot(&name, changed, now)
+                || is_removed_job(&name) && !being_removed(&path)
             {
                 crate::btrfs::remove(&path)
             } else if !scheduler && stale_input(&name, changed, now) && !is_needed(&name, &needed) {
@@ -267,6 +296,16 @@ mod tests {
         assert!(is_needed(&format!(".input-{id}"), &running));
         assert!(!is_needed(&format!(".input-{other}"), &running));
         assert!(!is_needed(&format!(".input-{id}.removed"), &running));
+    }
+
+    #[test]
+    fn only_what_is_left_of_a_removed_job_goes() {
+        let left = ".cleaned-q-01797914845536547937.0123456789abcdef0123456789abcdef";
+        assert!(is_removed_job(left));
+        assert!(!is_removed_job(&left[".cleaned-".len()..]));
+        assert!(!is_removed_job(
+            ".cleaned-other.0123456789abcdef0123456789abcdef"
+        ));
     }
 
     #[test]

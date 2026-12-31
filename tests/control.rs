@@ -2195,8 +2195,26 @@ fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
         .unwrap();
     assert!(!output.status.success());
     let said = String::from_utf8_lossy(&output.stderr);
-    assert!(said.contains(&format!("cannot remove {first}")), "{said}");
-    assert!(deep.exists() && !other.exists() && !last.exists());
+    assert!(
+        said.contains(&format!("files of {first} are left")),
+        "{said}"
+    );
+    // The jobs are gone, and what is left of the first goes later.
+    assert!([&stubborn, &other, &last].iter().all(|dir| !dir.exists()));
+    let left = || {
+        let entries = fs::read_dir(&q.0).unwrap().flatten();
+        let mut names = entries.map(|entry| entry.file_name().into_string().unwrap());
+        names.find(|name| name.starts_with(&format!(".cleaned-{first}.")))
+    };
+    let name = left().unwrap();
+    // Unless its removal still goes on, which holds its lock.
+    let lock = fs::File::open(q.0.join(&name)).unwrap();
+    lock.lock().unwrap();
+    q.run(&["queue-reclaim"]);
+    assert_eq!(left(), Some(name));
+    drop(lock);
+    q.run(&["queue-reclaim"]);
+    assert_eq!(left(), None);
 }
 
 #[test]

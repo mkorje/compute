@@ -1603,7 +1603,7 @@ pkgs.testers.runNixOSTest {
         t.assertIn(f"{busy}  assigned to worker1", overview)
         t.assertIn(f"{chosen}  waiting for auto", overview)
         t.assertIn("worker2 unreachable", nodes())
-        t.assertIn("remains until its retention", alice(f"compute clean {named} 2>&1"))
+        t.assertIn("until a later cleanup", alice(f"compute clean {named} 2>&1"))
         worker1.succeed(f"test ! -e {central}/{named}")
         worker2.succeed(f"test -e {queue}/{named}/collected")
         t.assertIn("cancelled", alice(f"compute cancel {busy}"))

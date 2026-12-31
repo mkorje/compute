@@ -303,7 +303,10 @@ All client jobs go through one scheduler.
   for them, so it checks the free space alone. An offer claims nothing, since
   any local user could then keep all of it.
 - src/reclaim.rs removes abandoned uploads, kept inputs and unused offers,
-  and under pressure the copies of jobs whose results are collected.
+  and under pressure the copies of jobs whose results are collected. Remove a
+  finished job only with its remove_job, which renames the job out of the
+  queue first, so that none is ever left without part of its record. The
+  next run removes what a failed or interrupted removal left.
   src/btrfs.rs snapshots, copies and removes trees.
 - src/roots.rs registers indirect GC roots in job directories through
   nix-store and the daemon. Jobs are rooted when stored, since their

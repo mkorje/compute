@@ -399,9 +399,11 @@ worker instead.
 once its worker has acknowledged collection, and asks that worker to
 remove its copy. An unreachable worker keeps the copy until its retention
 removes it. `compute clean --older-than 30d` cleans every job that
-finished longer ago on the scheduler. If it cannot remove one, it says so,
-goes on with the others and fails at the end. Set `worker.retention` for
-daily cleanup on workers. By default finished jobs stay.
+finished longer ago on the scheduler. If some files of a job cannot be
+removed, it says so, goes on with the others and fails at the end. That job
+is gone all the same, and the cleanup that runs every five minutes tries to
+remove what is left. Set `worker.retention` for daily cleanup on workers. By
+default finished jobs stay.
 
 Under disk pressure, workers and the scheduler also discard working trees
 and checkpoints of jobs whose results the scheduler has collected. The

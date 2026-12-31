@@ -1039,13 +1039,12 @@ pub fn clean(id: &str) -> Result<()> {
             .status()?
             .success()
         {
-            eprintln!("{id}: the copy on {host} remains until its retention removes it");
+            eprintln!("{id}: {host} may keep files of its copy until a later cleanup there");
         }
     }
     // New dependents could have appeared during the SSH call.
     let _guard = unpinned()?;
-    crate::btrfs::remove(&dir)?;
-    Ok(())
+    crate::reclaim::remove_job(&dir)
 }
 
 pub const SSH_CONFIG: &str = "/etc/compute/ssh_config";

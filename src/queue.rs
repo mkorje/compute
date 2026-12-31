@@ -597,7 +597,7 @@ pub fn store(
     {
         old.lock()?;
         if dir.exists() {
-            crate::btrfs::remove(&dir)?;
+            crate::reclaim::remove_job(&dir)?;
         }
     }
     fs::create_dir(&dir)?;

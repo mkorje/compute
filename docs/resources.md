@@ -451,10 +451,11 @@ first checkpoint fails, or after three failed dumps without a newer
 image.
 
 Every five minutes the scheduler and workers remove abandoned uploads older
-than a day, with what they were compared to. Workers also drop inputs kept
-for jobs that share them, an hour after their last use, and [copies offered
-by local clients](jobs.md#inputs-and-outputs) after a day. Under disk
-pressure both of these go at once. If space is still short, working trees
+than a day, with what they were compared to, and what is left of jobs whose
+removal failed or was interrupted. Workers also drop inputs kept for jobs
+that share them, an hour after their last use, and [copies offered by local
+clients](jobs.md#inputs-and-outputs) after a day. Under disk pressure both
+of these go at once. If space is still short, working trees
 and checkpoints of jobs whose results are safely collected go too. Inputs
 that a worker keeps [longer](jobs.md#inputs-and-outputs) for a job
 submitted with `--release-input` go only in a run that finds nothing else

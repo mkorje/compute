@@ -1041,17 +1041,17 @@ pub fn clean(age: &str) -> Result<()> {
             if lock.try_lock().is_err() {
                 continue;
             }
-            match crate::btrfs::remove(&d) {
+            match crate::reclaim::remove_job(&d) {
                 Ok(()) => println!("{id}"),
                 Err(err) => {
-                    eprintln!("compute: cannot remove {id}: {err}");
+                    eprintln!("compute: {err}");
                     failed = true;
                 }
             }
         }
     }
     if failed {
-        return Err("some jobs could not be removed".into());
+        return Err("some files could not be removed".into());
     }
     Ok(())
 }
@@ -1082,8 +1082,7 @@ pub fn remove(id: &str) -> Result<()> {
     if d.join("delivery").exists() && !d.join("collected").exists() {
         return Err("the scheduler has not collected this job".into());
     }
-    crate::btrfs::remove(&d)?;
-    Ok(())
+    crate::reclaim::remove_job(&d)
 }
 
 // The exit status that waiting on a finished job reports.

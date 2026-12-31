@@ -284,7 +284,10 @@ fn fetch(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Erro
             None => remove(id).map_err(|e| eprintln!("compute: {e}")).is_ok(),
         };
         if !removed {
-            eprintln!("fetched {id}, but cleanup failed, run compute clean {id} later");
+            eprintln!(
+                "fetched {id}, but cleanup failed. If compute status still lists it, \
+                 run compute clean {id} later"
+            );
         }
     }
     Ok(())
