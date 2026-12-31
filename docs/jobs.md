@@ -72,6 +72,17 @@ compares checksums and links those files from its own copy. With
 `--release-input` it has no copy, so remove large inputs at the end of
 such a job.
 
+If the worker cannot read some of the files, such as one that the job left
+without read permission, the scheduler tries for two minutes and then keeps
+everything else. A job that completed counts as failed, so jobs that depend
+on it do not run, and its status and log say what is missing. Those files
+stay on the worker until it needs the space or removes the job.
+
+rsync copies directories only about 1000 levels deep and paths of up to about
+4000 bytes, so the same happens to anything beyond. What was collected of
+such a tree may be too deep to fetch, but the job's log can be read and the
+job cleaned.
+
 `compute fetch ID NEW_DIR` copies the collected working tree, inputs
 included, into a directory that must not exist yet. It refuses a job that
 has not finished. A failed fetch removes its partial copy, so the same

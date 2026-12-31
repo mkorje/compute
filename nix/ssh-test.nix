@@ -1376,6 +1376,27 @@ pkgs.testers.runNixOSTest {
         )
         worker1.succeed("systemctl start compute-dispatch.timer")
 
+    with subtest("a job ends without the files that its worker cannot read"):
+        steps = "echo kept > kept; echo lost > lost; chmod 0 lost"
+        lossy = alice(f"compute submit --host worker2 --no-checkpoint -- sh -c '{steps}'").strip()
+        after = alice(f"compute submit --after {lossy} --no-checkpoint -- true").strip()
+        # Attempts count only a minute apart, so let it pass.
+        tries = f"{central}/{lossy}/unreadable"
+        worker1.wait_until_succeeds(
+            f"touch -c -d '1 hour ago' {tries}; test -e {central}/{lossy}/result", timeout=90
+        )
+        client.fail(f"su -l alice -c 'compute wait {lossy}'")
+        reason = "lost: Permission denied (13)"
+        worker1.succeed(f"grep -qxF 'failed to collect {reason}' {central}/{lossy}/result")
+        t.assertIn(f"compute: could not collect {reason}", alice(f"compute logs {lossy}"))
+        client.fail(f"su -l alice -c 'compute wait {after}'")
+        t.assertIn("dependency failed", alice(f"compute status {after}"))
+        # The rest has arrived, and the job can go everywhere.
+        alice(f"compute fetch --clean {lossy} lossy")
+        t.assertEqual(alice("ls lossy && cat lossy/kept"), "kept\nkept\n")
+        worker1.succeed(f"test ! -e {central}/{lossy}")
+        worker2.wait_until_succeeds(f"test ! -e {queue}/{lossy}", timeout=30)
+
     with subtest("an upload keeps the space that it still needs"):
         # Passes on 20 MiB, then waits. rsync keeps the pipe open until SSH
         # ends, so nothing may wait for the end of that pipe.

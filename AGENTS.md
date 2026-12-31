@@ -99,6 +99,11 @@ All client jobs go through one scheduler.
   job without a limit never counts as ending, so the holder's start can
   only move earlier as short jobs come and go. Its files outlast it, so it
   never takes disk space that is kept.
+- A result that its worker cannot read as a whole ends its job after three
+  attempts over two minutes, or it would never end. Only what rsync says of
+  its sender and of long paths counts: trouble on the scheduler, such as a
+  full disk, must not cost a job its files. What did arrive becomes the
+  result, and a completed job then fails.
 - A worker voids a delivery that never reached its queue, under the
   pending lock, only when its staged input or a partial copy proves the
   delivery came. Otherwise a lost receipt requires investigation. The SSH

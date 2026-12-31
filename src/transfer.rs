@@ -1,10 +1,11 @@
 use crate::{queue, room::Claim};
+use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -19,6 +20,115 @@ fn location(root: &str, host: Option<&OsStr>, path: &str) -> Result<OsString> {
     Ok(format!("{host}:{}/{path}", root).into())
 }
 
+/// How an rsync process that failed has ended.
+#[derive(Debug)]
+struct Failed(ExitStatus);
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "rsync failed ({})", self.0)
+    }
+}
+
+impl Error for Failed {}
+
+/// What a worker could not read of a tree, though all else arrived.
+#[derive(Debug, PartialEq)]
+pub struct Unreadable(String);
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for Unreadable {}
+
+/// rsync's exit status when only some files did not arrive.
+const PARTIAL: i32 = 23;
+
+/// What the sender of PART could not read, from what rsync SAID before it
+/// ended as PARTIAL. None if the receiver had trouble too, as on a full disk,
+/// or if the line that rsync ends with is missing, since SAID may then lack
+/// more.
+fn unreadable(said: impl BufRead, part: &str) -> Option<Unreadable> {
+    let (mut first, mut count) = (None, 0);
+    let mut torn = HashSet::new();
+    for line in said.split(b'\n') {
+        let line = line.ok()?;
+        let line = String::from_utf8_lossy(&line);
+        // After this line, its other processes only notice that it is over.
+        if line.starts_with("rsync error: ") {
+            let first = first?;
+            return Some(Unreadable(match count {
+                1 => first,
+                _ => format!("{count} files or directories, first {first}"),
+            }));
+        }
+        // A file that arrived with other contents may do better the next time,
+        // unless the sender has said that it cannot read it to its end.
+        if let Some(error) = line.strip_prefix("ERROR: ") {
+            let name = error.rsplit_once(" failed verification -- ")?.0;
+            if torn.contains(name) {
+                continue;
+            }
+            return None;
+        }
+        let Some((path, reason)) = complaint(&line)? else {
+            continue;
+        };
+        let path = match path.split_once(part.trim_end_matches('/')) {
+            Some((_, path)) => path.trim_start_matches('/'),
+            None => path,
+        };
+        // rsync tries such a file twice.
+        if line.contains("] read errors mapping ") && !torn.insert(path.to_owned()) {
+            continue;
+        }
+        count += 1;
+        first.get_or_insert_with(|| {
+            let path = if path.is_empty() { "." } else { path };
+            format!("{}: {reason}", shorten(path))
+        });
+    }
+    None
+}
+
+// The path that LINE of rsync's errors says will never arrive, and why, if it
+// says so of any. None if it is about trouble that may pass.
+fn complaint(line: &str) -> Option<Option<(&str, &str)>> {
+    if let Some((side, error)) = line
+        .strip_prefix("rsync: [")
+        .and_then(|line| line.split_once("] "))
+    {
+        // Such as opendir "PATH" failed: Permission denied (13).
+        let path = error
+            .split_once('"')
+            .and_then(|(_, rest)| rest.rsplit_once('"'));
+        let reason = error.rsplit_once(": ");
+        return (side == "sender").then_some(Some((path?.0, reason?.1)));
+    }
+    // A path may have 4095 bytes, and a little less on its way.
+    let long = line
+        .strip_prefix("filename overflows max-path len by ")
+        .and_then(|rest| rest.split_once(": "))
+        .map(|(_, path)| path)
+        .or_else(|| line.strip_prefix("skipping overly long name: "))
+        .or_else(|| line.strip_prefix("temporary filename too long: "));
+    Some(long.map(|path| (path, "path too long")))
+}
+
+// PATH without its middle, if it is too long to show.
+fn shorten(path: &str) -> String {
+    const END: usize = 40;
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= 2 * END + 3 {
+        return path.to_owned();
+    }
+    let (start, end) = (&chars[..END], &chars[chars.len() - END..]);
+    format!("{}...{}", String::from_iter(start), String::from_iter(end))
+}
+
 // On the receiving host, stop rsync if another writer consumes the
 // margin during a long transfer. A failed copy never acknowledges a job.
 // CLAIM learns how much has arrived.
@@ -30,7 +140,7 @@ pub fn receive(cmd: &mut Command, dir: &Path, claim: Option<&Claim>) -> Result<(
     loop {
         if let Some(status) = child.try_wait()? {
             if !status.success() {
-                return Err(format!("rsync failed ({status})").into());
+                return Err(Failed(status).into());
             }
             return Ok(());
         }
@@ -343,7 +453,8 @@ pub fn discard(target: &Path) -> io::Result<()> {
 /// filesystem. Files that the job left as they were are linked from the
 /// scheduler's own copy of its inputs instead of crossing the network again.
 /// Client sessions pull outside the dispatch service, so name the scheduler's
-/// SSH settings. CLAIM learns how much has arrived.
+/// SSH settings. CLAIM learns how much has arrived. Fails with Unreadable if
+/// the worker could not read some of it and everything else has arrived.
 pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path, claim: Option<&Claim>) -> Result<()> {
     let source = location(queue::DEFAULT_ROOT, Some(host.as_ref()), part)?;
     if !dest.exists() {
@@ -355,13 +466,36 @@ pub fn pull(host: &str, part: &str, dest: &Path, dir: &Path, claim: Option<&Clai
         if Path::new(config).is_file() {
             cmd.env("RSYNC_RSH", format!("ssh -F {config}"));
         }
-        receive(&mut cmd, dir, claim)
+        // Only what rsync says tells which side had trouble.
+        let path = dir.join("rsync-errors");
+        let mut said = File::options()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        fs::remove_file(path)?;
+        let copied = receive(cmd.stderr(said.try_clone()?), dir, claim);
+        said.rewind()?;
+        let _ = io::copy(&mut said, &mut io::stderr());
+        copied.or_else(|err| {
+            let partial = err
+                .downcast_ref::<Failed>()
+                .is_some_and(|Failed(status)| status.code() == Some(PARTIAL));
+            said.rewind()?;
+            let lost = partial.then(|| unreadable(BufReader::new(said), part));
+            Err(lost.flatten().map_or(err, Into::into))
+        })
     };
     if let Some(inputs) = crate::scheduler::inputs(dir) {
         let inputs = Linkable::new(&inputs, dir)?;
         match copy(Some(Basis::Link(inputs.0.canonicalize()?.as_os_str()))) {
             // rsync syncs only the files it receives, not the links.
             Ok(()) => return Ok(sync(dest)?),
+            Err(err) if err.is::<Unreadable>() => {
+                sync(dest)?;
+                return Err(err);
+            }
             // A worker from before this refuses to compare checksums.
             Err(err) => eprintln!("compute: {err}, copying the inputs too"),
         }
@@ -671,6 +805,49 @@ mod tests {
         assert_ne!(inode(copy.join("kept")), inode(inputs.join("kept")));
         assert_eq!(fs::read_to_string(copy.join("changed")).unwrap(), "fake");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_tree_that_the_sender_cannot_read_is_told_from_other_failures() {
+        let part = "q-1/work/";
+        let lost = |said: &str| unreadable(said.as_bytes(), part).map(|lost| lost.0);
+        let file = r#"rsync: [sender] send_files failed to open "/queue/q-1/work/a/key": Permission denied (13)"#;
+        let end = "rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1987) [generator=3.5.2]";
+        let one = lost(&format!("{file}\n{end}\n"));
+        assert_eq!(one.unwrap(), "a/key: Permission denied (13)");
+        let deep = format!("/queue/q-1/work/{}", "d/".repeat(1100));
+        let opened =
+            format!(r#"rsync: [sender] opendir "{deep}" failed: Cannot allocate memory (12)"#);
+        let two = lost(&format!("{opened}\n{file}\n{end}\n")).unwrap();
+        let (start, reason) = two.split_once(": ").unwrap();
+        assert!(start.starts_with("2 files or directories, first d/d/") && start.len() < 120);
+        assert_eq!(reason, "Cannot allocate memory (12)");
+        // The working tree itself, and what its end left another process with.
+        let whole = concat!(
+            r#"rsync: [sender] change_dir "/queue/q-1/work" failed: Permission denied (13)"#,
+            "\nrsync error: some files/attrs were not transferred (code 23)\n",
+            "rsync: [Receiver] write error: Broken pipe (32)\n"
+        );
+        assert_eq!(lost(whole).unwrap(), ".: Permission denied (13)");
+        // rsync has its own words for paths of more than 4095 bytes.
+        for start in [
+            "filename overflows max-path len by 15",
+            "skipping overly long name",
+        ] {
+            let long = lost(&format!("{start}: name/name\n{end}\n"));
+            assert_eq!(long.unwrap(), "name/name: path too long");
+        }
+        // A bad block, which rsync also reports as a file that changed.
+        let torn = r#"rsync: [sender] read errors mapping "/queue/q-1/work/a/key": Input/output error (5)"#;
+        let changed = "ERROR: a/key failed verification -- update discarded.";
+        let twice = lost(&format!("{torn}\n{torn}\n{changed}\n{end}\n"));
+        assert_eq!(twice.unwrap(), "a/key: Input/output error (5)");
+        assert_eq!(lost(&format!("{file}\n{changed}\n{end}\n")), None);
+        // The receiver may do better the next time, as once there is space.
+        let full = r#"rsync: [receiver] write failed on "/a": No space left on device (28)"#;
+        assert_eq!(lost(&format!("{file}\n{full}\n{end}\n")), None);
+        assert_eq!(lost(&format!("{end}\n")), None);
+        assert_eq!(lost(&format!("{file}\n")), None);
     }
 
     #[test]

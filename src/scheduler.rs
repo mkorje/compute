@@ -443,6 +443,32 @@ pub fn worker(action: &str, id: &str, key: &str, extra: &[String]) -> Result<()>
     Ok(())
 }
 
+/// Attempts to collect a result that its worker cannot read as a whole.
+const COLLECTIONS: usize = 3;
+/// The time between two that count, since its trouble may pass.
+const COLLECT_AGAIN: Duration = Duration::from_secs(60);
+/// How many of them have failed.
+const UNREADABLE: &str = "unreadable";
+
+// Collect the result of the job in DIR from HOST. Returns what is missing once
+// HOST has failed COLLECTIONS times to read it, but has sent everything else.
+fn collect_result(dir: &Path, id: &str, host: &str) -> Result<Option<transfer::Unreadable>> {
+    let lost = match transfer::collect(host, id, dir) {
+        Ok(()) => return Ok(None),
+        Err(err) => *err.downcast::<transfer::Unreadable>()?,
+    };
+    let last = dir.join(UNREADABLE).metadata().and_then(|m| m.modified());
+    let again = !last.is_ok_and(|t| t.elapsed().is_ok_and(|t| t < COLLECT_AGAIN));
+    let failed = read(dir, UNREADABLE).parse().unwrap_or(0) + usize::from(again);
+    if failed < COLLECTIONS {
+        if again {
+            publish(dir, UNREADABLE, failed.to_string().as_bytes())?;
+        }
+        return Err(format!("{host} cannot read all of the result yet, {lost}").into());
+    }
+    Ok(Some(lost))
+}
+
 // VERB is queue-poll, or queue-withdraw to ask for an unstarted job back.
 fn collect(
     dir: &Path,
@@ -495,15 +521,24 @@ fn collect(
     }
     release_input(dir)?;
     let work = dir.join("returned");
-    transfer::collect(host, id, dir)?;
+    let lost = collect_result(dir, id, host)?;
     // Rename before publishing success. A crash between renames can resume.
     if !dir.join(RELEASED).exists() && !dir.join("submitted").exists() {
         fs::rename(dir.join("work"), dir.join("submitted"))?;
+    } else if dir.join("work").symlink_metadata().is_ok() {
+        // From such a pass, which may have collected less than this one.
+        crate::btrfs::remove(&dir.join("work"))?;
     }
-    if !dir.join("work").exists() {
-        fs::rename(&work, dir.join("work"))?;
+    fs::rename(&work, dir.join("work"))?;
+    let mut result = fs::read(dir.join("received-result"))?;
+    if let Some(lost) = lost {
+        eprintln!("{id}: {host} still cannot read all of the result, {lost}");
+        queue::note(dir, &format!("could not collect {lost}"));
+        // Jobs that depend on it must not run without these files.
+        if result == b"completed" {
+            result = format!("failed to collect {lost}").into_bytes();
+        }
     }
-    let result = fs::read(dir.join("received-result"))?;
     publish(dir, "result", &result)?;
     crate::roots::release(dir)?;
     // The result supersedes any snapshot of the running job.
