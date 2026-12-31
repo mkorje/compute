@@ -21,6 +21,8 @@ jobs:
       - uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78 # v1.1.1
       - uses: DeterminateSystems/update-flake-lock@da03c0f078bc4b2c37ee4f7e072d34bf8f188bb3 # v29
         id: update
+        with:
+          pr-labels: dependencies
       # A push or pull request made with the workflow's own token starts no
       # workflow, but a dispatch does, so start CI on the branch directly.
       - run: gh workflow run ci.yaml --repo "$GITHUB_REPOSITORY" --ref update_flake_lock_action
