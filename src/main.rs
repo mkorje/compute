@@ -69,6 +69,12 @@ fn word(args: &mut impl Iterator<Item = OsString>) -> Result<String, Box<dyn Err
         .ok_or_else(|| INVALID.into())
 }
 
+/// All arguments of an internal command that are left.
+fn rest(args: impl Iterator<Item = OsString>) -> Result<Vec<String>, Box<dyn Error>> {
+    args.map(|arg| arg.into_string().map_err(|_| INVALID.into()))
+        .collect()
+}
+
 fn validate_name(name: &str) -> Result<(), Box<dyn Error>> {
     if name.is_empty()
         || !name
@@ -148,143 +154,79 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     let mut args = words.into_iter();
     let first = args.next().unwrap_or_default();
-    if first == "ssh-gate" {
-        gate::serve(&word(&mut args)?)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "checkpoint-active" {
-        shutdown::checkpoint()?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "power-record" {
-        let args: Vec<String> = args
-            .map(|arg| arg.into_string().map_err(|_| INVALID))
-            .collect::<Result<_, _>>()?;
-        power::record(&args)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "power-return" {
-        power::serve()?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "queue-woken" {
-        power::confirm(&word(&mut args)?, &word(&mut args)?)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "monitor-pressure" {
-        pressure::monitor()?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "limit-power" {
-        powercap::command(&word(&mut args)?)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "queue-reclaim" || first == "scheduler-reclaim" {
-        if first == "scheduler-reclaim" {
-            queue::enter_scheduler();
-        }
-        reclaim::run(&queue::root(), queue::scheduling())?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "queue-reboot" {
-        let args: Vec<String> = args
-            .map(|arg| arg.into_string().map_err(|_| INVALID))
-            .collect::<Result<_, _>>()?;
-        if args == ["--refused"] {
-            reboot::refused()?;
-            return Ok(ExitCode::SUCCESS);
-        }
-        // systemd's ExecCondition skips the reboot on 1 but fails on 255.
-        return Ok(match reboot::prepare(&args) {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) => ExitCode::FAILURE,
-            Err(err) => {
-                eprintln!("compute: {err}");
-                ExitCode::from(255)
-            }
-        });
-    }
-    if first == "queue-drain" {
-        queue::drain()?;
-        return Ok(ExitCode::SUCCESS);
-    }
+    let command = first.to_str().unwrap_or_default();
     if matches!(
-        first.to_str(),
-        Some("dispatch" | "scheduler-space" | "queue-hold" | "scheduler")
+        command,
+        "dispatch" | "scheduler-space" | "queue-hold" | "scheduler" | "scheduler-reclaim"
     ) {
         queue::enter_scheduler();
     }
-    if first == "scheduler-space" || first == "queue-space" {
-        let target = word(&mut args)?;
-        let options = args
-            .map(|arg| arg.into_string())
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| "invalid disk probe")?;
-        storage::answer(
-            &target,
-            &options.iter().map(String::as_str).collect::<Vec<_>>(),
-        )?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "dispatch" {
-        scheduler::tick()?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "queue-hold" {
-        queue_hold(args)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if matches!(
-        first.to_str(),
-        Some("queue-deliver" | "queue-poll" | "queue-withdraw" | "queue-ack")
-    ) {
-        let (id, key) = (word(&mut args)?, word(&mut args)?);
-        let extra = args.map(|arg| arg.into_string().map_err(|_| INVALID));
-        let extra: Vec<String> = extra.collect::<Result<_, _>>()?;
-        scheduler::worker(first.to_str().unwrap(), &id, &key, &extra)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "queue-reuse" || first == "queue-keep" {
-        let (origin, key) = (word(&mut args)?, word(&mut args)?);
-        if first == "queue-reuse" {
-            transfer::reuse(&origin, &key)?;
-        } else {
+    match command {
+        "ssh-gate" => gate::serve(&word(&mut args)?)?,
+        "checkpoint-active" => shutdown::checkpoint()?,
+        "power-record" => power::record(&rest(args)?)?,
+        "power-return" => power::serve()?,
+        "queue-woken" => power::confirm(&word(&mut args)?, &word(&mut args)?)?,
+        "monitor-pressure" => pressure::monitor()?,
+        "limit-power" => powercap::command(&word(&mut args)?)?,
+        "queue-reclaim" | "scheduler-reclaim" => reclaim::run(&queue::root(), queue::scheduling())?,
+        "queue-reboot" => return queue_reboot(&rest(args)?),
+        "queue-drain" => queue::drain()?,
+        "queue-space" | "scheduler-space" => {
+            let target = word(&mut args)?;
+            let options = rest(args).map_err(|_| "invalid disk probe")?;
+            let options: Vec<&str> = options.iter().map(String::as_str).collect();
+            storage::answer(&target, &options)?
+        }
+        "dispatch" => scheduler::tick()?,
+        "queue-hold" => queue_hold(args)?,
+        "queue-deliver" | "queue-poll" | "queue-withdraw" | "queue-ack" => {
+            let (id, key) = (word(&mut args)?, word(&mut args)?);
+            scheduler::worker(command, &id, &key, &rest(args)?)?
+        }
+        "queue-reuse" => transfer::reuse(&word(&mut args)?, &word(&mut args)?)?,
+        "queue-keep" => {
+            let (origin, key) = (word(&mut args)?, word(&mut args)?);
             let kept = transfer::keep(&origin, &key);
             // The kept copy serves later jobs from now on.
             offer::discard(&key)?;
-            kept?;
+            kept?
         }
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "queue-offer" {
-        offer::serve()?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "queue-claim" {
-        offer::claim(&word(&mut args)?, &word(&mut args)?)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "worker-control" {
-        let (id, key) = (word(&mut args)?, word(&mut args)?);
-        scheduler::control(&id, &key, args.collect())?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "scheduler" || first == "worker" {
-        client::manage(args.collect(), false)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if first == "queue-examine" {
-        let (path, program) = (args.next().ok_or(INVALID)?, args.next().ok_or(INVALID)?);
-        if let Some(obstacle) = program::obstacle(&program, &path) {
-            println!("{}", obstacle.encode());
+        "queue-offer" => offer::serve()?,
+        "queue-claim" => offer::claim(&word(&mut args)?, &word(&mut args)?)?,
+        "worker-control" => {
+            let (id, key) = (word(&mut args)?, word(&mut args)?);
+            scheduler::control(&id, &key, args.collect())?
         }
-        return Ok(ExitCode::SUCCESS);
+        "scheduler" | "worker" => client::manage(args.collect(), false)?,
+        "queue-examine" => {
+            let (path, program) = (args.next().ok_or(INVALID)?, args.next().ok_or(INVALID)?);
+            if let Some(obstacle) = program::obstacle(&program, &path) {
+                println!("{}", obstacle.encode());
+            }
+        }
+        "queue-task" => return queue_task(args),
+        _ => client::manage(env::args_os().skip(1).collect(), true)?,
     }
-    if first == "queue-task" {
-        return queue_task(args);
-    }
-    client::manage(env::args_os().skip(1).collect(), true)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// What systemd runs around a reboot for an update: `queue-reboot --refused`
+/// after one that did not come, and otherwise reboot::prepare with ARGS.
+fn queue_reboot(args: &[String]) -> Result<ExitCode, Box<dyn Error>> {
+    if args == ["--refused"] {
+        reboot::refused()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    // systemd's ExecCondition skips the reboot on 1 but fails on 255.
+    Ok(match reboot::prepare(args) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => {
+            eprintln!("compute: {err}");
+            ExitCode::from(255)
+        }
+    })
 }
 
 /// A client hands the scheduler a job: `queue-hold TARGET WAKE [INPUT [FATE
