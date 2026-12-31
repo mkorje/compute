@@ -16,13 +16,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::queue;
+use crate::sys::O_NOFOLLOW;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The scheduler's confirmation of a wake, in the queue's root.
 pub const WOKEN: &str = "woken";
 const RECORD: &str = "last";
-const O_NOFOLLOW: i32 = 0o400_000;
 // Packets repeat every five minutes until the worker answers, and a
 // hibernated machine may wait for its disk passphrase in between.
 const BEFORE: u64 = 60;

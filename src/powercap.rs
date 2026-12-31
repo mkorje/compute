@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::pressure;
 use crate::queue;
+use crate::sys::{O_NOFOLLOW, O_NONBLOCK};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -32,8 +33,6 @@ const GRACE: Duration = Duration::from_secs(10);
 const RETURNS: Duration = Duration::from_secs(30);
 /// The share of one CPU below which jobs only wait, as paused ones do.
 const IDLE: f64 = 0.1;
-const O_NONBLOCK: i32 = 0o4000;
-const O_NOFOLLOW: i32 = 0o400_000;
 
 /// The files with each CPU package's long and short-term limits below ZONES, in
 /// microwatts. The peak limit is for microseconds, and a sustained one there
