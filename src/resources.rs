@@ -1,5 +1,8 @@
 //! Admission uses a snapshot. CPU affinity and thread hints also apply at launch.
 use std::{fs, io, os::unix::process::CommandExt, process::Command};
+
+use crate::sys;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -455,53 +458,25 @@ impl Request {
             cmd.env("CUDA_VISIBLE_DEVICES", gpu.id);
         }
         if self.cpus > 0 {
-            let mut mask = [0usize; 128];
-            let len = size_of_val(&mask);
-            // SAFETY: the kernel fills our writable CPU bitset for the calling thread.
-            if unsafe { sched_getaffinity(0, len, mask.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            let allowed = mask;
-            mask.fill(0);
+            let allowed = sys::cpus()?;
+            let mut mask = Vec::new();
             for &cpu in cores {
-                let word = cpu / usize::BITS as usize;
-                let bit = 1usize << (cpu % usize::BITS as usize);
-                if allowed.get(word).is_none_or(|bits| bits & bit == 0) {
+                if !allowed.contains(&cpu) {
                     return Err("requested CPU unavailable".into());
                 }
-                mask[word] |= bit;
+                sys::add_cpu(&mut mask, cpu);
             }
-            // SAFETY: the child makes only a syscall with the captured bitset.
-            unsafe {
-                cmd.pre_exec(move || {
-                    if sched_setaffinity(0, len, mask.as_ptr()) == 0 {
-                        Ok(())
-                    } else {
-                        Err(io::Error::last_os_error())
-                    }
-                });
-            }
+            // SAFETY: set_cpus only makes a system call with the captured mask.
+            unsafe { cmd.pre_exec(move || sys::set_cpus(&mask)) };
         }
         Ok(())
     }
 }
 
-unsafe extern "C" {
-    fn sched_getaffinity(pid: i32, len: usize, mask: *mut usize) -> i32;
-    fn sched_setaffinity(pid: i32, len: usize, mask: *const usize) -> i32;
-}
-
 pub fn cores() -> Result<Vec<usize>> {
-    let mut mask = [0usize; 128];
-    // SAFETY: the kernel fills a writable bitset for the calling thread.
-    if unsafe { sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let width = usize::BITS as usize;
-    Ok((0..mask.len() * width)
-        .filter(|n| mask[n / width] & (1 << (n % width)) != 0)
-        .take(std::thread::available_parallelism()?.get())
-        .collect())
+    let mut cores = sys::cpus()?;
+    cores.truncate(std::thread::available_parallelism()?.get());
+    Ok(cores)
 }
 
 /// Every compute service runs in this slice. Everything outside it has priority.
