@@ -17,8 +17,9 @@ The module creates two dedicated accounts, `compute-scheduler` and
 `compute-worker`. sshd reads their authorized keys only from the module's
 options, never from their home directories, which jobs and transfers can
 write. Every key has OpenSSH's `restrict` option and a forced command,
-`compute ssh-gate`, which runs only the compute verbs, rsync paths and
-`nix-daemon --stdio` that its holder needs. None opens a shell, and
+`compute ssh-gate`, which runs only the compute commands, rsync paths and
+`nix-daemon --stdio` that its holder needs. It also checks the action, such
+as `status` in `compute scheduler status`. None opens a shell, and
 arguments travel as data rather than through one.
 
 Store paths copied to the scheduler and workers must still satisfy their

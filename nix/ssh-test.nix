@@ -1625,9 +1625,12 @@ pkgs.testers.runNixOSTest {
         t.assertEqual("once", alice("cat recovered/runs").strip())
 
     with subtest("SSH keys run only the commands compute needs"):
-        for command in ["true", "sh -c id", "compute worker status",
+        refusal = "not allowed for this key"
+        for command in ["true", "sh -c id", "compute worker status", "compute scheduler submit -- true",
                         "rsync --server --sender -ltpre.iLsfxCIvu . /etc/"]:
-            client.fail(f"su -l alice -c {shlex.quote('ssh -T worker1 ' + command)} < /dev/null")
+            t.assertIn(refusal, client.fail(
+                f"su -l alice -c {shlex.quote('ssh -T worker1 ' + command)} < /dev/null 2>&1"
+            ))
         client.fail("su -l alice -c 'rsync worker1:/etc/hostname /tmp/stolen' < /dev/null")
         # A key for events reads those and counts jobs, and nothing else.
         client.succeed(
@@ -1643,6 +1646,7 @@ pkgs.testers.runNixOSTest {
         dispatch = "runuser -u compute-scheduler -- ssh -F /etc/compute/ssh_config"
         worker1.fail(f"{dispatch} worker2 true < /dev/null")
         worker1.fail(f"{dispatch} worker2 rsync --server --sender -ltpre.iLsfxCIvu . /etc/ < /dev/null")
+        t.assertIn(refusal, worker1.fail(f"{dispatch} worker2 compute worker submit -- true < /dev/null 2>&1"))
         worker1.succeed(f"{dispatch} worker2 compute worker load < /dev/null")
         # A job can replace its own working tree with a symlink.
         fetch = f"runuser -u compute-scheduler -- rsync -e 'ssh -F /etc/compute/ssh_config' -rltp --safe-links worker2:{queue}/{job}/work/"

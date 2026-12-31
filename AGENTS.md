@@ -48,10 +48,11 @@ All client jobs go through one scheduler.
 - src/help.rs holds a help page for each user command. Give every new
   command or option one, since `compute help` lists only those pages.
 - src/gate.rs is the forced command for client and dispatch keys. It runs
-  only the compute verbs, rsync server paths and nix-daemon --stdio that
-  the peer uses, without a shell. Extend it with any new remote command.
-  Keys in scheduler.eventKeys have a role that can only read events and
-  counts, since they lie unprotected on clients.
+  only the compute commands, rsync server paths and nix-daemon --stdio that
+  the peer uses, without a shell. It lists the actions of `scheduler`,
+  `worker` and `worker-control` for each role, so extend it with any new
+  remote command or action. Keys in scheduler.eventKeys have a role that can
+  only read events and counts, since they lie unprotected on clients.
 - src/batch.rs expands arrays and resolves dependencies on the scheduler.
   Hold its lock while listing jobs for dispatch, staging a submission or
   removing results. A journal protects against dispatching a partial

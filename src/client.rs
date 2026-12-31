@@ -75,7 +75,8 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         .unwrap_or_default()
         .to_owned();
     let mut action = action.as_str();
-    // Other compute processes also send these internal verbs.
+    // Other compute processes also send these internal verbs. src/gate.rs lists
+    // which of all actions a key may send.
     if crate::help::find(action).is_none()
         && !matches!(
             action,

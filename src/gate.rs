@@ -106,52 +106,100 @@ fn kept_input<'a>(args: &[&'a str], root: &str) -> Option<&'a str> {
     relative.strip_prefix(".input-")?.strip_suffix("/tree/")
 }
 
+// What a client asks of `compute scheduler`, itself or for `compute top` and
+// `compute fetch`. It submits with scheduler-space, rsync and queue-hold.
+const SCHEDULER_ACTIONS: &[&str] = &[
+    "cancel",
+    "checkpoint",
+    "clean",
+    "counts",
+    "drain",
+    "events",
+    "feed",
+    "follow",
+    "grant",
+    "inspect",
+    "load",
+    "logs",
+    "mode",
+    "nodes",
+    "pause",
+    "priority",
+    "ready",
+    "restore",
+    "resume",
+    "retry",
+    "snapshot",
+    "stats",
+    "status",
+    "wait",
+    "wake",
+];
+
+// What the scheduler asks of a whole worker.
+const WORKER_ACTIONS: &[&str] = &["drain", "feed", "load", "mode", "pause", "resume"];
+
+// What the scheduler asks about a job that it delivered.
+const JOB_ACTIONS: &[&str] = &[
+    "cancel",
+    "checkpoint",
+    "clean",
+    "follow",
+    "grant",
+    "inspect",
+    "logs",
+    "pause",
+    "priority",
+    "restore",
+    "resume",
+    "snapshot",
+    "status",
+];
+
+/// Whether a key with ROLE may run `compute` with ARGS. The command itself
+/// checks what follows its action.
+fn permitted(role: &str, args: &[&str]) -> bool {
+    match (role, args) {
+        ("events", ["scheduler", action, ..]) => matches!(*action, "events" | "counts"),
+        ("scheduler", ["scheduler", action, ..]) => SCHEDULER_ACTIONS.contains(action),
+        ("scheduler", ["scheduler-space" | "queue-hold", ..]) => true,
+        ("worker", ["worker", action, ..]) => WORKER_ACTIONS.contains(action),
+        ("worker", ["worker-control", _id, _receipt, action, ..]) => JOB_ACTIONS.contains(action),
+        (
+            "worker",
+            [
+                "queue-space" | "queue-deliver" | "queue-poll" | "queue-withdraw" | "queue-ack"
+                | "queue-reuse" | "queue-claim" | "queue-keep" | "queue-woken",
+                ..,
+            ],
+        ) => true,
+        _ => false,
+    }
+}
+
 /// Run the command a scheduler (ROLE worker) or client (ROLE scheduler)
 /// requested, if it is one they need.
 pub fn serve(role: &str) -> Result<()> {
     if role == "events" {
         let requested = env::var("SSH_ORIGINAL_COMMAND").unwrap_or_default();
-        let [
-            "compute",
-            "scheduler",
-            verb @ ("events" | "counts"),
-            rest @ ..,
-        ] = &words(&requested)[..]
-        else {
-            return Err("this key can only follow compute events and counts".into());
+        return match &words(&requested)[..] {
+            ["compute", args @ ..] if permitted(role, args) => {
+                Err(Command::new(env::current_exe()?).args(args).exec().into())
+            }
+            _ => Err("this key can only follow compute events and counts".into()),
         };
-        let mut command = Command::new(env::current_exe()?);
-        return Err(command.args(["scheduler", verb]).args(rest).exec().into());
     }
-    let (root, verbs): (&str, &[&str]) = match role {
-        "worker" => (
-            queue::DEFAULT_ROOT,
-            &[
-                "queue-space",
-                "queue-deliver",
-                "queue-poll",
-                "queue-withdraw",
-                "queue-ack",
-                "queue-reuse",
-                "queue-claim",
-                "queue-keep",
-                "queue-woken",
-                "worker-control",
-                "worker",
-            ],
-        ),
-        "scheduler" => (
-            queue::SCHEDULER_ROOT,
-            &["scheduler-space", "queue-hold", "scheduler"],
-        ),
+    let root = match role {
+        "worker" => queue::DEFAULT_ROOT,
+        "scheduler" => queue::SCHEDULER_ROOT,
         _ => return Err("unknown SSH gate role".into()),
     };
     let requested = env::var("SSH_ORIGINAL_COMMAND").map_err(|_| "this key cannot open a shell")?;
     let args = words(&requested);
     let mut command = match args.as_slice() {
-        ["compute", verb, rest @ ..] if verbs.contains(verb) => {
+        ["compute", rest @ ..] if permitted(role, rest) => {
             let mut command = Command::new(env::current_exe()?);
-            command.arg(verb).args(rest);
+            command.args(rest);
             command
         }
         ["rsync", "--server", rest @ ..] if rsync_target(rest, root).is_some() => {
@@ -207,6 +255,123 @@ mod tests {
     use super::*;
 
     const ID: &str = "q-01797914845536547937";
+
+    #[test]
+    fn a_role_runs_only_the_commands_its_peer_sends() {
+        let receipt = "a".repeat(32);
+        let allowed = |role: &str, line: &str| permitted(role, &words(line));
+        for line in [
+            "scheduler-space closure",
+            "queue-hold auto 0",
+            "scheduler cancel ID",
+            "scheduler checkpoint ID",
+            "scheduler clean --older-than 7d",
+            "scheduler clean ID",
+            "scheduler counts --follow --json",
+            "scheduler drain desk",
+            "scheduler events --json --since 1h",
+            "scheduler feed",
+            "scheduler follow ID",
+            "scheduler grant ID desk",
+            "scheduler inspect ID --json",
+            "scheduler load",
+            "scheduler logs ID",
+            "scheduler mode quiet --host desk",
+            "scheduler nodes --json",
+            "scheduler pause --gpu",
+            "scheduler priority ID high",
+            "scheduler ready ID",
+            "scheduler restore ID 2",
+            "scheduler resume --host desk",
+            "scheduler retry ID",
+            "scheduler snapshot ID",
+            "scheduler stats --by worker",
+            "scheduler status",
+            "scheduler wait --any --json ID",
+            "scheduler wake desk",
+        ] {
+            assert!(allowed("scheduler", line), "{line}");
+            assert!(!allowed("worker", line), "{line}");
+            let events = line.contains("events") || line.contains("counts");
+            assert_eq!(allowed("events", line), events, "{line}");
+        }
+        for line in [
+            "queue-space store closure",
+            "queue-deliver ID KEY desk",
+            "queue-poll ID KEY fault failing",
+            "queue-withdraw ID KEY",
+            "queue-ack ID KEY",
+            "queue-reuse ID KEY",
+            "queue-claim KEY KEY",
+            "queue-keep ID KEY",
+            "queue-woken 1 2",
+            "worker drain",
+            "worker feed",
+            "worker load",
+            "worker mode idle-only",
+            "worker pause --gpu",
+            "worker resume",
+        ] {
+            assert!(allowed("worker", line), "{line}");
+            assert!(!allowed("scheduler", line), "{line}");
+            assert!(!allowed("events", line), "{line}");
+        }
+        let control = |action: &str| format!("worker-control {ID} {receipt} {action}");
+        for action in [
+            "cancel ID",
+            "checkpoint ID",
+            "clean ID",
+            "follow ID",
+            "grant ID",
+            "inspect ID --json",
+            "logs ID",
+            "pause ID",
+            "priority ID low",
+            "restore ID 2",
+            "resume ID",
+            "snapshot ID",
+            "snapshot ID --remove",
+            "status ID",
+        ] {
+            assert!(allowed("worker", &control(action)), "{action}");
+            assert!(!allowed("scheduler", &control(action)), "{action}");
+        }
+        // Nobody sends these, whether or not compute knows them locally.
+        for action in ["submit", "sweep", "fetch", "top", "help", "--help", "x", ""] {
+            for line in [
+                format!("scheduler {action}"),
+                format!("worker {action}"),
+                control(action),
+                action.to_owned(),
+            ] {
+                for role in ["scheduler", "worker", "events"] {
+                    assert!(!allowed(role, &line), "{role}: {line}");
+                }
+            }
+        }
+        for line in ["ssh-gate worker", "dispatch", "queue-task run", "status"] {
+            assert!(!allowed("scheduler", line) && !allowed("worker", line));
+        }
+        assert!(!allowed(
+            "worker",
+            &format!("worker-control {ID} status {ID}")
+        ));
+        assert!(!allowed("other", "scheduler status"));
+    }
+
+    // A new command belongs in the scheduler's list, or here if clients never
+    // send it under its own name.
+    #[test]
+    fn clients_can_send_every_command_that_the_scheduler_answers() {
+        for page in crate::help::PAGES {
+            let kept = matches!(
+                page.name,
+                "submit" | "sweep" | "fetch" | "top" | "scheduler" | "worker" | "dispatch" | "help"
+            );
+            let sent = permitted("scheduler", &["scheduler", page.name]);
+            assert_ne!(sent, kept, "{}", page.name);
+        }
+    }
 
     #[test]
     fn rsync_reaches_only_uploads_and_results() {
