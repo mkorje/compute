@@ -156,8 +156,14 @@ fn hash(job: &Submission, args: impl Iterator<Item = Vec<u8>>) -> u64 {
         key.push(0);
         key.extend(arg);
     }
-    // FNV-1a, whose collisions are too rare to matter.
-    key.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+    stable_hash(&key)
+}
+
+/// A hash of KEY for names that must stay the same for good, unlike what the
+/// standard library makes, which can change with the compiler. This is FNV-1a,
+/// whose collisions are too rare to matter.
+pub fn stable_hash(key: &[u8]) -> u64 {
+    key.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }

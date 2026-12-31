@@ -25,7 +25,6 @@
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, FileTimes, OpenOptions, Permissions};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -301,9 +300,14 @@ pub const FROM: &str = "from=";
 /// a client that names a directory otherwise only sends all of it again.
 pub fn source(input: &Path) -> Option<String> {
     let host = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-    let mut hasher = DefaultHasher::new();
-    (host, input.canonicalize().ok()?).hash(&mut hasher);
-    Some(format!("{:016x}", hasher.finish()))
+    Some(name_of(host.trim(), &input.canonicalize().ok()?))
+}
+
+// The scheduler keeps this name, so another one for the same directory would
+// make it send everything again.
+fn name_of(host: &str, path: &Path) -> String {
+    let key = [host.as_bytes(), path.as_os_str().as_bytes()].join(&0);
+    format!("{:016x}", crate::history::stable_hash(&key))
 }
 
 /// Whether NAME could come from `source`.
@@ -524,6 +528,17 @@ mod tests {
         drop(far);
         client.join().unwrap();
         taken
+    }
+
+    #[test]
+    fn a_directory_keeps_its_name_in_every_build() {
+        let project = Path::new("/home/alice/project");
+        let name = name_of("laptop", project);
+        // Do not adapt this to a change: schedulers know directories by it.
+        assert_eq!(name, "5a220b9b23514f9e");
+        assert!(is_source(&name));
+        assert_ne!(name_of("lapto", Path::new("p/home/alice/project")), name);
+        assert_ne!(name_of("desktop", project), name);
     }
 
     #[test]
