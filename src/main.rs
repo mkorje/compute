@@ -231,53 +231,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         return Ok(ExitCode::SUCCESS);
     }
     if first == "queue-hold" {
-        let target = word(&mut args)?;
-        let wake = word(&mut args)?;
-        let mut forked = None;
-        let token = match args.next() {
-            None => None,
-            Some(arg) => {
-                let token = arg.into_string().map_err(|_| INVALID)?;
-                // A job ID asks for a copy of that job's original inputs.
-                if queue::is_id(&token) {
-                    let copy = scheduler::fork_input(&token, &target)?;
-                    forked = Some(scheduler::Lineage::of(&queue::root().join(&token)));
-                    Some(copy)
-                } else {
-                    Some(token)
-                }
-            }
-        };
-        // Older clients leave out what follows. Older schedulers ignore the
-        // offer, and any word before it but the first of these.
-        let fate = args
-            .next()
-            .map_or(Ok(String::new()), |arg| arg.into_string());
-        let fate = fate.map_err(|_| INVALID)?;
-        let offer = args
-            .next()
-            .map(|key| key.into_string().map_err(|_| INVALID))
-            .transpose()?;
-        let input = token.as_deref().map(|key| match &forked {
-            Some(lineage) => lineage.input(key),
-            None => scheduler::Input {
-                key,
-                origin: None,
-                offer: offer.as_deref(),
-                source: fate.strip_prefix(offer::FROM),
-                resembled: None,
-            },
-        });
-        println!(
-            "{}",
-            scheduler::hold(
-                &queue::payload()?,
-                input,
-                &target,
-                wake == "1",
-                fate == "release",
-            )?
-        );
+        queue_hold(args)?;
         return Ok(ExitCode::SUCCESS);
     }
     if matches!(
@@ -331,6 +285,60 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     client::manage(env::args_os().skip(1).collect(), true)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// A client hands the scheduler a job: `queue-hold TARGET WAKE [INPUT [FATE
+/// [OFFER]]]`, with the submission on standard input. INPUT is the token of an
+/// upload, or the ID of a job that had the same inputs.
+fn queue_hold(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    let target = word(&mut args)?;
+    let wake = word(&mut args)?;
+    let mut forked = None;
+    let token = match args.next() {
+        None => None,
+        Some(arg) => {
+            let token = arg.into_string().map_err(|_| INVALID)?;
+            // A job ID asks for a copy of that job's original inputs.
+            if queue::is_id(&token) {
+                let copy = scheduler::fork_input(&token, &target)?;
+                forked = Some(scheduler::Lineage::of(&queue::root().join(&token)));
+                Some(copy)
+            } else {
+                Some(token)
+            }
+        }
+    };
+    // Older clients leave out what follows. Older schedulers ignore the
+    // offer, and any word before it but the first of these.
+    let fate = args
+        .next()
+        .map_or(Ok(String::new()), |arg| arg.into_string());
+    let fate = fate.map_err(|_| INVALID)?;
+    let offer = args
+        .next()
+        .map(|key| key.into_string().map_err(|_| INVALID))
+        .transpose()?;
+    let input = token.as_deref().map(|key| match &forked {
+        Some(lineage) => lineage.input(key),
+        None => scheduler::Input {
+            key,
+            origin: None,
+            offer: offer.as_deref(),
+            source: fate.strip_prefix(offer::FROM),
+            resembled: None,
+        },
+    });
+    println!(
+        "{}",
+        scheduler::hold(
+            &queue::payload()?,
+            input,
+            &target,
+            wake == "1",
+            fate == "release",
+        )?
+    );
+    Ok(())
 }
 
 /// Whether the restore from CHECKPOINT must start over with the clocks that
