@@ -3048,7 +3048,11 @@ impl std::str::FromStr for End {
             seconds: seconds.parse()?,
             cpus: cpus.parse()?,
             memory: memory.parse()?,
-            gpu: gpu == "1",
+            gpu: match gpu {
+                "0" => false,
+                "1" => true,
+                _ => return Err("invalid end of a job".into()),
+            },
         })
     }
 }

@@ -296,7 +296,10 @@ DISK-GiB is queue capacity after the reserve and active commitments.
 STATE is online, draining, paused or unreachable. A paused worker says
 why: `manual`, `manual, GPU jobs only` or the monitor's reason, such as
 `monitor: io pressure`. One that drains [for an
-update](workers.md#rebooting-for-updates) says `for a reboot`.
+update](workers.md#rebooting-for-updates) says `for a reboot`. A worker that
+answers with a report that makes no sense, such as from a build that does not
+match the scheduler's, shows as unreachable too. The command and the journal of
+`compute-dispatch` then name the malformed field.
 
 `compute nodes --json` prints one record per worker, with `host`, `state`,
 `reason` (null unless paused or draining for a reboot), `cpus`, `free_cpus`, `load`,

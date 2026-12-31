@@ -59,7 +59,9 @@ pub struct Load {
 }
 
 impl Load {
-    fn parse(line: &str) -> Option<Self> {
+    /// Read a worker's report, or say what is wrong with it. One that makes no
+    /// sense anywhere counts for nothing, since the rest may be wrong too.
+    fn parse(line: &str) -> std::result::Result<Self, String> {
         let (mut queued, mut paused, mut cpus, mut load) = (None, None, None, None);
         let (mut memory, mut vram, mut criu, mut draining) = (0, None, false, false);
         let (mut disk, mut pause) = (None, None);
@@ -71,55 +73,68 @@ impl Load {
         let (mut closed, mut reboot) = (Vec::new(), false);
         let mut ends = Vec::new();
         let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
-        for field in line.split_whitespace() {
+        let flag = |value: &str| match value {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        };
+        let mut read = |field: &str| {
             match field.split_once('=')? {
-                ("queued", value) => queued = value.parse().ok(),
-                ("paused", value) => paused = Some(value == "1"),
-                ("cpus", value) => cpus = value.parse().ok().filter(|&n| n > 0),
-                ("load", value) => load = value.parse().ok(),
+                ("queued", value) => queued = Some(value.parse().ok()?),
+                ("paused", value) => paused = Some(flag(value)?),
+                ("cpus", value) => cpus = Some(value.parse().ok().filter(|&n| n > 0)?),
+                ("load", value) => {
+                    load = Some(value.parse().ok().filter(|n: &f64| n.is_finite())?);
+                }
                 ("disk", value) => disk = Some(value.parse().ok()?),
                 ("memory", value) => memory = value.parse().ok()?,
-                ("vram", value) => vram = value.parse().ok(),
-                ("criu", value) => criu = value == "1",
-                ("expects", value) => expects = value == "1",
-                ("expects_vram", value) => expects_vram = value == "1",
-                ("expects_disk", value) => expects_disk = value == "1",
-                ("examines", value) => examines = value == "1",
-                ("reruns", value) => reruns = value == "1",
-                ("draining", value) => draining = value == "1",
+                // No VRAM is on offer.
+                ("vram", "-") => vram = None,
+                ("vram", value) => vram = Some(value.parse().ok()?),
+                ("criu", value) => criu = flag(value)?,
+                ("expects", value) => expects = flag(value)?,
+                ("expects_vram", value) => expects_vram = flag(value)?,
+                ("expects_disk", value) => expects_disk = flag(value)?,
+                ("examines", value) => examines = flag(value)?,
+                ("reruns", value) => reruns = flag(value)?,
+                ("draining", value) => draining = flag(value)?,
                 ("pause", value) => pause = Some(value.to_owned()),
-                ("reboot", value) => reboot = value == "1",
-                ("closed", value) => closed = crate::hours::stretches(value),
-                ("running", value) => running = value.parse().ok(),
-                ("free_cpus", value) => free_cpus = value.parse().ok(),
+                ("reboot", value) => reboot = flag(value)?,
+                ("closed", value) => closed = crate::hours::stretches(value)?,
+                ("running", value) => running = Some(value.parse().ok()?),
+                ("free_cpus", value) => free_cpus = Some(value.parse().ok()?),
                 ("withheld_cpus", value) => withheld = value.parse().ok()?,
                 ("free_slots", value) => slots = value.parse().ok()?,
-                ("cpu_limited", value) => limited = value == "1",
+                ("cpu_limited", value) => limited = flag(value)?,
                 ("slowed_memory", value) => slowed = value.parse().ok()?,
-                ("free_memory", value) => free_memory = value.parse().ok(),
+                ("free_memory", value) => free_memory = Some(value.parse().ok()?),
                 ("ends", value) => {
                     ends = value
                         .split(',')
                         .map(|end| end.parse().ok())
                         .collect::<Option<_>>()?;
                 }
-                ("gpu_running", value) => gpu_running = value == "1",
+                ("gpu_running", value) => gpu_running = flag(value)?,
                 ("arch", v) => arch = v.into(),
                 ("accelerator", v) => accel = v.into(),
                 ("kernel", v) => kernel = v.into(),
                 // Newer workers may report more.
                 _ => {}
             }
+            Some(())
+        };
+        for field in line.split_whitespace() {
+            read(field).ok_or_else(|| format!("malformed {field:?}"))?;
         }
-        Some(Self {
-            queued: queued?,
-            paused: paused?,
+        Ok(Self {
+            queued: queued.ok_or("no queued")?,
+            paused: paused.ok_or("no paused")?,
             pause,
             draining,
             reboot,
             closed,
-            cpus: cpus?,
-            load: load?,
+            cpus: cpus.ok_or("no cpus")?,
+            load: load.ok_or("no load")?,
             memory,
             disk,
             arch,
@@ -488,10 +503,13 @@ fn probe(host: &str) -> Option<Load> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    output
-        .status
-        .success()
-        .then(|| Load::parse(String::from_utf8_lossy(&output.stdout).trim()))?
+    if !output.status.success() {
+        return None;
+    }
+    // It then passes for unreachable, so say that the network is not at fault.
+    Load::parse(&String::from_utf8_lossy(&output.stdout))
+        .inspect_err(|error| eprintln!("{host}: cannot use its load report: {error}"))
+        .ok()
 }
 
 /// How the scheduler ranks the workers that can start a job.
@@ -969,14 +987,12 @@ mod tests {
     #[test]
     fn parses_reports_and_ignores_unknown_fields() {
         assert_eq!(
-            Load::parse("queued=2 paused=0 cpus=16 load=3.5 future=x"),
+            Load::parse("queued=2 paused=0 cpus=16 load=3.5 future=x").ok(),
             load(2, false, 16, 3.5)
         );
         assert!(
-            Load::parse("queued=0 paused=1 draining=1 cpus=1 load=0").is_some_and(|l| l.draining)
+            Load::parse("queued=0 paused=1 draining=1 cpus=1 load=0").is_ok_and(|l| l.draining)
         );
-        assert_eq!(Load::parse("queued=2 paused=0 cpus=16"), None);
-        assert_eq!(Load::parse("queued=2 paused=0 cpus=0 load=1"), None);
         let report = "queued=3 paused=0 cpus=8 load=1 disk=900 running=2 free_cpus=5 free_memory=4096 slowed_memory=512 gpu_running=1 withheld_cpus=2 cpu_limited=1 expects=1 expects_vram=1 expects_disk=1 free_slots=3 ends=60:1:512:0,90:2:1024:1";
         let free = Capacity {
             cpus: 5,
@@ -995,6 +1011,45 @@ mod tests {
         let parsed = Load::parse(report).unwrap();
         assert_eq!((parsed.free, parsed.expects), (Some(free), true));
         assert!(parsed.expects_vram && parsed.expects_disk);
+    }
+
+    #[test]
+    fn a_report_that_makes_no_sense_counts_for_nothing() {
+        let sound = "queued=2 paused=0 cpus=16 load=3.5";
+        let parsed = Load::parse(&format!("{sound} vram=-")).unwrap();
+        assert_eq!(parsed.vram, None);
+        assert_eq!(
+            Load::parse("queued=2 paused=0 cpus=16").unwrap_err(),
+            "no load"
+        );
+        assert!(Load::parse("").is_err());
+        for field in [
+            "queued=-1",
+            "paused=",
+            "cpus=0",
+            "load=nan",
+            "load=inf",
+            "memory=1.5",
+            "disk=-",
+            "vram=none",
+            "closed=soon",
+            "running=two",
+            "free_cpus=?",
+            "free_memory=4GiB",
+            "withheld_cpus=-1",
+            "free_slots=",
+            "slowed_memory=x",
+            "ends=60:1:512",
+            "ends=60:1:512:2",
+            "gpu_running=yes",
+            "expects=2",
+            "queued",
+        ] {
+            assert_eq!(
+                Load::parse(&format!("{sound} {field}")).unwrap_err(),
+                format!("malformed {field:?}")
+            );
+        }
     }
 
     fn submit(args: &[&str]) -> Submission {

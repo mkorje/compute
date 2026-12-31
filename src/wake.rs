@@ -61,7 +61,8 @@ fn hours_dir() -> PathBuf {
 }
 
 fn hours(dir: &Path, name: &str) -> Vec<Closed> {
-    fs::read_to_string(dir.join(name)).map_or_else(|_| Vec::new(), |text| stretches(&text))
+    let text = fs::read_to_string(dir.join(name)).unwrap_or_default();
+    stretches(&text).unwrap_or_default()
 }
 
 /// Remember when the hours of worker NAME keep it from running jobs, which it

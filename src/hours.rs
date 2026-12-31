@@ -143,14 +143,13 @@ pub fn render(closed: &[Closed]) -> String {
     closed.join(",")
 }
 
-/// What render printed, or nothing if it makes no sense.
-pub fn stretches(text: &str) -> Vec<Closed> {
+/// What render printed, or None if it makes no sense.
+pub fn stretches(text: &str) -> Option<Vec<Closed>> {
     let stretch = |text: &str| {
         let (from, until) = text.split_once('-')?;
         Some((from.parse().ok()?, until.parse().ok()?))
     };
-    let closed: Option<_> = text.trim().split(',').map(stretch).collect();
-    closed.unwrap_or_default()
+    text.trim().split(',').map(stretch).collect()
 }
 
 /// The windows in which a worker runs jobs.
@@ -318,7 +317,7 @@ mod tests {
         assert_eq!(days.len(), 15);
         assert_eq!(days[14], ((14 * 24 + 7) * hour, (14 * 24 + 22) * hour));
         assert_eq!(closed(13 * hour), days);
-        assert_eq!(stretches(&render(&days)), days);
+        assert_eq!(stretches(&render(&days)), Some(days));
         // Closed for nearly a week.
         assert_eq!(
             hours("Thu 00:00-01:00").closed_after(0, utc),
@@ -326,7 +325,7 @@ mod tests {
         );
         assert!(hours("00:00-24:00").closed_after(0, utc).is_empty());
         assert_eq!(hours("nonsense").closed_after(0, utc), [(0, u64::MAX)]);
-        assert!(stretches("").is_empty() && stretches("0-1,2").is_empty());
+        assert!(stretches("").is_none() && stretches("0-1,2").is_none());
     }
 
     #[test]
