@@ -7,10 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::reboot::Phase;
 use crate::storage::Space;
 
-use super::{
-    DRAINING, KEPT, OUTGROWN, Result, Submission, begun, failed_dumps, ids, load, outgrown,
-    parking, read_job_file,
-};
+use super::evict::{KEPT, OUTGROWN, outgrown};
+use super::{DRAINING, Result, Submission, begun, failed_dumps, ids, load, parking, read_job_file};
 
 /// Which jobs a worker still starts.
 #[derive(Clone, Copy, PartialEq)]
