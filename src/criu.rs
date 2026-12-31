@@ -11,7 +11,7 @@
 //! processes and runs the CUDA helper for it.
 use std::env;
 use std::error::Error;
-use std::ffi::{OsStr, OsString, c_int};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -23,17 +23,13 @@ use std::process::{Command, ExitCode, ExitStatus, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::sys::fcntl;
-use crate::{keeper, queue, shutdown, supervise};
+use crate::{keeper, queue, shutdown, supervise, sys};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 unsafe extern "C" {
     fn sched_getaffinity(pid: i32, len: usize, mask: *mut usize) -> i32;
 }
-
-const F_SETFD: c_int = 2;
-const FD_CLOEXEC: c_int = 1;
 
 /// The drain's socket to compute-keeper, which opens sessions, or a CRIU
 /// supervisor's session, which carries its requests.
@@ -57,10 +53,7 @@ pub fn claim_keeper() -> Result<()> {
         return Ok(());
     };
     let fd: RawFd = socket.to_str().ok_or("invalid keeper socket")?.parse()?;
-    // SAFETY: F_SETFD takes one integer argument. It fails unless fd is open.
-    if unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } < 0 {
-        return Err(format!("keeper socket: {}", io::Error::last_os_error()).into());
-    }
+    sys::set_inherited(fd, false).map_err(|error| format!("keeper socket: {error}"))?;
     // SAFETY: the parent left this descriptor open for this process alone.
     let socket = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) });
     // Reject anything but a socket, so that a stray variable cannot make
@@ -85,16 +78,6 @@ pub fn session() -> Result<OwnedFd> {
     let (ours, theirs) = UnixStream::pair()?;
     keeper::send(control, &[b"session"], &[theirs.as_fd()])?;
     Ok(ours.into())
-}
-
-/// Let the keeper's socket FD survive exec. Runs between fork and exec.
-pub fn inherit(fd: RawFd) -> io::Result<()> {
-    // SAFETY: F_SETFD takes one integer argument.
-    if unsafe { fcntl(fd, F_SETFD, 0 as c_int) } < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }
 
 fn ask(fields: &[&[u8]], files: &[BorrowedFd]) -> Result<Vec<Vec<u8>>> {

@@ -73,7 +73,7 @@ mod supervise;
 #[path = "../sys.rs"]
 mod sys;
 
-use sys::{O_CLOEXEC, O_WRONLY, PollFd, close, fcntl, openat, poll, prctl, write};
+use sys::{O_CLOEXEC, O_WRONLY, PollFd, close, openat, poll, prctl, write};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -83,7 +83,6 @@ unsafe extern "C" {
 }
 
 const PR_SET_PDEATHSIG: c_int = 1;
-const F_SETFD: c_int = 2;
 const POLLIN: i16 = 1;
 
 fn check(result: c_int) -> io::Result<c_int> {
@@ -126,12 +125,6 @@ fn main() -> ExitCode {
     }
 }
 
-// Let a descriptor survive exec. Runs between fork and exec, too.
-fn inherit(fd: RawFd) -> io::Result<()> {
-    // SAFETY: F_SETFD takes one integer argument.
-    check(unsafe { fcntl(fd, F_SETFD, 0 as c_int) }).map(drop)
-}
-
 /// Start the keeper, then become PROGRAM without capabilities.
 fn start(program: OsString, args: Vec<OsString>) -> Box<dyn Error> {
     let run = || -> Result<std::convert::Infallible> {
@@ -143,12 +136,12 @@ fn start(program: OsString, args: Vec<OsString>) -> Box<dyn Error> {
             .arg(&program)
             .env(keeper::SOCKET, fd.to_string())
             .stdin(Stdio::null());
-        // SAFETY: inherit only makes a system call.
-        unsafe { server.pre_exec(move || inherit(fd)) };
+        // SAFETY: set_inherited only makes a system call.
+        unsafe { server.pre_exec(move || sys::set_inherited(fd, true)) };
         let child = server.spawn()?;
         drop(held);
         let fd = drain.into_raw_fd();
-        inherit(fd)?;
+        sys::set_inherited(fd, true)?;
         caps::clear()?;
         Err(Command::new(&program)
             .args(args)
@@ -170,8 +163,7 @@ fn parent_socket() -> Result<Option<UnixStream>> {
     unsafe { env::remove_var(keeper::SOCKET) };
     // SAFETY: the parent started this process with the descriptor open.
     let socket = unsafe { UnixStream::from_raw_fd(fd) };
-    // SAFETY: F_SETFD takes one integer argument.
-    check(unsafe { fcntl(fd, F_SETFD, 1 as c_int) })?;
+    sys::set_inherited(fd, false)?;
     let parent = std::os::unix::process::parent_id();
     // SAFETY: PR_SET_PDEATHSIG takes one integer argument.
     check(unsafe { prctl(PR_SET_PDEATHSIG, supervise::SIGKILL as c_ulong) })?;
@@ -357,7 +349,7 @@ impl Keeper {
         // writing its offsets.
         unsafe {
             command.pre_exec(move || {
-                inherit(fd)?;
+                sys::set_inherited(fd, true)?;
                 if let Some(offsets) = &offsets {
                     clock::enter_offset(offsets)?;
                 }
