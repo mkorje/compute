@@ -57,6 +57,12 @@ pub fn eligible(target: &str) -> Result<Vec<String>> {
     Ok(list)
 }
 
+// Why nothing can be done about a job that is on HOST, which the scheduler no
+// longer lists.
+fn removed(host: &str) -> String {
+    format!("assigned worker removed: {host}")
+}
+
 /// Why each eligible worker could not start a held job at the last pass:
 /// one line per worker with the host, 1 if the reason lasts, and the reason.
 pub const WAITING: &str = "waiting";
@@ -813,8 +819,8 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
     // looks able to start it, so the next pass could choose it again.
     let mut successor = None;
     if let Some((host, key)) = assigned.split_once(' ') {
-        if !eligible(host)?.iter().any(|s| s == host) {
-            return Err("assigned worker removed".into());
+        if !workers()?.iter().any(|h| h == host) {
+            return Err(removed(host).into());
         }
         token(key)?;
         if !dir.join("result").exists() {
@@ -1118,7 +1124,7 @@ pub fn route(
         let assigned = read(&dir, "assigned");
         if let Some((host, key)) = assigned.split_once(' ') {
             if !inventory.iter().any(|h| h == host) {
-                return Err("assigned worker removed".into());
+                return Err(removed(host).into());
             }
             token(key)?;
             // The assignment is durable before the worker receives the command.

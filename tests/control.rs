@@ -2293,6 +2293,23 @@ fn a_retry_for_a_worker_that_is_gone_copies_nothing() {
 }
 
 #[test]
+fn a_job_says_that_its_worker_was_removed() {
+    let hub = Queue::new("removed");
+    let id = hub.hub(&["submit", "--no-checkpoint", "--", "true"]);
+    let assigned = format!("laptop {}", "a".repeat(32));
+    fs::write(hub.0.join(&id).join("assigned"), assigned).unwrap();
+    hub.dispatch_held();
+    fs::remove_file(hub.0.join("paused")).unwrap();
+    let status = hub.hub(&["status"]);
+    let state = "assigned to laptop (assigned worker removed: laptop)";
+    assert!(status.contains(state), "{status}");
+    let output = hub.central(&["cancel", &id]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("assigned worker removed: laptop"), "{error}");
+}
+
+#[test]
 fn a_sweep_becomes_an_array_of_ordinary_commands() {
     let hub = Queue::new("sweep");
     let refused = |args: &[&str], why: &str| {
