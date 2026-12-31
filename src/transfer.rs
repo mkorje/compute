@@ -300,7 +300,7 @@ pub fn freeze(id: &str, remove: bool) -> Result<()> {
     }
     let target = frozen(id);
     if target.symlink_metadata().is_ok() {
-        discard(&target)?;
+        crate::btrfs::remove(&target)?;
     }
     if remove {
         return Ok(());
@@ -325,18 +325,6 @@ pub fn freeze(id: &str, remove: bool) -> Result<()> {
     }
     copied?;
     Ok(())
-}
-
-/// Remove a worker's snapshot copy.
-pub fn discard(target: &Path) -> io::Result<()> {
-    // A copied tree keeps the job's permissions, which may forbid removal.
-    if !crate::btrfs::native(target)? {
-        Command::new("chmod")
-            .args(["-R", "u+w", "--"])
-            .arg(target)
-            .status()?;
-    }
-    crate::btrfs::remove(target)
 }
 
 /// Copy PART, a tree of the job in DIR, from worker HOST into DEST, on the same

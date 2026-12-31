@@ -369,6 +369,13 @@ pkgs.testers.runNixOSTest {
         worker.fail(f"runuser -u tester -- touch {frozen}/forged")
         as_tester(f"compute worker snapshot {job_id} --remove")
         worker.succeed(f"test ! -e {frozen}")
+        # A copy of a tree that forbids changes goes too, though it is read-only.
+        as_tester(f"chmod 555 {job}/work")
+        as_tester(f"compute worker snapshot {job_id}")
+        as_tester(f"chmod 755 {job}/work")
+        worker.succeed(f"test $(stat -c %a {frozen}) = 555")
+        as_tester(f"compute worker snapshot {job_id} --remove")
+        worker.succeed(f"test ! -e {frozen}")
         as_tester(f"compute worker fetch --snapshot {job_id} /tmp/early")
         worker.succeed("test -s /tmp/early/numbers", f"test ! -e {frozen}")
         environment = worker.succeed("tr '\\0' '\\n' < /proc/$(pgrep -nf '[q]ueued.py')/environ")

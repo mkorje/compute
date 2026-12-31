@@ -136,10 +136,11 @@ fn make_room(root: &Path, scheduler: bool, failed: &mut bool) -> io::Result<()> 
             };
             let (name, changed) = (entry.file_name(), meta.ctime());
             let (name, path) = (name.to_string_lossy(), entry.path());
-            let gone = if stale_upload(&name, changed, now) || stale_offer(&name, changed, now) {
+            let gone = if stale_upload(&name, changed, now)
+                || stale_offer(&name, changed, now)
+                || !scheduler && stale_snapshot(&name, changed, now)
+            {
                 crate::btrfs::remove(&path)
-            } else if !scheduler && stale_snapshot(&name, changed, now) {
-                crate::transfer::discard(&path)
             } else if !scheduler && stale_input(&name, changed, now) && !is_needed(&name, &needed) {
                 retire_input(root, &name)
             } else {

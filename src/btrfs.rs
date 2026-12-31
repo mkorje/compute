@@ -7,7 +7,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::{
             ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt},
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         },
     },
     path::Path,
@@ -107,16 +107,15 @@ fn unlink_at(dir: &File, name: &CStr, flags: c_int) -> io::Result<()> {
     Ok(())
 }
 
-// Open the directory NAME in DIR, failing if it is anything else, such as
-// a symlink that replaced it.
+// Open the directory NAME in DIR to remove what is in it, failing if it is
+// anything else, such as a symlink that replaced it.
 fn open_dir_at(dir: &File, name: &CStr) -> io::Result<File> {
-    use crate::queue::{O_NOFOLLOW, O_NONBLOCK};
     // SAFETY: DIR is open, NAME is a C string, and these flags take no mode.
     let fd = unsafe {
         openat(
             dir.as_raw_fd(),
             name.as_ptr(),
-            O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            O_PATH | crate::queue::O_NOFOLLOW | O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -130,7 +129,19 @@ fn open_dir_at(dir: &File, name: &CStr) -> io::Result<File> {
             name.to_string_lossy()
         )));
     }
+    // A read-only snapshot refuses this. Whatever needs it fails and says why.
+    let _ = unseal(&opened);
     Ok(opened)
+}
+
+// Let the user list, change and move DIR, which a job may have forbidden even
+// to its own user.
+fn unseal(dir: &File) -> io::Result<()> {
+    let mode = dir.metadata()?.mode();
+    if mode & 0o700 == 0o700 {
+        return Ok(());
+    }
+    fs::set_permissions(inside(dir), fs::Permissions::from_mode(mode | 0o700))
 }
 
 // Move the directory NAME in DIR up into TOP, whose contents all go. MOVED
@@ -168,6 +179,7 @@ fn lift(dir: &File, name: &CStr, top: &File, moved: &mut usize) -> io::Result<()
 /// directory in its own tree with a symlink at any moment, so after PATH's
 /// parent, every step works relative to a directory already open, and
 /// nothing below PATH is ever followed or opened except as a directory.
+/// That also goes for the permissions of a directory that forbids removal.
 /// The job also decides how deep its tree goes, so only a fixed number of
 /// directories is ever open.
 pub fn remove(path: &Path) -> io::Result<()> {
@@ -228,7 +240,7 @@ fn remove_at(
         return Ok(());
     };
     if levels == 0 {
-        // An empty one can go even if its mode forbids to move it.
+        // An empty one can go from here.
         return match unlink_at(parent, &name, AT_REMOVEDIR) {
             Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
                 lift(parent, &name, top, moved)
@@ -262,6 +274,7 @@ fn destroy(parent: &File, name: &CStr, subvolume_dir: File) -> io::Result<()> {
     run(btrfs()
         .current_dir(inside(&subvolume_dir))
         .args(["property", "set", "-ts", ".", "ro", "false"]))?;
+    unseal(&subvolume_dir)?;
     drop(subvolume_dir);
     delete()
 }
@@ -475,6 +488,35 @@ mod tests {
         assert!(entered.is_err());
         assert_eq!(kept.unwrap(), "kept");
     }
+
+    #[test]
+    fn directories_that_forbid_removal_go_too() {
+        let root = scratch("sealed");
+        let tree = root.join("tree");
+        // One that cannot be changed, listed or entered, and all of them.
+        for mode in [0o555, 0o333, 0o666, 0o000] {
+            let inner = tree.join(format!("{mode:o}/inner"));
+            fs::create_dir_all(&inner).unwrap();
+            fs::write(inner.join("file"), "x").unwrap();
+            for dir in [&inner, inner.parent().unwrap()] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+        fs::set_permissions(&tree, fs::Permissions::from_mode(0o500)).unwrap();
+        // The mode of what a symlink names stays.
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
+        symlink(&outside, root.join("named")).unwrap();
+        let entered = open_dir_at(&File::open(&root).unwrap(), c"named");
+        let removed = remove(&tree);
+        let kept = outside.metadata().unwrap().mode() & 0o777;
+        remove(&root).unwrap();
+        assert!(entered.is_err());
+        removed.unwrap();
+        assert_eq!(kept, 0o500);
+    }
+
     #[test]
     fn clone_preserves_source() {
         let root = std::env::temp_dir().join(format!("compute-copy-{}", std::process::id()));

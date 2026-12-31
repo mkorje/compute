@@ -34,6 +34,18 @@ impl Queue {
         cmd
     }
 
+    // The same, with no more than FILES open at once.
+    fn limited(&self, files: u32, args: &[&str]) -> Command {
+        let compute = self.compute(args);
+        let mut sh = Command::new("sh");
+        sh.args(["-c", "ulimit -n $0 && exec \"$@\"", &files.to_string()])
+            .arg(compute.get_program())
+            .args(compute.get_args())
+            .env_remove("COMPUTE_RUNTIME")
+            .envs(compute.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        sh
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         let output = self.compute(args).output().unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
@@ -2084,15 +2096,7 @@ fn a_job_may_leave_a_tree_deeper_than_files_can_be_open() {
     use std::os::unix::fs::{DirBuilderExt, symlink};
     let q = Queue::new("deep");
     // More levels than descriptors, and later a path that is too long to open.
-    let limited = |args: &[&str]| {
-        let compute = q.compute(args);
-        let mut sh = Command::new("sh");
-        sh.args(["-c", "ulimit -n 128 && exec \"$0\" \"$@\""])
-            .arg(compute.get_program())
-            .args(compute.get_args())
-            .envs(compute.get_envs().filter_map(|(k, v)| Some((k, v?))));
-        sh.output().unwrap()
-    };
+    let limited = |args: &[&str]| q.limited(128, args).output().unwrap();
     let (id, dir) = q.submit(&["--no-checkpoint", "--", "true"]);
     let outside = q.0.join("outside");
     fs::create_dir(&outside).unwrap();
@@ -2105,7 +2109,7 @@ fn a_job_may_leave_a_tree_deeper_than_files_can_be_open() {
     };
     let bottom = chain(&dir.join("work"));
     symlink(&outside, bottom.join("link")).unwrap();
-    // One that cannot be moved, on every level where that could be tried.
+    // An empty one on every level where it could be moved.
     for level in 0..100 {
         let empty = dir.join("work").join("d/".repeat(level)).join("empty");
         fs::DirBuilder::new().mode(0o555).create(empty).unwrap();
@@ -2160,7 +2164,6 @@ fn kept_inputs_go_with_what_an_interrupted_removal_left() {
 
 #[test]
 fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
-    use std::os::unix::fs::PermissionsExt;
     let q = Queue::new("stubborn");
     let [(first, stubborn), (_, other), (_, last)] =
         [(); 3].map(|()| q.submit(&["--no-checkpoint", "--", "true"]));
@@ -2173,33 +2176,27 @@ fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
         fs::write(dir.join("delivery"), "").unwrap();
         fs::write(dir.join("collected"), "").unwrap();
     }
-    let sealed = stubborn.join("work/sealed");
-    fs::create_dir(&sealed).unwrap();
-    fs::write(sealed.join("file"), "").unwrap();
-    let mode = |mode| fs::set_permissions(&sealed, fs::Permissions::from_mode(mode)).unwrap();
-    mode(0o555);
-    // Nothing stops root.
-    if fs::write(sealed.join("probe"), "").is_err() {
-        let output = q
-            .compute(&["queue-reclaim"])
-            .env("COMPUTE_CAPACITY", "diskReserve=999999999")
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let said = String::from_utf8_lossy(&output.stderr);
-        assert!(said.contains(&format!("{first}/work")), "{said}");
-        assert!(sealed.exists() && !other.join("work").exists());
-        sleep(Duration::from_secs(1));
-        let output = q
-            .compute(&["clean", "--older-than", "1s"])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let said = String::from_utf8_lossy(&output.stderr);
-        assert!(said.contains(&format!("cannot remove {first}")), "{said}");
-        assert!(sealed.exists() && !other.exists() && !last.exists());
-    }
-    mode(0o755);
+    // Removal opens a few directories at once, here more than it may.
+    let deep = stubborn.join("work").join("d/".repeat(50));
+    fs::create_dir_all(&deep).unwrap();
+    let output = q
+        .limited(40, &["queue-reclaim"])
+        .env("COMPUTE_CAPACITY", "diskReserve=999999999")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains(&format!("{first}/work")), "{said}");
+    assert!(deep.exists() && !other.join("work").exists());
+    sleep(Duration::from_secs(1));
+    let output = q
+        .limited(40, &["clean", "--older-than", "1s"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains(&format!("cannot remove {first}")), "{said}");
+    assert!(deep.exists() && !other.exists() && !last.exists());
 }
 
 #[test]
