@@ -39,6 +39,10 @@ One submitted with `--rerun` ends there too, but its command [runs
 again](checkpoints.md#programs-that-save-their-own-progress) once the worker
 is back.
 
+`compute pause --gpu` also reaches a GPU job without checkpoints that is
+already paused for another reason, such as `compute pause ID`. Its state
+returns to the GPU once no pause holds the job.
+
 ## Draining
 
 `compute drain WORKER` lets that worker finish every job it has started,

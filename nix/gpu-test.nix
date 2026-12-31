@@ -332,16 +332,28 @@ pkgs.testers.runNixOSTest {
           worker.fail(f"test -e {plain}/home/parked-pid")
           worker.fail(f"test -e {plain}/gpu_wait")
 
-      with subtest("a job waiting for VRAM can be cancelled"):
+      with subtest("a plain job that is paused by itself makes way for a pause of the GPU"):
           second_id = user("submit --gpu --cpus 1 --memory 128M --no-checkpoint -- ${command}")
           second = f"{root}/{second_id}"
           wait(f"grep -qx 10 {second}/log")
           worker.succeed(f"echo \"$(head -n 1 {procs}), 100\" > {apps}")
           wait(f"grep -qx {100 * mib} {second}/vram_bytes")
-          # A full pause leaves the state on the device until only the GPU is
-          # wanted.
-          user("pause")
+          user(f"pause {second_id}")
           wait(f"grep -q 'suspended in memory' {second}/log")
+          worker.fail(f"test -e {second}/home/parked-pid")
+          user("pause --gpu")
+          wait(f"test -e {second}/home/parked-pid")
+          user("resume")
+          worker.succeed("sleep 2", f"test -e {second}/home/parked-pid")
+          user(f"resume {second_id}")
+          wait(f"test ! -e {second}/home/parked-pid")
+          wait(f"grep -q 'compute: resumed' {second}/log")
+
+      with subtest("a job waiting for VRAM can be cancelled"):
+          # A full pause leaves the state on the device until someone wants the
+          # GPU.
+          user("pause")
+          wait(f"test $(grep -c 'suspended in memory' {second}/log) = 2")
           worker.fail(f"test -e {second}/home/parked-pid")
           user("pause --gpu")
           wait(f"test -e {second}/home/parked-pid")

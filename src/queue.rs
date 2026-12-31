@@ -718,6 +718,14 @@ pub fn gpu_pause(root: &Path) -> bool {
     gpu_paused(manual_pause(root))
 }
 
+/// Whether someone wants the GPU that this drain's job may use, even if another
+/// pause holds the queue or the job as well. While the monitor itself holds all
+/// jobs, it says so only if memory is what is short.
+fn gpu_wanted(root: &Path) -> bool {
+    env::var("COMPUTE_SLOT").as_deref() != Ok("cpu")
+        && (manual_pause(root).as_deref() == Some(b"--gpu") || crate::pressure::wants_gpu())
+}
+
 /// Whether the monitor or the queue-wide MANUAL pause parks GPU jobs only.
 pub fn gpu_paused(manual: Option<Vec<u8>>) -> bool {
     gpu_only(manual.as_deref(), automatic_pause().as_deref())
@@ -2730,8 +2738,7 @@ fn give_up_gpu(root: &Path, dir: &Path, child: &mut Child) -> Result<Option<Outc
 /// Why host memory cannot take the VRAM of the suspended GPU job in DIR, if
 /// someone wants that.
 fn vram_stuck(root: &Path, dir: &Path) -> Result<Option<String>> {
-    let wanted = manual_pause(root).as_deref() == Some(b"--gpu") || crate::pressure::wants_gpu();
-    if !wanted || dir.join(GPU_PARKED).exists() {
+    if !gpu_wanted(root) || dir.join(GPU_PARKED).exists() {
         return Ok(None);
     }
     let holds = parking(dir, &load(dir)?.request);
@@ -2818,17 +2825,24 @@ fn pause_running(
             }
         }
     }
+    // A job without checkpoints makes way on the GPU for whoever wants it,
+    // whatever else holds the job.
+    let wanted = || !checkpointed && gpu_wanted(root);
+    let group = usage.group().filter(|_| criu);
+    let pid = child.id();
     // Parking moves the job's VRAM into host memory. Without room for it,
     // the state stays on the device until memory frees up.
-    let park = gpu && !checkpointed;
-    let pid = child.id();
     let release = |footprint| match crate::resources::parking_room(footprint) {
         Ok(()) => {
             let _ = fs::remove_file(dir.join(GPU_HELD));
-            Some(crate::criu::release_gpu(
+            // The driver needs the job's threads to answer while it parks.
+            halt(group, false)?;
+            let pids = crate::criu::release_gpu(
                 crate::criu::Helper::Drain { pid, state: dir },
                 |message| note(dir, message),
-            ))
+            );
+            halt(group, true)?;
+            Ok::<_, Box<dyn Error>>(Some(pids))
         }
         Err(why) => {
             // Status reads the file, so publish it before the log says so.
@@ -2837,15 +2851,16 @@ fn pause_running(
             if first {
                 note(dir, &format!("GPU state stays on the device: {why}"));
             }
-            None
+            Ok(None)
         }
     };
-    let mut suspended = if park {
-        release(usage.sample_gpu())
+    // The processes whose state has to return, or None while nobody has wanted
+    // the GPU or host memory has had no room for it.
+    let mut parked = if wanted() {
+        release(usage.sample_gpu())?
     } else {
-        Some(Vec::new())
+        None
     };
-    let group = usage.group().filter(|_| criu);
     halt(group, true)?;
     crate::rerun::suspended(dir, true);
     note(dir, "suspended in memory");
@@ -2862,7 +2877,7 @@ fn pause_running(
     let mut retry = Instant::now() + Duration::from_secs(5);
     // ExecStop needs a running job to checkpoint it.
     while pause_wanted(root, dir)
-        && (!gpu || suspended.is_none() || gpu_pause(root))
+        && (!gpu || !checkpointed || gpu_pause(root))
         && !crate::shutdown::stopping()
     {
         spare();
@@ -2880,17 +2895,12 @@ fn pause_running(
         if dir.join("cancel").exists() {
             usage.waited(spared.get());
             let _ = fs::remove_file(dir.join(GPU_HELD));
+            crate::criu::report_wait(dir, None);
             return cancel_running(dir, child).map(Some);
         }
-        // A pause for the GPU alone can become a full one and back, as when
-        // memory runs short too. The watch loop or the job's supervisor then
-        // decides anew, so that the job parks once it can.
-        let changed = if gpu {
-            suspended.is_none() && !gpu_pause(root)
-        } else {
-            Pause::read(root, dir).is_some_and(|pause| pause.gpu)
-        };
-        if changed {
+        // Once only the GPU is wanted, the job's supervisor or the watch loop
+        // decides anew.
+        if checkpointed && !gpu && Pause::read(root, dir).is_some_and(|pause| pause.gpu) {
             usage.waited(spared.get());
             crate::rerun::suspended(dir, false);
             let _ = fs::remove_file(dir.join(GPU_HELD));
@@ -2906,12 +2916,19 @@ fn pause_running(
             let _ = fs::remove_file(dir.join(EVICT));
             return give_up(dir, child, &why, age);
         }
-        if suspended.is_none() && Instant::now() >= retry {
-            retry = Instant::now() + Duration::from_secs(5);
-            // The driver needs the job's threads to answer while it parks.
-            halt(group, false)?;
-            suspended = release(usage.sample_gpu());
-            halt(group, true)?;
+        if wanted() {
+            if parked.is_none() && Instant::now() >= retry {
+                retry = Instant::now() + Duration::from_secs(5);
+                parked = release(usage.sample_gpu())?;
+            }
+        } else if !checkpointed {
+            let _ = fs::remove_file(dir.join(GPU_HELD));
+            // What has left the device stays away until no pause holds the job.
+            // If nothing has, try again for the next one who wants the GPU.
+            parked = parked.filter(|pids| !pids.is_empty());
+            if parked.is_some() && !dir.join(GPU_WAIT).exists() {
+                crate::criu::report_wait(dir, Some("paused"));
+            }
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -2924,7 +2941,7 @@ fn pause_running(
         .parse()
         .unwrap_or(0);
     let restored = crate::criu::return_gpu(
-        &suspended.unwrap_or_default(),
+        &parked.unwrap_or_default(),
         crate::criu::Helper::Drain { pid, state: dir },
         footprint,
         |run| {

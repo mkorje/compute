@@ -290,7 +290,7 @@ fn a_full_pause_does_not_keep_gpu_state_on_the_device() {
     let state = |line: &str| fs::write(monitor.join("state"), line).unwrap();
     let run = "action=run reason=clear cpu_pct=100";
     state(run);
-    // The GPU can be wanted before memory runs short, or only after that.
+    // The GPU can be wanted before memory runs short, or only with that.
     for gpu_first in [true, false] {
         let (_, dir) = q.submit(&[
             "--no-checkpoint",
@@ -318,20 +318,126 @@ fn a_full_pause_does_not_keep_gpu_state_on_the_device() {
             q.run(&["pause", "--gpu"]);
             logged("GPU state stays on the device", 1);
         }
-        logged("suspended in memory", usize::from(gpu_first));
         state("action=hold reason=memory-and-gpu cpu_pct=100");
-        logged("suspended in memory", 1 + usize::from(gpu_first));
+        logged("suspended in memory", 1);
+        logged("GPU state stays on the device", 1);
+        assert!(dir.join("gpu_held").exists());
+        // The state leaves as soon as host memory has room, whatever else
+        // holds the job.
+        fs::write(dir.join("vram_bytes"), "1").unwrap();
+        logged("released GPU state to host memory", 1);
         assert!(!dir.join("gpu_held").exists());
         q.run(&["pause", "--gpu"]);
-        fs::write(dir.join("vram_bytes"), "1").unwrap();
         state(run);
-        logged("released GPU state to host memory", 1);
         finish(&dir);
         q.run(&["resume"]);
         exits(drain);
         assert_eq!(read(&dir.join("result")), "completed");
     }
     fs::remove_dir_all(&monitor).unwrap();
+}
+
+#[test]
+fn a_gpu_pause_parks_a_plain_job_that_another_pause_already_holds() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+        return;
+    }
+    let q = Queue::new("gpu-late");
+    for (name, text) in [
+        (
+            "cuda",
+            "#!/bin/sh\necho $1 >> \"$COMPUTE_QUEUE_DIR/calls\"\n\
+             if [ $1 = suspend ]; then echo $2; fi\n",
+        ),
+        ("nvidia-smi", "#!/bin/sh\necho 'GPU-test, 8192, 8192'\n"),
+    ] {
+        fs::write(q.0.join(name), text).unwrap();
+        fs::set_permissions(q.0.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = format!("{}:{}", q.0.display(), std::env::var("PATH").unwrap());
+    let compute = |args: &[&str]| {
+        let mut command = q.compute(args);
+        command
+            .env("COMPUTE_CAPACITY", "gpu=1\nvramReserve=0\ncpuReserve=0")
+            .env("COMPUTE_CUDA_HELPER", q.0.join("cuda"))
+            .env("PATH", &path);
+        command
+    };
+    let submit = |gpu: &[&str]| {
+        let gate = "touch started; while ! test -f finish; do sleep 0.05; done";
+        let args = [
+            "submit",
+            "--cpus",
+            "1",
+            "--memory",
+            "16M",
+            "--no-checkpoint",
+        ];
+        let job = ["--", "sh", "-c", gate];
+        let output = compute(&[&args, gpu, &job].concat()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        let dir = q.0.join(&id);
+        (id, dir)
+    };
+    let slot = |name: &str| {
+        let mut drain = compute(&["queue-drain"]);
+        drain.env("COMPUTE_SLOT", name).spawn().unwrap()
+    };
+    let (id, job) = submit(&["--gpu"]);
+    let (_, other) = submit(&[]);
+    let slots = [slot("gpu"), slot("cpu")];
+    wait_for("both jobs", || started(&job) && started(&other));
+    let calls = || read(&q.0.join("calls"));
+    let logged = |text: &str, times| {
+        wait_for(text, || {
+            read(&job.join("log")).matches(text).count() == times
+        });
+    };
+
+    // Someone pauses the job alone, and then the GPU is wanted.
+    q.run(&["pause", &id]);
+    logged("suspended in memory", 1);
+    sleep(Duration::from_secs(1));
+    assert_eq!(calls(), "");
+    q.run(&["pause", "--gpu"]);
+    logged("released GPU state to host memory", 1);
+    // It stays off the GPU while either pause lasts.
+    q.run(&["resume"]);
+    wait_for("the reason to wait", || job.join("gpu_wait").exists());
+    let status = String::from_utf8(q.run(&["status", &id]).stdout).unwrap();
+    assert!(
+        status.contains("paused (manual), GPU state in host memory (paused)"),
+        "{status}"
+    );
+    sleep(Duration::from_secs(1));
+    assert_eq!(calls(), "suspend\n");
+    q.run(&["resume", &id]);
+    logged("compute: resumed", 1);
+    assert_eq!(calls(), "suspend\nresume\n");
+    assert!(!job.join("gpu_wait").exists());
+
+    // The same if it waits to run alone, as its drain marks it.
+    fs::write(job.join("outgrown"), "waiting").unwrap();
+    logged("suspended in memory", 2);
+    q.run(&["pause", "--gpu"]);
+    logged("released GPU state to host memory", 2);
+    q.run(&["resume"]);
+    sleep(Duration::from_secs(1));
+    assert_eq!(calls(), "suspend\nresume\nsuspend\n");
+    // Its state does not keep it from going on once it is alone.
+    finish(&other);
+    logged("compute: resumed", 2);
+    assert_eq!(calls(), "suspend\nresume\nsuspend\nresume\n");
+    assert!(!read(&other.join("log")).contains("GPU state"));
+    finish(&job);
+    for slot in slots {
+        exits(slot);
+    }
+    for dir in [&job, &other] {
+        assert_eq!(read(&dir.join("result")), "completed");
+    }
 }
 
 #[test]

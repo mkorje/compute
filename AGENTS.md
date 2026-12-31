@@ -508,6 +508,10 @@ All client jobs go through one scheduler.
 - `compute pause --gpu` parks CUDA state for CRIU and plain jobs. The CRIU
   supervisor serializes this with periodic and shutdown dumps. Keep the
   pause marker independent of the monitor in src/pressure.rs.
+- A plain job parks for whoever wants the GPU, whatever else holds the job, and
+  its drain stays in the pause until none holds it. Only there does the drain
+  let a job go on that outgrew its size. Look for room in host memory before
+  the job's threads run to park, or a paused job would run every few seconds.
 - flake.nix patches DMTCP to compress images with igzip, which writes gzip's
   format 4 to 19 times as fast, while the job stands still. Restores and
   checks use gzip, and so do jobs whose image names an igzip that is gone.

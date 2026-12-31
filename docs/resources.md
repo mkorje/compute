@@ -354,7 +354,8 @@ The same happens if host memory is below its reserve as well, when all jobs
 pause and a GPU job usually cannot be saved. If the worker has another
 reason to pause all jobs, such as high CPU pressure, it stops such a job only
 after `compute pause --gpu`. Any other job that cannot be saved keeps its
-VRAM until that reason is gone.
+VRAM until that reason is gone. One without checkpoints still moves its state
+into host memory after `compute pause --gpu`, if there is room.
 
 If a stop finds the job's state already parked but cannot save it, for
 example on a full disk, the state stays parked while the job is paused, and
