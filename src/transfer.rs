@@ -457,7 +457,19 @@ pub fn fetch(
             freeze(id, false)?;
             (part, local) = (format!(".snapshot-{id}"), true);
         }
-        None => {}
+        None => {
+            let dir = queue::root().join(id);
+            if !dir.join("command").is_file() {
+                return Err("unknown job".into());
+            }
+            // Until then the tree holds only inputs, or a running job's files,
+            // which it can swap for symlinks at any moment.
+            if !dir.join("result").is_file() {
+                let advice = "run compute wait before fetching, or use --snapshot to \
+                              copy its tree as it is now";
+                return Err(format!("the job has not finished, {advice}").into());
+            }
+        }
     }
     let relative = if local {
         format!("{part}/")

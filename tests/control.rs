@@ -2076,6 +2076,31 @@ fn a_running_job_can_be_fetched_from_a_stable_copy() {
     assert!(!q.0.join(format!(".snapshot-{other}")).exists());
 }
 
+#[test]
+fn a_job_that_has_not_finished_has_no_result_to_fetch() {
+    let q = Queue::new("unfinished");
+    let target = q.0.with_extension("fetched");
+    let refused = |id: &str, why: &str| {
+        let fetch = ["fetch", id, target.to_str().unwrap()];
+        let output = q.compute(&fetch).output().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(why), "{error}");
+        assert!(!target.exists());
+    };
+    let (id, dir) = q.submit(&["--no-checkpoint", "--", "sh", "-c", GATE]);
+    refused(&id, "--snapshot");
+    let drain = q.drain();
+    wait_for("the job", || started(&dir));
+    refused(&id, "--snapshot");
+    refused("q-00000000000000000001", "unknown job");
+    finish(&dir);
+    exits(drain);
+    q.run(&["fetch", &id, target.to_str().unwrap()]);
+    assert!(target.join("started").exists());
+    fs::remove_dir_all(target).unwrap();
+}
+
 impl Queue {
     fn central(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_compute"))

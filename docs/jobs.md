@@ -73,10 +73,11 @@ compares checksums and links those files from its own copy. With
 such a job.
 
 `compute fetch ID NEW_DIR` copies the collected working tree, inputs
-included, into a directory that must not exist yet. A failed fetch
-removes its partial copy, so the same command can run again.
-`compute fetch --clean` then removes the job, as `compute clean` does. The
-files are synced first, so a failed cleanup only warns.
+included, into a directory that must not exist yet. It refuses a job that
+has not finished. A failed fetch removes its partial copy, so the same
+command can run again. `compute fetch --clean` then removes the job, as
+`compute clean` does. The files are synced first, so a failed cleanup only
+warns.
 
 If the job ran on the host that fetches its result, the files come from
 the worker there, and only what differs from the scheduler's copy crosses
