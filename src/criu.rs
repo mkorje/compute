@@ -27,10 +27,6 @@ use crate::{keeper, queue, shutdown, supervise, sys};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-unsafe extern "C" {
-    fn sched_getaffinity(pid: i32, len: usize, mask: *mut usize) -> i32;
-}
-
 /// The drain's socket to compute-keeper, which opens sessions, or a CRIU
 /// supervisor's session, which carries its requests.
 static KEEPER: OnceLock<UnixStream> = OnceLock::new();
@@ -134,16 +130,7 @@ fn confinement(dir: &Path) -> Result<(OwnedFd, Option<File>, Vec<u8>)> {
     } else {
         None
     };
-    let mut mask = [0usize; 128];
-    let bits = usize::BITS as usize;
-    // SAFETY: the kernel fills the writable bitset of the calling thread.
-    if unsafe { sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let cpus: Vec<String> = (0..mask.len() * bits)
-        .filter(|cpu| mask[cpu / bits] & (1 << (cpu % bits)) != 0)
-        .map(|cpu| cpu.to_string())
-        .collect();
+    let cpus: Vec<String> = sys::cpus()?.iter().map(usize::to_string).collect();
     Ok((ruleset, cgroup, cpus.join(",").into_bytes()))
 }
 

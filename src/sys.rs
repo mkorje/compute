@@ -20,8 +20,13 @@ unsafe extern "C" {
     pub fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     pub fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
     pub fn prctl(option: c_int, ...) -> c_int;
+    fn sched_getaffinity(pid: c_int, size: usize, mask: *mut usize) -> c_int;
+    fn sched_setaffinity(pid: c_int, size: usize, mask: *const usize) -> c_int;
     pub fn write(fd: c_int, buffer: *const c_void, count: usize) -> isize;
 }
+
+/// The bits in each word of a CPU mask.
+const WORD: usize = usize::BITS as usize;
 
 const F_SETFD: c_int = 2;
 const FD_CLOEXEC: c_int = 1;
@@ -53,6 +58,37 @@ pub fn set_inherited(fd: RawFd, kept: bool) -> io::Result<()> {
     let flags = if kept { 0 } else { FD_CLOEXEC };
     // SAFETY: F_SETFD takes one integer argument, and fails unless FD is open.
     if unsafe { fcntl(fd, F_SETFD, flags) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// The CPUs that this thread may run on.
+pub fn cpus() -> io::Result<Vec<usize>> {
+    let mut mask = [0usize; 128];
+    // SAFETY: the kernel fills a writable bitset for the calling thread.
+    if unsafe { sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((0..mask.len() * WORD)
+        .filter(|cpu| mask[cpu / WORD] & (1 << (cpu % WORD)) != 0)
+        .collect())
+}
+
+/// Add CPU to MASK, a bitset for set_cpus.
+pub fn add_cpu(mask: &mut Vec<usize>, cpu: usize) {
+    if mask.len() <= cpu / WORD {
+        mask.resize(cpu / WORD + 1, 0);
+    }
+    mask[cpu / WORD] |= 1 << (cpu % WORD);
+}
+
+/// Have this thread run only on the CPUs in MASK. It only makes a system call,
+/// so it can run between fork and exec.
+pub fn set_cpus(mask: &[usize]) -> io::Result<()> {
+    // SAFETY: the mask is a live buffer of the given length.
+    if unsafe { sched_setaffinity(0, size_of_val(mask), mask.as_ptr()) } < 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())

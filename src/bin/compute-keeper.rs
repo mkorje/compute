@@ -79,7 +79,6 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 unsafe extern "C" {
     fn setsid() -> c_int;
-    fn sched_setaffinity(pid: c_int, size: usize, mask: *const u8) -> c_int;
 }
 
 const PR_SET_PDEATHSIG: c_int = 1;
@@ -810,7 +809,7 @@ fn pick_high_pid() {
 struct Confinement {
     ruleset: landlock::Sandbox,
     cgroup: Option<OwnedFd>,
-    cpus: Vec<u8>,
+    cpus: Vec<usize>,
 }
 
 impl Confinement {
@@ -824,10 +823,7 @@ impl Confinement {
             if cpu >= 1 << 16 {
                 return Err(invalid("CPU"));
             }
-            if mask.len() <= cpu / 8 {
-                mask.resize(cpu / 8 + 1, 0);
-            }
-            mask[cpu / 8] |= 1 << (cpu % 8);
+            sys::add_cpu(&mut mask, cpu);
         }
         Ok(Self {
             ruleset: landlock::Sandbox::from_fd(ruleset),
@@ -857,8 +853,7 @@ impl Confinement {
             }
         }
         if !self.cpus.is_empty() {
-            // SAFETY: the mask is a live buffer of the given length.
-            check(unsafe { sched_setaffinity(0, self.cpus.len(), self.cpus.as_ptr()) })?;
+            sys::set_cpus(&self.cpus)?;
         }
         // Last, since the ruleset forbids writing to the cgroup.
         self.ruleset.enter()
