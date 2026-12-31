@@ -4,7 +4,6 @@
 //! cleaning up does not change the past.
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::energy;
 use crate::events::{self, field};
@@ -84,10 +83,7 @@ pub fn command(args: &[OsString], remote: Option<&OsStr>) -> Result<()> {
         return Err("only a scheduler keeps statistics".into());
     }
     let since = match &options.since {
-        Some(age) => {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            now.saturating_sub(jobs::seconds(age)?)
-        }
+        Some(age) => queue::now().saturating_sub(jobs::seconds(age)?),
         None => 0,
     };
     let events = events::since(&queue::root(), since)?;

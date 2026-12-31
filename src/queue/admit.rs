@@ -2,14 +2,13 @@
 use std::error::Error;
 use std::fs::File;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::reboot::Phase;
 use crate::storage::Space;
 
 use super::drain::failed_dumps;
 use super::evict::{KEPT, OUTGROWN, outgrown};
-use super::{DRAINING, Result, Submission, begun, ids, load, parking, read_job_file};
+use super::{DRAINING, Result, Submission, begun, ids, load, now, parking, read_job_file};
 
 /// Which jobs a worker still starts.
 #[derive(Clone, Copy, PartialEq)]
@@ -45,9 +44,7 @@ impl Starts {
 
 // Whether a job is waiting out the delay after a failed start.
 fn deferred(dir: &Path) -> bool {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |t| t.as_secs());
+    let now = now();
     crate::jobs::read(dir, "not_before")
         .parse::<u64>()
         .is_ok_and(|after| after > now)

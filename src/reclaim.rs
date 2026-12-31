@@ -5,7 +5,6 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn stale_upload(name: &str, changed: i64, now: i64) -> bool {
     name.strip_prefix(".upload-")
@@ -135,10 +134,7 @@ fn make_room(root: &Path, scheduler: bool, failed: &mut bool) -> io::Result<()> 
     // Receivers hold this shared throughout rsync. The pending lock
     // serializes the subsequent upload rename into a job directory.
     let uploads = upload_lock(root)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+    let now = crate::queue::now() as i64;
     // Whether there was nothing else to remove. Btrfs tells only later how much
     // space a removal freed.
     let mut spent = false;

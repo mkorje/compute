@@ -13,7 +13,7 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::queue;
 
@@ -32,12 +32,6 @@ const RETRY: Duration = Duration::from_secs(60);
 fn record_dir() -> PathBuf {
     env::var_os("COMPUTE_POWER_DIR")
         .map_or_else(|| PathBuf::from("/var/lib/compute-power"), PathBuf::from)
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// The power state a machine last left and when it came back.
@@ -172,12 +166,12 @@ pub fn record(args: &[String]) -> Result<()> {
                 operation: operation.clone(),
                 // suspend, hibernate or suspend-after-failed-hibernate.
                 phase: env::var("SYSTEMD_SLEEP_ACTION").unwrap_or_else(|_| operation.clone()),
-                left: now(),
+                left: queue::now(),
                 ..Record::default()
             },
             "post" => {
                 let mut record = read().ok_or("no record of the sleep")?;
-                record.resumed = Some(now());
+                record.resumed = Some(queue::now());
                 record.resumed_mono = Some(crate::clock::monotonic_us()?);
                 record
             }
@@ -191,7 +185,7 @@ pub fn record(args: &[String]) -> Result<()> {
             Record {
                 operation: operation.into(),
                 phase: operation.into(),
-                left: now(),
+                left: queue::now(),
                 ..Record::default()
             }
         }

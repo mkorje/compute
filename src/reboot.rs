@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::hours::Hours;
 use crate::queue;
@@ -109,12 +109,6 @@ pub fn call_off(root: &Path) -> io::Result<Option<Phase>> {
     }
     let removed = queue::remove_if_exists(&root.join(REBOOTING))?;
     Ok(was.filter(|_| removed))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// Whether the MARK of a lost job shows that the boot BOOT, which began at
@@ -384,7 +378,7 @@ fn drain(root: &Path, plan: &Plan, poll: Duration) -> Result<Drained> {
             busy = true;
         }
         if ready && upgrade == Upgrade::Idle {
-            let mark = format!("{} {}\n", boot_id().unwrap_or_default(), now());
+            let mark = format!("{} {}\n", boot_id().unwrap_or_default(), queue::now());
             for job in &exposed {
                 queue::publish(&root.join(&job.id), LOST, mark.as_bytes())?;
                 // The shutdown might still save one that takes checkpoints.
