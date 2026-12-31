@@ -841,7 +841,6 @@ fn finish(root: &Path, id: &str, result: &str) -> Result<()> {
         conclude(&dir, result)?;
     }
     crate::roots::release(&dir)?;
-    crate::roots::release(&dir.join("compute/jobs/task"))?;
     let pending = root.join("pending");
     remove_if_exists(&pending.join(id))?;
     File::open(&pending)?.sync_all()?;
