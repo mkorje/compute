@@ -12,9 +12,9 @@ use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::sys::{kill, prctl};
+
 unsafe extern "C" {
-    fn prctl(option: c_int, ...) -> c_int;
-    fn kill(pid: c_int, signal: c_int) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
 }
 

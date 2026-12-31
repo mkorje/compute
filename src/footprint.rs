@@ -8,7 +8,7 @@
 use crate::queue::open_job_file;
 use std::{
     collections::HashSet,
-    ffi::{c_int, c_ulong},
+    ffi::c_ulong,
     fs::{self, File},
     io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
@@ -18,9 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-unsafe extern "C" {
-    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
-}
+use crate::sys::ioctl;
 
 const FS_IOC_FIEMAP: c_ulong = 0xc020_660b;
 /// Give new data its place first.

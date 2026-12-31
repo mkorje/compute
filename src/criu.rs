@@ -23,12 +23,12 @@ use std::process::{Command, ExitCode, ExitStatus, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::sys::fcntl;
 use crate::{keeper, queue, shutdown, supervise};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 unsafe extern "C" {
-    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
     fn sched_getaffinity(pid: i32, len: usize, mask: *mut usize) -> i32;
 }
 

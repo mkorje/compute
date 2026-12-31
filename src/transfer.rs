@@ -419,7 +419,7 @@ pub fn freeze(id: &str, remove: bool) -> Result<()> {
     // The job may have replaced its working tree with a symlink by now.
     let work = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(queue::O_NOFOLLOW)
+        .custom_flags(crate::sys::O_NOFOLLOW)
         .open(dir.join("work"))?;
     if crate::btrfs::native_dir(&work)? {
         crate::btrfs::freeze(&work, &target)?;

@@ -39,7 +39,7 @@
 //! CRIU also runs this program as its action script.
 use std::env;
 use std::error::Error;
-use std::ffi::{OsStr, OsString, c_char, c_int, c_ulong, c_void};
+use std::ffi::{OsStr, OsString, c_int, c_ulong};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -68,33 +68,23 @@ mod stall;
 #[allow(dead_code)]
 #[path = "../supervise.rs"]
 mod supervise;
+// Shared with compute, which uses the rest.
+#[allow(dead_code)]
+#[path = "../sys.rs"]
+mod sys;
+
+use sys::{O_CLOEXEC, O_WRONLY, PollFd, close, fcntl, openat, poll, prctl, write};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 unsafe extern "C" {
-    fn prctl(option: c_int, ...) -> c_int;
-    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
     fn setsid() -> c_int;
-    fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
-    fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
-    fn write(fd: c_int, buffer: *const c_void, count: usize) -> isize;
-    fn close(fd: c_int) -> c_int;
     fn sched_setaffinity(pid: c_int, size: usize, mask: *const u8) -> c_int;
-}
-
-#[repr(C)]
-struct PollFd {
-    fd: c_int,
-    events: i16,
-    revents: i16,
 }
 
 const PR_SET_PDEATHSIG: c_int = 1;
 const F_SETFD: c_int = 2;
 const POLLIN: i16 = 1;
-const O_WRONLY: c_int = 1;
-const O_CLOEXEC: c_int = 0o2_000_000;
-const SIGKILL: c_ulong = 9;
 
 fn check(result: c_int) -> io::Result<c_int> {
     if result < 0 {
@@ -184,7 +174,7 @@ fn parent_socket() -> Result<Option<UnixStream>> {
     check(unsafe { fcntl(fd, F_SETFD, 1 as c_int) })?;
     let parent = std::os::unix::process::parent_id();
     // SAFETY: PR_SET_PDEATHSIG takes one integer argument.
-    check(unsafe { prctl(PR_SET_PDEATHSIG, SIGKILL) })?;
+    check(unsafe { prctl(PR_SET_PDEATHSIG, supervise::SIGKILL as c_ulong) })?;
     if std::os::unix::process::parent_id() != parent {
         return Ok(None);
     }

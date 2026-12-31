@@ -13,9 +13,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use crate::sys::{O_PATH, prctl};
+
 unsafe extern "C" {
     fn syscall(number: c_long, ...) -> c_long;
-    fn prctl(option: c_int, ...) -> c_int;
 }
 
 // The same numbers on every architecture.
@@ -25,7 +26,6 @@ const RESTRICT_SELF: c_long = 446;
 const CREATE_RULESET_VERSION: u32 = 1;
 const RULE_PATH_BENEATH: c_int = 1;
 const PR_SET_NO_NEW_PRIVS: c_int = 38;
-const O_PATH: i32 = 0o10_000_000;
 
 const LIST: u64 = 1 << 3;
 const READ: u64 = 1 | (1 << 2) | LIST; // execute, read file, list directory

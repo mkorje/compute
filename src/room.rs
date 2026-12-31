@@ -31,10 +31,7 @@ use std::{
 };
 
 use crate::queue::open_job_file;
-
-unsafe extern "C" {
-    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
-}
+use crate::sys::fcntl;
 
 const F_OFD_GETLK: c_int = 36;
 const F_OFD_SETLK: c_int = 37;
