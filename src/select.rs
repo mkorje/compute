@@ -588,11 +588,12 @@ fn choose<'a>(
 /// Worker probes shared by one dispatch pass. Each assignment counts
 /// against its worker until the next pass probes again, as does each
 /// reservation.
-pub struct Fleet(
-    HashMap<String, Option<Load>>,
-    HashMap<String, Reservation>,
-    Placement,
-);
+pub struct Fleet {
+    /// What each worker probed so far reports, or None if it did not answer.
+    loads: HashMap<String, Option<Load>>,
+    reservations: HashMap<String, Reservation>,
+    placement: Placement,
+}
 
 /// A worker kept for a job that has waited long.
 struct Reservation {
@@ -615,7 +616,11 @@ impl Reservation {
 
 impl Fleet {
     pub fn new(placement: Placement) -> Self {
-        Self(HashMap::new(), HashMap::new(), placement)
+        Self {
+            loads: HashMap::new(),
+            reservations: HashMap::new(),
+            placement,
+        }
     }
 
     // The load that decides whether HOST can start the job now. Beside a
@@ -623,13 +628,13 @@ impl Fleet {
     // unless it ends before that. Its files stay longer, so it needs disk
     // space beside the reservation in any case.
     fn load(&self, host: &str, job: &Submission, input: u64) -> Option<&Load> {
-        let load = self.0.get(host)?.as_ref()?;
+        let load = self.loads.get(host)?.as_ref()?;
         let needed = crate::storage::budget(job).plus(input);
         let room = load
             .free
             .as_ref()
             .is_some_and(|free| free.disk > needed.likely);
-        match self.1.get(host) {
+        match self.reservations.get(host) {
             Some(kept) if (kept.spares(job) && room) || !kept.open.startable(job, input) => {
                 Some(&kept.open)
             }
@@ -640,10 +645,10 @@ impl Fleet {
     fn probe(&mut self, hosts: &[String]) {
         let missing: Vec<String> = hosts
             .iter()
-            .filter(|h| !self.0.contains_key(*h))
+            .filter(|h| !self.loads.contains_key(*h))
             .cloned()
             .collect();
-        self.0.extend(candidates(&missing));
+        self.loads.extend(candidates(&missing));
     }
 
     /// The worker among HOSTS that should start the job now, if any.
@@ -652,12 +657,12 @@ impl Fleet {
         let loads = hosts
             .iter()
             .filter_map(|h| Some((h.as_str(), self.load(h, job, input)?)));
-        choose(loads, job, input, self.2).map(str::to_owned)
+        choose(loads, job, input, self.placement).map(str::to_owned)
     }
 
     /// JOB's request in the terms that HOST knows.
     pub fn request(&self, host: &str, job: &Submission) -> resources::Request {
-        match self.0.get(host) {
+        match self.loads.get(host) {
             Some(Some(load)) => load.request(job),
             _ => job.request.known_before(),
         }
@@ -665,12 +670,12 @@ impl Fleet {
 
     /// Count a job assigned to HOST until the next pass.
     pub fn commit(&mut self, host: &str, job: &Submission, input: u64) {
-        if let Some(kept) = self.1.get_mut(host) {
+        if let Some(kept) = self.reservations.get_mut(host) {
             kept.open.commit(job, input);
             if kept.spares(job) {
                 if let Some(Some(Load {
                     free: Some(free), ..
-                })) = self.0.get_mut(host)
+                })) = self.loads.get_mut(host)
                 {
                     let needed = crate::storage::budget(job).plus(input);
                     free.disk = free.disk.saturating_sub(needed.likely);
@@ -678,7 +683,7 @@ impl Fleet {
                 return;
             }
         }
-        if let Some(Some(load)) = self.0.get_mut(host) {
+        if let Some(Some(load)) = self.loads.get_mut(host) {
             load.commit(job, input);
         }
     }
@@ -697,7 +702,7 @@ impl Fleet {
                 let reason = match self.load(h, job, input) {
                     Some(load) => {
                         let reason = load.blocker(job, input)?;
-                        match self.1.get(h) {
+                        match self.reservations.get(h) {
                             Some(kept) if !reason.lasting && !kept.spares(job) => Reason {
                                 text: format!("kept free for {}", kept.holder),
                                 lasting: false,
@@ -730,8 +735,8 @@ impl Fleet {
         self.probe(hosts);
         let host = hosts
             .iter()
-            .filter(|h| !self.1.contains_key(*h))
-            .filter_map(|h| Some((h, self.0.get(h)?.as_ref()?)))
+            .filter(|h| !self.reservations.contains_key(*h))
+            .filter_map(|h| Some((h, self.loads.get(h)?.as_ref()?)))
             .filter(|(_, l)| !l.draining && !l.paused && l.unfit(job).is_none_or(|r| !r.lasting))
             .min_by_key(|(_, l)| {
                 let free = l.free.as_ref();
@@ -739,21 +744,21 @@ impl Fleet {
             })?
             .0
             .clone();
-        let open = self.0.get(&host)?.clone()?;
+        let open = self.loads.get(&host)?.clone()?;
         self.commit(&host, job, input);
         let kept = Reservation {
             holder: id.into(),
             opens: open.opens(job, input),
             open,
         };
-        self.1.insert(host.clone(), kept);
+        self.reservations.insert(host.clone(), kept);
         Some(host)
     }
 
     /// When the hours of each worker that answered a probe keep it from
     /// running jobs.
     pub fn hours(&self) -> impl Iterator<Item = (&str, &[Closed])> {
-        self.0
+        self.loads
             .iter()
             .filter_map(|(host, load)| Some((host.as_str(), load.as_ref()?.closed.as_slice())))
     }
@@ -763,7 +768,7 @@ impl Fleet {
         self.probe(hosts);
         hosts
             .iter()
-            .filter(|h| matches!(self.0.get(*h), Some(None)))
+            .filter(|h| matches!(self.loads.get(*h), Some(None)))
             .cloned()
             .collect()
     }
@@ -1193,14 +1198,13 @@ mod tests {
     fn a_dispatch_pass_counts_each_assignment() {
         let job = submit(&["--cpus", "2", "--memory", "512M", "--", "true"]);
         let hosts = ["a".to_owned(), "b".to_owned()];
-        let mut fleet = Fleet(
-            HashMap::from([
+        let mut fleet = Fleet {
+            loads: HashMap::from([
                 ("a".to_owned(), Some(worker(0, 0, 3, 0.0))),
                 ("b".to_owned(), None),
             ]),
-            HashMap::new(),
-            Placement::Spread,
-        );
+            ..Fleet::new(Placement::Spread)
+        };
         assert_eq!(fleet.place(&job, &hosts, 0).as_deref(), Some("a"));
         fleet.commit("a", &job, 0);
         assert_eq!(fleet.place(&job, &hosts, 0), None);
@@ -1208,7 +1212,7 @@ mod tests {
         let small = submit(&["--cpus", "1", "--memory", "512M", "--", "true"]);
         assert_eq!(fleet.place(&small, &hosts, 0).as_deref(), Some("a"));
         // maxJobs leaves no slot for another CPU job.
-        if let Some(Some(a)) = fleet.0.get_mut("a") {
+        if let Some(Some(a)) = fleet.loads.get_mut("a") {
             a.free.as_mut().unwrap().slots = 0;
         }
         assert_eq!(fleet.place(&small, &hosts, 0), None);
@@ -1346,7 +1350,10 @@ mod tests {
             let loads = hosts
                 .iter()
                 .map(|h| (h.clone(), Some(worker(0, 0, 8, 0.0))));
-            let mut fleet = Fleet(loads.collect(), HashMap::new(), placement);
+            let mut fleet = Fleet {
+                loads: loads.collect(),
+                ..Fleet::new(placement)
+            };
             [&small, &small, &small, &large].map(|job| {
                 let host = fleet.place(job, &hosts, 0)?;
                 fleet.commit(&host, job, 0);
@@ -1399,14 +1406,13 @@ mod tests {
         let big = submit(&["--cpus", "8", "--memory", "1G", "--", "true"]);
         let small = submit(&["--cpus", "1", "--memory", "512M", "--", "true"]);
         let hosts: Vec<String> = ["full", "near"].map(String::from).into();
-        let mut fleet = Fleet(
-            HashMap::from([
+        let mut fleet = Fleet {
+            loads: HashMap::from([
                 ("full".to_owned(), Some(worker(0, 1, 0, 0.0))),
                 ("near".to_owned(), Some(worker(0, 1, 6, 0.0))),
             ]),
-            HashMap::new(),
-            Placement::Spread,
-        );
+            ..Fleet::new(Placement::Spread)
+        };
         assert_eq!(fleet.place(&big, &hosts, 0), None);
         assert_eq!(fleet.place(&small, &hosts, 0).as_deref(), Some("near"));
         // The worker closest to fitting the large job keeps its CPUs.
@@ -1439,11 +1445,10 @@ mod tests {
         (card.accel, card.vram, card.criu) = ("nvidia".into(), Some(8 << 30), true);
         card.free.as_mut().unwrap().gpu = true;
         let hosts = ["card".to_owned()];
-        let mut fleet = Fleet(
-            HashMap::from([("card".to_owned(), Some(card))]),
-            HashMap::new(),
-            Placement::Spread,
-        );
+        let mut fleet = Fleet {
+            loads: HashMap::from([("card".to_owned(), Some(card))]),
+            ..Fleet::new(Placement::Spread)
+        };
         assert_eq!(fleet.place(&gpu, &hosts, 0), None);
         assert_eq!(
             fleet.reserve("q-gpu", &gpu, &hosts, 0).as_deref(),
@@ -1467,7 +1472,10 @@ mod tests {
             let free = busy.free.as_mut().unwrap();
             free.ends = ends.iter().map(|end| end.parse().unwrap()).collect();
             let loads = HashMap::from([("a".to_owned(), Some(busy))]);
-            let mut fleet = Fleet(loads, HashMap::new(), Placement::Spread);
+            let mut fleet = Fleet {
+                loads,
+                ..Fleet::new(Placement::Spread)
+            };
             assert!(fleet.reserve("q-big", &big, &hosts, 0).is_some());
             fleet
         };
@@ -1486,7 +1494,7 @@ mod tests {
         assert_eq!(place.as_deref(), Some("a"));
         // Its files stay, so they must not take the waiting job's disk space.
         let mut kept = fleet(&["3600:4:268435456:0"]);
-        kept.0
+        kept.loads
             .get_mut("a")
             .unwrap()
             .as_mut()
@@ -1516,17 +1524,16 @@ mod tests {
         small.cpus = 2;
         let mut paused = worker(0, 0, 8, 0.0);
         paused.paused = true;
-        let mut fleet = Fleet(
-            HashMap::from([
+        let mut fleet = Fleet {
+            loads: HashMap::from([
                 ("small".to_owned(), Some(small)),
                 ("busy".to_owned(), Some(worker(1, 1, 3, 0.0))),
                 ("paused".to_owned(), Some(paused)),
                 ("gone".to_owned(), None),
                 ("free".to_owned(), Some(worker(0, 0, 8, 0.0))),
             ]),
-            HashMap::new(),
-            Placement::Spread,
-        );
+            ..Fleet::new(Placement::Spread)
+        };
         let reasons: Vec<_> = fleet
             .explain(&job, &hosts, 0)
             .into_iter()
