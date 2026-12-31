@@ -303,9 +303,12 @@ and a stop may take up to ten minutes.
 compute-keeper. The [security model](security.md#criu-and-capabilities)
 explains how they are confined. CRIU has limits of its own:
 
-- compute starts a CRIU job in its own session. A process of the job whose
-  parent has exited, such as a daemon, leaves the process tree that CRIU
-  saves. While there is one, the job gets no checkpoints, and its log says so.
+- compute starts a CRIU job in its own session. A process whose parent exits,
+  such as a daemon, becomes a child of the job's first process, so that
+  checkpoints hold it too. As in a container without an init, the program may
+  thus see children that it did not start, and those that it never waits for
+  stay as zombies once they exit. If it turns this off, it gets no checkpoints
+  while such a process runs, and its log says so.
 - A restore needs the job's original process IDs. compute starts CRIU
   jobs at a random ID in the upper half of `kernel.pid_max`, so a clash
   after a reboot is unlikely. If one happens, the restore fails, and so

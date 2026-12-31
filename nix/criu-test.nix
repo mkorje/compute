@@ -64,7 +64,8 @@ let
   '';
   # Counts in its first process and in two whose parents have exited, one of
   # them in a session whose leader is gone too, until its working directory
-  # holds a file named stop. Given stray, it does not adopt those two.
+  # holds a file named stop. Given stray, it does not adopt those two, as
+  # compute has every CRIU job do.
   orphans = pkgs.writeText "orphans.py" ''
     import ctypes, os, sys, time
 
@@ -657,6 +658,40 @@ pkgs.testers.runNixOSTest {
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{lost}/result", timeout=60)
         counted = [int(n) for n in worker.succeed(f"cat {queue}/{lost}/work/numbers").split()]
         t.assertEqual(counted, list(range(len(counted))))
+        only_keepers_hold_capabilities()
+
+    with subtest("CRIU saves processes whose parents have exited"):
+        family = as_tester("compute worker submit --criu -- ${python} ${orphans}").strip()
+        job, task = f"{queue}/{family}", f"{queue}/{family}/compute/jobs/task"
+        counts = [f"{job}/work/{name}" for name in ("numbers", "plain", "daemon")]
+
+        def grow():
+            for path in counts:
+                wait(f"test -s {path}")
+                seen = int(worker.succeed(f"wc -l < {path}"))
+                wait(f"test $(wc -l < {path}) -ge {seen + 10}")
+
+        def children():
+            pid = worker.succeed(f"cat {task}/pid").strip()
+            return worker.succeed(f"ps -o pid=,sid= --ppid {pid} | sort -n").splitlines()
+
+        grow()
+        before = children()
+        t.assertEqual(len(before), 2, before)
+        # The second dump has to find them all again.
+        for turn in (1, 2):
+            as_tester(f"compute worker pause {family}")
+            wait(f"test $(grep -c 'paused after a checkpoint' {job}/log) = {turn}", timeout=90)
+            worker.fail("pgrep -u tester -f ${orphans}")
+            as_tester(f"compute worker resume {family}")
+            wait(f"test $(grep -c 'restored the job from its last CRIU checkpoint' {job}/log) = {turn}")
+            grow()
+            t.assertEqual(children(), before)
+        worker.succeed(f"touch {job}/work/stop")
+        wait(f"grep -qx completed {job}/result")
+        for path in counts:
+            counted = [int(n) for n in worker.succeed(f"cat {path}").split()]
+            t.assertEqual(counted, list(range(len(counted))))
         only_keepers_hold_capabilities()
 
     with subtest("a CRIU job with a process that no checkpoint would hold says so"):

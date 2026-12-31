@@ -49,8 +49,15 @@
       # restored task's root and working directory to change into them.
       # O_PATH descriptors need no Landlock right, so the job that shares
       # CRIU's domain need not list every directory.
+      # A process in the session of one that has exited starts below a helper
+      # of CRIU's, which then exits. The job's first process adopts it only if
+      # it is a subreaper by then, and CRIU sets that at the end.
       criu = pkgs.criu.overrideAttrs (old: {
         postPatch = (old.postPatch or "") + ''
+          substituteInPlace criu/cr-restore.c --replace-fail \
+            'pr_info("Calling restore_sid() for init\n");' \
+            'if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) { goto err; }
+             pr_info("Calling restore_sid() for init\n");'
           substituteInPlace criu/mount.c --replace-fail \
             'fd = open("/", O_RDONLY | O_DIRECTORY);' \
             'fd = open("/", O_PATH | O_DIRECTORY);'

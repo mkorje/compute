@@ -504,7 +504,8 @@ impl Warden {
 
     /// The job's live processes, which only its own domain can see. That is
     /// everything below the warden, which waits for its helpers. A process that
-    /// has lost its parent can come to the warden itself.
+    /// has lost its parent comes to the warden itself if the job's first
+    /// process does not adopt it.
     fn job_tree(&mut self) -> Vec<u32> {
         if self.live_job().is_none() {
             return Vec::new();
@@ -626,13 +627,16 @@ impl Warden {
                 _ => return Err(invalid("environment")),
             };
         }
-        // SAFETY: both only make system calls. The job gives up the
+        // SAFETY: each only makes system calls. The job gives up the
         // capabilities, and CRIU dumps a whole session, so it leads its own
-        // rather than sharing the worker's.
+        // rather than sharing the worker's. It adopts its own orphans, since
+        // CRIU saves only what is below it. That lasts through exec and
+        // restores.
         unsafe {
             command.pre_exec(|| {
                 caps::clear()?;
-                check(setsid()).map(drop)
+                check(setsid())?;
+                supervise::adopt_orphans()
             })
         };
         let pid = command.spawn()?.id();
