@@ -98,6 +98,9 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/stats.rs` | What finished jobs used, added up |
 | `src/faults.rs` | What went wrong with a job's checkpoints |
 | `src/queue.rs`, `src/supervise.rs`, `src/jobs.rs` | The worker's queue, its processes, job records and controls |
+| `src/queue/drain.rs`, `src/queue/admit.rs` | Claiming, running and watching jobs, and what may start |
+| `src/queue/pause.rs`, `src/queue/evict.rs` | Pausing, parking and freezing a job, and which jobs make way when memory runs short |
+| `src/queue/sandbox.rs` | What a job, its engine and its supervisor may read and write |
 | `src/room.rs` | The disk space that transfers under way still need |
 | `src/resources.rs`, `src/storage.rs`, `src/reclaim.rs`, `src/btrfs.rs` | Admission, disk budgets, cleanup and job trees |
 | `src/snapshot.rs`, `src/hook.c`, `src/shutdown.rs` | DMTCP checkpoints, their paired files and planned stops |

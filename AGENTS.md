@@ -207,6 +207,12 @@ All client jobs go through one scheduler.
   uncheckpointed jobs from replaying after an interruption, unless they
   were submitted with --rerun. Jobs are trusted commands and run as the
   queue's own account.
+- The parts of the queue are in src/queue/. drain.rs claims, prepares, runs
+  and watches jobs, admit.rs decides what may start, pause.rs pauses, parks
+  and freezes a running job, evict.rs chooses jobs that make way when memory
+  runs short, and sandbox.rs says what each process of a job may write. What
+  other modules share, such as `publish` and `open_job_file`, stays in
+  src/queue.rs, with the submission and the user's controls.
 - src/rerun.rs counts the interruptions of a --rerun job, whose submitter
   says that it goes on from its own files, and ends one that keeps bringing
   its worker down. ExecStop marks a planned stop, which counts for nothing.
@@ -263,8 +269,9 @@ All client jobs go through one scheduler.
   and job directory locks track running jobs. GPU jobs require --gpu and
   reserve device zero exclusively among queued jobs.
 - Decide how a running job pauses from one reading of the markers and the
-  monitor, as Pause::read does. A pause can lift between two readings, and
-  a GPU pause would then pass for a full one, which stops the job.
+  monitor, as Pause::read in src/queue/pause.rs does. A pause can lift between
+  two readings, and a GPU pause would then pass for a full one, which stops
+  the job.
 - A pause for the GPU alone can become a full one and the other way round. A
   suspended job with checkpoints then goes back to the watch loop, which
   decides anew, since only a full pause saves and stops it.
@@ -326,11 +333,12 @@ All client jobs go through one scheduler.
 
 ### The job sandbox
 
-- src/landlock.rs confines each queued job's writes to its work, home and
-  progress file, the runtime directory, temporary directories and /dev,
-  and scopes its signals and abstract sockets. The drain enters the
-  ruleset last before exec, after the cgroup move, and picks a CRIU job's
-  PID range first. Jobs fail without Landlock.
+- src/landlock.rs confines each queued job's writes to what
+  src/queue/sandbox.rs lists: its work, home and progress file, the runtime
+  directory, temporary directories and /dev. It also scopes the job's signals
+  and abstract sockets. The drain enters the ruleset last before exec, after
+  the cgroup move, and picks a CRIU job's PID range first. Jobs fail without
+  Landlock.
 - A checkpointed job's supervisor may write the whole job directory. The
   job and its engine get a domain that adds only the log and the engine's
   state, so the job cannot rewrite its command. DMTCP reads its parent's
@@ -416,8 +424,9 @@ All client jobs go through one scheduler.
   acknowledge a checkpoint before the writer finishes, so wait for
   publication. It refuses requests during a periodic checkpoint, so retry.
   Wait for as long as the image grows, except in a planned stop. The drain's
-  watch loop stands still meanwhile, so queue::save keeps up what cannot wait
-  that long: cancellation, the time limit, the disk reserve and memory.
+  watch loop stands still meanwhile, so `save` in src/queue/drain.rs keeps up
+  what cannot wait that long: cancellation, the time limit, the disk reserve
+  and memory.
 - src/pace.rs spaces the periodic checkpoints of both engines. Each
   checkpoint records how long the job stood still for it, which its next
   interval follows unless the user set one. A plus sign before the interval
