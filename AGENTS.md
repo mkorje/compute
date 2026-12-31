@@ -86,7 +86,8 @@ All client jobs go through one scheduler.
 - A worker's load report counts for nothing if any field that the scheduler
   knows is malformed, since the rest may be wrong too. It ignores fields that
   it does not know, so report something new in a field of its own rather than
-  in new values of an old one.
+  in new values of an old one. FIELDS and OPTIONAL_FIELDS in src/select.rs
+  list them for both ends.
 - The scheduler holds jobs until a worker probed by src/select.rs can
   start them. Never reassign a job with an assignment record, unless the
   worker reports it withdrawn: while draining, after failed starts, or at

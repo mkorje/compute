@@ -1,10 +1,10 @@
 //! Choose a worker for a submission from the scheduler inventory.
 use crate::{
     hours::Closed,
-    queue::{Capacity, Submission},
+    queue::{Capacity, End, Submission},
     resources,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -21,7 +21,7 @@ pub struct Reason {
     pub lasting: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Load {
     queued: usize,
     paused: bool,
@@ -58,111 +58,180 @@ pub struct Load {
     free: Option<Capacity>,
 }
 
+/// The value of a field, by how load reports write it.
+enum Value<'a> {
+    Count(&'a mut usize),
+    /// At least one.
+    Cpus(&'a mut usize),
+    Bytes(&'a mut u64),
+    /// A dash if none is on offer.
+    Offer(&'a mut Option<u64>),
+    Number(&'a mut f64),
+    Flag(&'a mut bool),
+    Text(&'a mut String),
+    Closed(&'a mut Vec<Closed>),
+    Ends(&'a mut Vec<End>),
+    /// The same from every worker. No scheduler has read it so far.
+    Constant(&'static str),
+}
+
+impl Value<'_> {
+    fn show(&self) -> String {
+        match self {
+            Self::Count(n) | Self::Cpus(n) => n.to_string(),
+            Self::Bytes(n) => n.to_string(),
+            Self::Offer(n) => n.map_or_else(|| "-".to_owned(), |n| n.to_string()),
+            Self::Number(n) => n.to_string(),
+            Self::Flag(on) => u8::from(**on).to_string(),
+            Self::Text(text) => text.to_string(),
+            Self::Closed(closed) => crate::hours::render(closed),
+            Self::Ends(ends) => {
+                let ends: Vec<_> = ends.iter().map(ToString::to_string).collect();
+                ends.join(",")
+            }
+            Self::Constant(text) => text.to_string(),
+        }
+    }
+
+    /// Take the value from TEXT, or return None if it makes no sense.
+    fn read(self, text: &str) -> Option<()> {
+        match self {
+            Self::Count(n) => *n = text.parse().ok()?,
+            Self::Cpus(n) => *n = text.parse().ok().filter(|&n| n > 0)?,
+            Self::Bytes(n) => *n = text.parse().ok()?,
+            Self::Offer(n) if text == "-" => *n = None,
+            Self::Offer(n) => *n = Some(text.parse().ok()?),
+            Self::Number(n) => *n = text.parse().ok().filter(|n: &f64| n.is_finite())?,
+            Self::Flag(on) => {
+                *on = match text {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                }
+            }
+            Self::Text(own) => *own = text.into(),
+            Self::Closed(closed) => *closed = crate::hours::stretches(text)?,
+            Self::Ends(ends) => {
+                *ends = text
+                    .split(',')
+                    .map(|end| end.parse().ok())
+                    .collect::<Option<_>>()?;
+            }
+            Self::Constant(_) => {}
+        }
+        Some(())
+    }
+}
+
+/// The name of a field in load reports, and where a Load keeps its value.
+type Field = (&'static str, fn(&mut Load) -> Value<'_>);
+
+/// What a worker reports. Schedulers and workers of different versions talk to
+/// each other, so never change a name or what its value means.
+const FIELDS: &[Field] = &[
+    ("queued", |l| Value::Count(&mut l.queued)),
+    ("paused", |l| Value::Flag(&mut l.paused)),
+    ("draining", |l| Value::Flag(&mut l.draining)),
+    ("cpus", |l| Value::Cpus(&mut l.cpus)),
+    ("load", |l| Value::Number(&mut l.load)),
+    ("memory", |l| Value::Bytes(&mut l.memory)),
+    ("disk", |l| Value::Bytes(l.disk.get_or_insert_default())),
+    ("vram", |l| Value::Offer(&mut l.vram)),
+    ("criu", |l| Value::Flag(&mut l.criu)),
+    ("arch", |l| Value::Text(&mut l.arch)),
+    ("accelerator", |l| Value::Text(&mut l.accel)),
+    ("kernel", |l| Value::Text(&mut l.kernel)),
+    ("dmtcp", |_| Value::Constant("1")),
+    ("running", |l| Value::Count(&mut l.free().running)),
+    ("free_cpus", |l| Value::Count(&mut l.free().cpus)),
+    ("free_memory", |l| Value::Bytes(&mut l.free().memory)),
+    ("gpu_running", |l| Value::Flag(&mut l.free().gpu)),
+    ("withheld_cpus", |l| Value::Count(&mut l.free().withheld)),
+    ("cpu_limited", |l| Value::Flag(&mut l.free().limited)),
+    ("expects", |l| Value::Flag(&mut l.expects)),
+    ("expects_vram", |l| Value::Flag(&mut l.expects_vram)),
+    ("expects_disk", |l| Value::Flag(&mut l.expects_disk)),
+    ("examines", |l| Value::Flag(&mut l.examines)),
+    ("reruns", |l| Value::Flag(&mut l.reruns)),
+];
+
+/// The same, but a worker leaves these out where they say no more than a
+/// missing field does.
+const OPTIONAL_FIELDS: &[Field] = &[
+    ("free_slots", |l| Value::Count(&mut l.free().slots)),
+    ("slowed_memory", |l| Value::Bytes(&mut l.free().slowed)),
+    ("pause", |l| Value::Text(l.pause.get_or_insert_default())),
+    ("reboot", |l| Value::Flag(&mut l.reboot)),
+    ("closed", |l| Value::Closed(&mut l.closed)),
+    ("ends", |l| Value::Ends(&mut l.free().ends)),
+];
+
 impl Load {
+    /// Where the fields on what running jobs leave free go.
+    fn free(&mut self) -> &mut Capacity {
+        self.free.get_or_insert_default()
+    }
+
+    /// This worker's report, as parse reads it.
+    fn render(mut self) -> String {
+        if !self.paused {
+            self.pause = None;
+        }
+        // Older schedulers skip a draining worker as paused.
+        self.paused |= self.draining;
+        let mut missing = Self::default();
+        let always = FIELDS
+            .iter()
+            .map(|(name, value)| (name, value(&mut self).show()));
+        let mut fields: Vec<_> = always.collect();
+        for (name, value) in OPTIONAL_FIELDS {
+            let shown = value(&mut self).show();
+            if shown != value(&mut missing).show() {
+                fields.push((name, shown));
+            }
+        }
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        fields.join(" ")
+    }
+
     /// Read a worker's report, or say what is wrong with it. One that makes no
     /// sense anywhere counts for nothing, since the rest may be wrong too.
     fn parse(line: &str) -> std::result::Result<Self, String> {
-        let (mut queued, mut paused, mut cpus, mut load) = (None, None, None, None);
-        let (mut memory, mut vram, mut criu, mut draining) = (0, None, false, false);
-        let (mut disk, mut pause) = (None, None);
-        let (mut expects, mut expects_vram, mut expects_disk) = (false, false, false);
-        let (mut examines, mut reruns) = (false, false);
-        let (mut running, mut free_cpus, mut free_memory, mut gpu_running) =
-            (None, None, None, false);
-        let (mut withheld, mut slots, mut limited, mut slowed) = (0, usize::MAX, false, 0);
-        let (mut closed, mut reboot) = (Vec::new(), false);
-        let mut ends = Vec::new();
-        let (mut arch, mut accel, mut kernel) = ("-".to_string(), "-".to_string(), "-".to_string());
-        let flag = |value: &str| match value {
-            "0" => Some(false),
-            "1" => Some(true),
-            _ => None,
+        let unknown = || "-".to_owned();
+        let mut load = Self {
+            arch: unknown(),
+            accel: unknown(),
+            kernel: unknown(),
+            ..Self::default()
         };
-        let mut read = |field: &str| {
-            match field.split_once('=')? {
-                ("queued", value) => queued = Some(value.parse().ok()?),
-                ("paused", value) => paused = Some(flag(value)?),
-                ("cpus", value) => cpus = Some(value.parse().ok().filter(|&n| n > 0)?),
-                ("load", value) => {
-                    load = Some(value.parse().ok().filter(|n: &f64| n.is_finite())?);
-                }
-                ("disk", value) => disk = Some(value.parse().ok()?),
-                ("memory", value) => memory = value.parse().ok()?,
-                // No VRAM is on offer.
-                ("vram", "-") => vram = None,
-                ("vram", value) => vram = Some(value.parse().ok()?),
-                ("criu", value) => criu = flag(value)?,
-                ("expects", value) => expects = flag(value)?,
-                ("expects_vram", value) => expects_vram = flag(value)?,
-                ("expects_disk", value) => expects_disk = flag(value)?,
-                ("examines", value) => examines = flag(value)?,
-                ("reruns", value) => reruns = flag(value)?,
-                ("draining", value) => draining = flag(value)?,
-                ("pause", value) => pause = Some(value.to_owned()),
-                ("reboot", value) => reboot = flag(value)?,
-                ("closed", value) => closed = crate::hours::stretches(value)?,
-                ("running", value) => running = Some(value.parse().ok()?),
-                ("free_cpus", value) => free_cpus = Some(value.parse().ok()?),
-                ("withheld_cpus", value) => withheld = value.parse().ok()?,
-                ("free_slots", value) => slots = value.parse().ok()?,
-                ("cpu_limited", value) => limited = flag(value)?,
-                ("slowed_memory", value) => slowed = value.parse().ok()?,
-                ("free_memory", value) => free_memory = Some(value.parse().ok()?),
-                ("ends", value) => {
-                    ends = value
-                        .split(',')
-                        .map(|end| end.parse().ok())
-                        .collect::<Option<_>>()?;
-                }
-                ("gpu_running", value) => gpu_running = flag(value)?,
-                ("arch", v) => arch = v.into(),
-                ("accelerator", v) => accel = v.into(),
-                ("kernel", v) => kernel = v.into(),
-                // Newer workers may report more.
-                _ => {}
-            }
-            Some(())
-        };
+        let mut seen = HashSet::new();
         for field in line.split_whitespace() {
-            read(field).ok_or_else(|| format!("malformed {field:?}"))?;
+            let malformed = || format!("malformed {field:?}");
+            let (name, text) = field.split_once('=').ok_or_else(malformed)?;
+            let mut known = FIELDS.iter().chain(OPTIONAL_FIELDS);
+            // Newer workers may report more.
+            if let Some((_, value)) = known.find(|(known, _)| *known == name) {
+                value(&mut load).read(text).ok_or_else(malformed)?;
+                seen.insert(name);
+            }
         }
-        Ok(Self {
-            queued: queued.ok_or("no queued")?,
-            paused: paused.ok_or("no paused")?,
-            pause,
-            draining,
-            reboot,
-            closed,
-            cpus: cpus.ok_or("no cpus")?,
-            load: load.ok_or("no load")?,
-            memory,
-            disk,
-            arch,
-            accel,
-            kernel,
-            vram,
-            criu,
-            expects,
-            expects_vram,
-            expects_disk,
-            examines,
-            reruns,
-            // Older workers report no capacity.
-            free: (|| {
-                Some(Capacity {
-                    cpus: free_cpus?,
-                    withheld,
-                    memory: free_memory?,
-                    slowed,
-                    disk: disk?,
-                    running: running?,
-                    gpu: gpu_running,
-                    slots,
-                    limited,
-                    ends,
-                })
-            })(),
-        })
+        let needed = ["queued", "paused", "cpus", "load"];
+        if let Some(name) = needed.iter().find(|name| !seen.contains(*name)) {
+            return Err(format!("no {name}"));
+        }
+        // Older workers report no capacity.
+        let capacity = ["running", "free_cpus", "free_memory", "disk"];
+        load.free = load
+            .free
+            .filter(|_| capacity.iter().all(|name| seen.contains(name)))
+            .map(|free| Capacity {
+                disk: load.disk.unwrap_or_default(),
+                ..free
+            });
+        Ok(load)
     }
 
     /// What the worker counts for the job.
@@ -422,77 +491,11 @@ pub fn admit(job: &Submission, delivered: bool) -> Result<()> {
 }
 
 pub fn report() -> Result<()> {
-    let Load {
-        queued,
-        paused,
-        pause,
-        draining,
-        reboot,
-        closed,
-        cpus,
-        load,
-        memory,
-        disk,
-        vram,
-        criu,
-        arch,
-        accel,
-        kernel,
-        expects,
-        expects_vram,
-        expects_disk,
-        examines,
-        reruns,
-        free,
-    } = local(true)?;
-    let free = free.unwrap_or_default();
-    let vram = if crate::pressure::pause().as_deref() == Some(b"--gpu") {
-        None
-    } else {
-        vram
-    };
-    // A worker without maxJobs has no slot limit.
-    let mut extra = if free.slots == usize::MAX {
-        String::new()
-    } else {
-        format!(" free_slots={}", free.slots)
-    };
-    if free.slowed > 0 {
-        extra += &format!(" slowed_memory={}", free.slowed);
+    let mut load = local(true)?;
+    if crate::pressure::pause().as_deref() == Some(b"--gpu") {
+        load.vram = None;
     }
-    if let Some(pause) = pause.filter(|_| paused) {
-        extra += &format!(" pause={pause}");
-    }
-    if reboot {
-        extra += " reboot=1";
-    }
-    if !closed.is_empty() {
-        extra += &format!(" closed={}", crate::hours::render(&closed));
-    }
-    if !free.ends.is_empty() {
-        let ends: Vec<_> = free.ends.iter().map(ToString::to_string).collect();
-        extra += &format!(" ends={}", ends.join(","));
-    }
-    println!(
-        "queued={queued} paused={} draining={} cpus={cpus} load={load} memory={memory} disk={} vram={} criu={} arch={arch} accelerator={accel} kernel={kernel} dmtcp=1 running={} free_cpus={} free_memory={} gpu_running={} withheld_cpus={} cpu_limited={} expects={} expects_vram={} expects_disk={} examines={} reruns={}{extra}",
-        // Older schedulers skip a draining worker as paused.
-        u8::from(paused || draining),
-        u8::from(draining),
-        disk.unwrap_or(0),
-        vram.map_or_else(|| "-".to_owned(), |n| n.to_string()),
-        u8::from(criu),
-        free.running,
-        free.cpus,
-        free.memory,
-        u8::from(free.gpu),
-        free.withheld,
-        u8::from(free.limited),
-        u8::from(expects),
-        u8::from(expects_vram),
-        u8::from(expects_disk),
-        u8::from(examines),
-        u8::from(reruns),
-    );
+    println!("{}", load.render());
     Ok(())
 }
 
@@ -912,25 +915,12 @@ mod tests {
         Some(Load {
             queued,
             paused,
-            pause: None,
-            draining: false,
-            reboot: false,
-            closed: Vec::new(),
             cpus,
             load,
             arch: "-".into(),
             accel: "-".into(),
             kernel: "-".into(),
-            memory: 0,
-            disk: None,
-            vram: None,
-            criu: false,
-            expects: false,
-            expects_vram: false,
-            expects_disk: false,
-            examines: false,
-            reruns: false,
-            free: None,
+            ..Load::default()
         })
     }
 
@@ -1016,6 +1006,70 @@ mod tests {
         let parsed = Load::parse(report).unwrap();
         assert_eq!((parsed.free, parsed.expects), (Some(free), true));
         assert!(parsed.expects_vram && parsed.expects_disk);
+    }
+
+    #[test]
+    fn a_scheduler_reads_what_a_worker_reports() {
+        // Naming every field here shows when one is missing from the report.
+        let busy = Load {
+            queued: 3,
+            paused: true,
+            pause: Some("monitor:io-pressure".into()),
+            draining: true,
+            reboot: true,
+            closed: vec![(60, 120), (180, 240)],
+            cpus: 8,
+            load: 1.25,
+            memory: 7,
+            disk: Some(900),
+            vram: Some(6),
+            criu: true,
+            arch: "x86_64".into(),
+            accel: "nvidia".into(),
+            kernel: "6.18.1".into(),
+            expects: true,
+            expects_vram: true,
+            expects_disk: true,
+            examines: true,
+            reruns: true,
+            free: Some(Capacity {
+                cpus: 5,
+                withheld: 2,
+                memory: 4096,
+                slowed: 512,
+                disk: 900,
+                running: 2,
+                gpu: true,
+                slots: 3,
+                limited: true,
+                ends: ["60:1:512:0", "90:2:1024:1"]
+                    .map(|end| end.parse().unwrap())
+                    .into(),
+            }),
+        };
+        let report = busy.clone().render();
+        // Workers and schedulers of other versions know it in these words.
+        assert_eq!(
+            report,
+            "queued=3 paused=1 draining=1 cpus=8 load=1.25 memory=7 disk=900 vram=6 criu=1 \
+             arch=x86_64 accelerator=nvidia kernel=6.18.1 dmtcp=1 running=2 free_cpus=5 \
+             free_memory=4096 gpu_running=1 withheld_cpus=2 cpu_limited=1 expects=1 expects_vram=1 \
+             expects_disk=1 examines=1 reruns=1 free_slots=3 slowed_memory=512 \
+             pause=monitor:io-pressure reboot=1 closed=60-120,180-240 ends=60:1:512:0,90:2:1024:1"
+        );
+        assert_eq!(Load::parse(&report).unwrap(), busy);
+        // It says no more than it has to.
+        let mut idle = load(0, false, 4, 0.).unwrap();
+        idle.disk = Some(0);
+        idle.free = Some(Capacity::default());
+        let report = idle.clone().render();
+        assert!(report.ends_with(" reruns=0"), "{report}");
+        assert_eq!(Load::parse(&report).unwrap(), idle);
+        // Older schedulers know only that a paused worker starts nothing.
+        idle.draining = true;
+        idle.pause = Some("manual".into());
+        let report = idle.render();
+        assert!(report.starts_with("queued=0 paused=1 draining=1 ") && !report.contains("pause="));
     }
 
     #[test]
