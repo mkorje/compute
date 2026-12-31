@@ -338,6 +338,11 @@ pkgs.testers.runNixOSTest {
           wait(f"grep -qx 10 {second}/log")
           worker.succeed(f"echo \"$(head -n 1 {procs}), 100\" > {apps}")
           wait(f"grep -qx {100 * mib} {second}/vram_bytes")
+          # A full pause leaves the state on the device until only the GPU is
+          # wanted.
+          user("pause")
+          wait(f"grep -q 'suspended in memory' {second}/log")
+          worker.fail(f"test -e {second}/home/parked-pid")
           user("pause --gpu")
           wait(f"test -e {second}/home/parked-pid")
           worker.succeed(f"echo 600 > {free}")
@@ -351,9 +356,32 @@ pkgs.testers.runNixOSTest {
           third_id = user("submit --gpu --cpus 1 --memory 128M --criu --interval 3600 -- ${command}")
           third = f"{root}/{third_id}"
           wait(f"grep -qx 10 {third}/log")
+          process = worker.succeed(f"cat {third}/compute/jobs/task/pid").strip()
+
+          def available():
+              return int(worker.succeed("awk '/^MemAvailable:/ {print $2}' /proc/meminfo")) // 1024
+
+          def run_short():
+              # Leave 200 MiB less than the monitor keeps free.
+              suspended = f"$(grep -c 'suspended in memory' {third}/log)"
+              before = worker.succeed(f"echo {suspended}").strip()
+              worker.succeed(f"fallocate -l {available() - 512 + 200}M /run/hoard/file")
+              wait(f"test {suspended} -gt {before}")
+
+          # Without an image, its VRAM waits for memory.
+          worker.succeed("mkdir /run/hoard", "mount -t tmpfs -o size=2G hoard /run/hoard")
+          worker.succeed(f"echo '{process}, 400' > {apps}")
+          wait(f"grep -qx {400 * mib} {third}/vram_bytes")
+          run_short()
+          user("pause --gpu")
+          worker.succeed("sleep 2", f"test -e /proc/{process}")
+          worker.fail(f"test -e {third}/home/parked-pid")
+          worker.succeed("rm /run/hoard/file")
+          wait(f"test -e {third}/home/parked-pid")
+          user("resume")
+          wait(f"test ! -e {third}/home/parked-pid")
           user(f"checkpoint {third_id}")
           wait(f"grep -q 'manual checkpoint complete' {third}/log")
-          process = worker.succeed(f"cat {third}/compute/jobs/task/pid").strip()
           # The guest never has room for so much, so the job could not return.
           worker.succeed(f"echo '{process}, 65536' > {apps}")
           wait(f"grep -qx {65536 * mib} {third}/vram_bytes")
@@ -365,8 +393,7 @@ pkgs.testers.runNixOSTest {
           worker.succeed(f"echo '{process}, 400' > {apps}")
           wait(f"grep -qx {400 * mib} {third}/vram_bytes")
           # Something else takes all but 300 MiB of what compute may use.
-          available = int(worker.succeed("awk '/^MemAvailable:/ {print $2}' /proc/meminfo")) // 1024
-          worker.succeed(f"fallocate -l {available - 512 - 300}M /dev/shm/hoard")
+          worker.succeed(f"fallocate -l {available() - 512 - 300}M /run/hoard/file")
           user("pause --gpu")
           wait(f"grep -q 'stopped to free its VRAM, since host memory cannot take it (needs 0.4 GiB' {third}/log")
           # Its cgroup is emptied just after that line.
@@ -376,8 +403,18 @@ pkgs.testers.runNixOSTest {
           user("resume")
           worker.succeed("sleep 2", f"test -e {third}/vram_bytes")
           worker.fail(f"grep -q 'restored the job from its last CRIU checkpoint' {third}/log")
-          worker.succeed(f"rm {apps} /dev/shm/hoard")
+          worker.succeed("rm /run/hoard/file")
           wait(f"grep -q 'restored the job from its last CRIU checkpoint' {third}/log")
+          wait(f"test ! -e {third}/gpu_parked")
+          # Nobody wants its VRAM at first.
+          run_short()
+          worker.succeed("sleep 2", f"test -e /proc/{process}")
+          user("pause --gpu")
+          wait(f"test $(grep -c 'stopped to free its VRAM' {third}/log) = 2")
+          wait(f"test ! -e /proc/{process}")
+          user("resume")
+          worker.succeed(f"rm {apps} /run/hoard/file")
+          wait(f"test $(grep -c 'restored the job from its last CRIU checkpoint' {third}/log) = 2")
           wait(f"grep -qx completed {third}/result")
           steps = [int(line) for line in worker.succeed(f"cat {third}/log").splitlines() if line.isdigit()]
           # It repeats what it did after the image, and leaves nothing out.

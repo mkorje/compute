@@ -480,7 +480,10 @@ All client jobs go through one scheduler.
 - If host memory cannot take the state, the supervisor says so in `gpu_held`,
   and the drain kills the job if its image is recent enough, is paired with
   its files and can fit in host memory later. Freeze the supervisor and look
-  again first, since it may have parked the job by then.
+  again first, since it may have parked the job by then. If memory is below
+  its reserve too, the pause is a full one, and the drain has suspended the
+  supervisor. It then compares the job's VRAM with the free memory itself, and
+  lets the supervisor go on once only the GPU is wanted.
 - The supervisor lists the processes whose state is in host memory until it
   is back on the device. A stop that fails must leave them on that list, or
   nothing would ever return their state. Whoever asked for the stop may want

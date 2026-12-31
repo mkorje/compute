@@ -2681,18 +2681,9 @@ fn heed(dir: &Path, child: &mut Child, requests: &mut Requests) -> Result<Option
     Ok(Some(Outcome::Paused))
 }
 
-/// Stop a CRIU job whose VRAM is wanted while host memory cannot take it, if
-/// it can go on later from a recent image with the files that belong to it.
-fn give_up_gpu(root: &Path, dir: &Path, child: &mut Child) -> Result<Option<Outcome>> {
-    // Its supervisor says so for as long as it cannot park the job.
-    let held = || {
-        !crate::shutdown::stopping()
-            && Pause::read(root, dir).is_some_and(|pause| pause.gpu)
-            && dir.join(GPU_HELD).exists()
-    };
-    if !held() {
-        return Ok(None);
-    }
+/// The age of the image from which a CRIU job could go on later, if its VRAM
+/// is worth the work since then.
+fn may_give_up(dir: &Path) -> Result<Option<Duration>> {
     let minutes = |name| crate::resources::policy(name)?.parse::<u64>().ok();
     let most = Duration::from_secs(60 * minutes("gpuMaxLoss").unwrap_or(0));
     let written = crate::jobs::checkpoint(dir).1;
@@ -2706,9 +2697,26 @@ fn give_up_gpu(root: &Path, dir: &Path, child: &mut Child) -> Result<Option<Outc
     // never fits in host memory again would wait forever.
     let request = load(dir)?.request;
     let needed = expected(dir, &request).requested().host_memory();
-    if !dir.join("compute/jobs/task/paired").exists() || needed > crate::resources::idle_memory() {
+    let returns =
+        dir.join("compute/jobs/task/paired").exists() && needed <= crate::resources::idle_memory();
+    Ok(returns.then_some(age))
+}
+
+/// Stop a CRIU job whose VRAM is wanted while host memory cannot take it, if
+/// it can go on later from a recent image with the files that belong to it.
+fn give_up_gpu(root: &Path, dir: &Path, child: &mut Child) -> Result<Option<Outcome>> {
+    // Its supervisor says so for as long as it cannot park the job.
+    let held = || {
+        !crate::shutdown::stopping()
+            && Pause::read(root, dir).is_some_and(|pause| pause.gpu)
+            && dir.join(GPU_HELD).exists()
+    };
+    if !held() {
         return Ok(None);
     }
+    let Some(age) = may_give_up(dir)? else {
+        return Ok(None);
+    };
     // Its supervisor must not park it after all meanwhile.
     supervise::signal_all(supervise::SIGSTOP)?;
     if !held() {
@@ -2716,6 +2724,23 @@ fn give_up_gpu(root: &Path, dir: &Path, child: &mut Child) -> Result<Option<Outc
         return Ok(None);
     }
     let why = crate::jobs::read(dir, GPU_HELD);
+    give_up(dir, child, &why, age)
+}
+
+/// Why host memory cannot take the VRAM of the suspended GPU job in DIR, if
+/// someone wants that.
+fn vram_stuck(root: &Path, dir: &Path) -> Result<Option<String>> {
+    let wanted = manual_pause(root).as_deref() == Some(b"--gpu") || crate::pressure::wants_gpu();
+    if !wanted || dir.join(GPU_PARKED).exists() {
+        return Ok(None);
+    }
+    let holds = parking(dir, &load(dir)?.request);
+    Ok(crate::resources::parking_room(holds).err())
+}
+
+/// End the job, whose image is of AGE, since host memory cannot take its VRAM
+/// for the reason WHY.
+fn give_up(dir: &Path, child: &mut Child, why: &str, age: Duration) -> Result<Option<Outcome>> {
     let status = supervise::kill_all(child)?;
     // The watch loop handles a job that had just ended by itself.
     if status.signal() != Some(supervise::SIGKILL) {
@@ -2836,7 +2861,10 @@ fn pause_running(
     };
     let mut retry = Instant::now() + Duration::from_secs(5);
     // ExecStop needs a running job to checkpoint it.
-    while pause_wanted(root, dir) && (!gpu || gpu_pause(root)) && !crate::shutdown::stopping() {
+    while pause_wanted(root, dir)
+        && (!gpu || suspended.is_none() || gpu_pause(root))
+        && !crate::shutdown::stopping()
+    {
         spare();
         explain_vram(dir, &mut usage.explained);
         // Suspension frees nothing, so the worker chooses other jobs too. It
@@ -2853,6 +2881,30 @@ fn pause_running(
             usage.waited(spared.get());
             let _ = fs::remove_file(dir.join(GPU_HELD));
             return cancel_running(dir, child).map(Some);
+        }
+        // A pause for the GPU alone can become a full one and back, as when
+        // memory runs short too. The watch loop or the job's supervisor then
+        // decides anew, so that the job parks once it can.
+        let changed = if gpu {
+            suspended.is_none() && !gpu_pause(root)
+        } else {
+            Pause::read(root, dir).is_some_and(|pause| pause.gpu)
+        };
+        if changed {
+            usage.waited(spared.get());
+            crate::rerun::suspended(dir, false);
+            let _ = fs::remove_file(dir.join(GPU_HELD));
+            let _ = fs::remove_file(dir.join(EVICT));
+            halt(group, false)?;
+            return Ok(None);
+        }
+        if criu
+            && let Some(why) = vram_stuck(root, dir)?
+            && let Some(age) = may_give_up(dir)?
+        {
+            usage.waited(spared.get());
+            let _ = fs::remove_file(dir.join(EVICT));
+            return give_up(dir, child, &why, age);
         }
         if suspended.is_none() && Instant::now() >= retry {
             retry = Instant::now() + Duration::from_secs(5);

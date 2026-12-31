@@ -275,6 +275,66 @@ if [ "$1" = suspend ]; then echo "$2"; fi
 }
 
 #[test]
+fn a_full_pause_does_not_keep_gpu_state_on_the_device() {
+    use std::os::unix::fs::PermissionsExt;
+    let q = Queue::new("gpu-and-memory");
+    let helper = q.0.join("cuda");
+    fs::write(
+        &helper,
+        "#!/bin/sh\nif [ $1 = suspend ]; then echo $2; fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let monitor = q.0.with_extension("monitor");
+    fs::create_dir_all(&monitor).unwrap();
+    let state = |line: &str| fs::write(monitor.join("state"), line).unwrap();
+    let run = "action=run reason=clear cpu_pct=100";
+    state(run);
+    // The GPU can be wanted before memory runs short, or only after that.
+    for gpu_first in [true, false] {
+        let (_, dir) = q.submit(&[
+            "--no-checkpoint",
+            "--",
+            "sh",
+            "-c",
+            "touch started; while ! test -f finish; do sleep 0.1; done",
+        ]);
+        let drain = q
+            .compute(&["queue-drain"])
+            .env("COMPUTE_CUDA_HELPER", &helper)
+            .env("COMPUTE_CAPACITY", "automatic=1")
+            .env("COMPUTE_PRESSURE_DIR", &monitor)
+            .spawn()
+            .unwrap();
+        wait_for("the job", || started(&dir));
+        let logged = |text: &str, times| {
+            wait_for(text, || {
+                read(&dir.join("log")).matches(text).count() == times
+            });
+        };
+        // More than any host could take.
+        fs::write(dir.join("vram_bytes"), (1u64 << 60).to_string()).unwrap();
+        if gpu_first {
+            q.run(&["pause", "--gpu"]);
+            logged("GPU state stays on the device", 1);
+        }
+        logged("suspended in memory", usize::from(gpu_first));
+        state("action=hold reason=memory-and-gpu cpu_pct=100");
+        logged("suspended in memory", 1 + usize::from(gpu_first));
+        assert!(!dir.join("gpu_held").exists());
+        q.run(&["pause", "--gpu"]);
+        fs::write(dir.join("vram_bytes"), "1").unwrap();
+        state(run);
+        logged("released GPU state to host memory", 1);
+        finish(&dir);
+        q.run(&["resume"]);
+        exits(drain);
+        assert_eq!(read(&dir.join("result")), "completed");
+    }
+    fs::remove_dir_all(&monitor).unwrap();
+}
+
+#[test]
 fn time_outside_the_workers_hours_never_ends_a_job() {
     let q = Queue::new("hours");
     let monitor = q.0.with_extension("monitor");

@@ -675,8 +675,7 @@ exchanged 114 KB in 1.2 seconds.
 - [x] Free VRAM for the foreground when parking cannot fit. A CRIU job whose
   last image is less than `maxLossMinutes` old is killed and restored later.
   A job without one keeps its VRAM, and so does one that might not return.
-- [ ] Do the same while host memory is below its reserve as well. The monitor
-  then pauses all jobs, and one that cannot be saved keeps its VRAM.
+  The same holds while host memory is below its reserve and all jobs pause.
 
 ### 8.3. Selective memory reclamation · very high
 

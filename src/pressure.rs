@@ -223,6 +223,14 @@ pub fn off_duty() -> bool {
     })
 }
 
+/// Memory is short, and someone else wants the GPU too.
+const MEMORY_AND_GPU: &str = "memory-and-gpu";
+
+/// Whether the monitor wants GPU jobs off the device, even if memory is short.
+pub fn wants_gpu() -> bool {
+    pause().as_deref() == Some(b"--gpu") || reason().as_deref() == Some(MEMORY_AND_GPU)
+}
+
 /// Whether a pause for REASON frees memory and leaves other jobs running.
 pub fn memory_only(reason: &str) -> bool {
     matches!(reason, "memory-reserve" | "memory-pressure")
@@ -433,7 +441,7 @@ fn shortfall_mib(s: &Sample, l: &Limits) -> f64 {
 fn combine(memory: Option<&'static str>, other: Response) -> Response {
     match memory {
         Some(reason) if other.0 <= Level::Throttle => Response(Level::Hold, reason),
-        Some(_) if other.0 == Level::Park => Response(Level::Hold, "memory-and-gpu"),
+        Some(_) if other.0 == Level::Park => Response(Level::Hold, MEMORY_AND_GPU),
         _ => other,
     }
 }
