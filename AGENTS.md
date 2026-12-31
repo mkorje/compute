@@ -231,8 +231,10 @@ All client jobs go through one scheduler.
   it was called off.
 - Jobs can plant symlinks in their own directory, so open job files with
   open_job_file, replace them with publish and remove trees with
-  btrfs::remove, which works relative to open directories. A running job
-  can swap its tree for a symlink, so never rsync from a live job tree.
+  btrfs::remove, which works relative to open directories. A job also
+  decides how deep its tree goes, so never keep a directory open for each
+  level: removal lifts what lies deep up to the top of the tree. A running
+  job can swap its tree for a symlink, so never rsync from a live job tree.
   Snapshots copy through an O_NOFOLLOW handle instead. Without a native
   Btrfs snapshot, the copy locks the job's freeze file, and its drain
   freezes the job's cgroup until the lock is released.

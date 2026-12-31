@@ -512,7 +512,7 @@ fn copy_out(
         };
         receive(&mut rsync(&source, dest.as_os_str(), basis), &dest, None)?;
         if let Some(near) = &near {
-            fs::remove_dir_all(near)?;
+            crate::btrfs::remove(near)?;
         }
         if basis.is_some() {
             // rsync syncs only the files it receives.
@@ -522,7 +522,7 @@ fn copy_out(
     })();
     // Leave no partial tree behind, so the same command can run again.
     if copied.is_err() {
-        fs::remove_dir_all(&dest)?;
+        crate::btrfs::remove(&dest)?;
     }
     copied
 }

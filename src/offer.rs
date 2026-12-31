@@ -482,7 +482,7 @@ pub fn fetch(scheduler: &OsStr, id: &str, dest: &Path, size: u64) -> Option<Path
         Ok(false) => {}
         Err(err) => eprintln!("compute: could not copy from the local worker: {err}"),
     }
-    let _ = fs::remove_dir_all(&tree);
+    let _ = crate::btrfs::remove(&tree);
     None
 }
 

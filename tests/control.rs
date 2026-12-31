@@ -2048,6 +2048,51 @@ fn only_collected_redundant_data_is_reclaimed_under_pressure() {
 }
 
 #[test]
+fn a_job_may_leave_a_tree_deeper_than_files_can_be_open() {
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+    let q = Queue::new("deep");
+    // More levels than descriptors, and later a path that is too long to open.
+    let limited = |args: &[&str]| {
+        let compute = q.compute(args);
+        let mut sh = Command::new("sh");
+        sh.args(["-c", "ulimit -n 128 && exec \"$0\" \"$@\""])
+            .arg(compute.get_program())
+            .args(compute.get_args())
+            .envs(compute.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        sh.output().unwrap()
+    };
+    let (id, dir) = q.submit(&["--no-checkpoint", "--", "true"]);
+    let outside = q.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("record"), "kept").unwrap();
+    let chain = |top: &Path| {
+        let bottom = top.join("d/".repeat(1500));
+        fs::create_dir_all(&bottom).unwrap();
+        fs::write(bottom.join("data"), "12345").unwrap();
+        bottom
+    };
+    let bottom = chain(&dir.join("work"));
+    symlink(&outside, bottom.join("link")).unwrap();
+    // One that cannot be moved, on every level where that could be tried.
+    for level in 0..100 {
+        let empty = dir.join("work").join("d/".repeat(level)).join("empty");
+        fs::DirBuilder::new().mode(0o555).create(empty).unwrap();
+    }
+    // As an interrupted removal, or a job, could leave them.
+    fs::write(dir.join(".removed-1"), "").unwrap();
+    fs::create_dir_all(dir.join(".removed-2/nested")).unwrap();
+    fs::write(dir.join("result"), "completed").unwrap();
+    fs::remove_file(q.0.join("pending").join(&id)).unwrap();
+    let other = q.0.join("other");
+    chain(&other);
+    fs::rename(&other, bottom.join("longer")).unwrap();
+    let cleaned = limited(&["clean", &id]);
+    assert!(cleaned.status.success(), "{cleaned:?}");
+    assert!(!dir.exists());
+    assert_eq!(read(&outside.join("record")), "kept");
+}
+
+#[test]
 fn a_running_job_can_be_fetched_from_a_stable_copy() {
     let q = Queue::new("snapshot");
     let script =

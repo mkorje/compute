@@ -5,7 +5,10 @@ use std::{
     io,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::MetadataExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
     },
     path::Path,
     process::Command,
@@ -14,10 +17,16 @@ use std::{
 unsafe extern "C" {
     fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     fn unlinkat(dir: c_int, path: *const c_char, flags: c_int) -> c_int;
+    fn renameat(from: c_int, old: *const c_char, to: c_int, new: *const c_char) -> c_int;
 }
 
 const AT_REMOVEDIR: c_int = 0x200;
 const O_CLOEXEC: c_int = 0o2_000_000;
+const O_PATH: c_int = 0o10_000_000;
+
+/// How many levels of a tree to remove at once, each of which takes two
+/// descriptors.
+const LEVELS: usize = 32;
 
 fn run(cmd: &mut Command) -> io::Result<()> {
     let out = cmd.output()?;
@@ -56,7 +65,7 @@ pub fn create(work: &Path, input: Option<&Path>) -> io::Result<()> {
             .args(["-a", "--reflink=always", "--"])
             .arg(source.join("."))
             .arg(work))?;
-        fs::remove_dir_all(source)?;
+        remove(source)?;
     }
     Ok(())
 }
@@ -124,10 +133,43 @@ fn open_dir_at(dir: &File, name: &CStr) -> io::Result<File> {
     Ok(opened)
 }
 
+// Move the directory NAME in DIR up into TOP, whose contents all go. MOVED
+// counts such moves to find a name that is free.
+fn lift(dir: &File, name: &CStr, top: &File, moved: &mut usize) -> io::Result<()> {
+    loop {
+        *moved += 1;
+        let free = CString::new(format!(".removed-{moved}"))?;
+        // SAFETY: both directories are open and both names are C strings.
+        let done = unsafe {
+            renameat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                top.as_raw_fd(),
+                free.as_ptr(),
+            )
+        };
+        if done == 0 {
+            return Ok(());
+        }
+        // The job, or a removal that was interrupted, may have left this name.
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.kind(),
+            io::ErrorKind::AlreadyExists
+                | io::ErrorKind::DirectoryNotEmpty
+                | io::ErrorKind::NotADirectory
+        ) {
+            return Err(err);
+        }
+    }
+}
+
 /// Remove PATH and everything below it. A running job can replace any
 /// directory in its own tree with a symlink at any moment, so after PATH's
 /// parent, every step works relative to a directory already open, and
 /// nothing below PATH is ever followed or opened except as a directory.
+/// The job also decides how deep its tree goes, so only a fixed number of
+/// directories is ever open.
 pub fn remove(path: &Path) -> io::Result<()> {
     let name = path
         .file_name()
@@ -136,22 +178,66 @@ pub fn remove(path: &Path) -> io::Result<()> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    remove_at(&File::open(parent)?, name)
+    // The user may be allowed to change this directory, but not to list it.
+    let parent = File::options()
+        .read(true)
+        .custom_flags(O_PATH)
+        .open(parent)?;
+    let name = CString::new(name.as_bytes())?;
+    let Some(top) = enter(&parent, &name)? else {
+        return Ok(());
+    };
+    let mut moved = 0;
+    loop {
+        let before = moved;
+        for entry in fs::read_dir(inside(&top))? {
+            remove_at(&top, &entry?.file_name(), LEVELS, &top, &mut moved)?;
+        }
+        if moved == before {
+            return unlink_at(&parent, &name, AT_REMOVEDIR);
+        }
+    }
 }
 
-fn remove_at(parent: &File, name: &OsStr) -> io::Result<()> {
-    let name = CString::new(name.as_bytes())?;
+// Open the directory NAME in PARENT to empty it. Anything else is gone after
+// this, as is a subvolume.
+fn enter(parent: &File, name: &CStr) -> io::Result<Option<File>> {
     // Files, symlinks and FIFOs go without being opened.
-    match unlink_at(parent, &name, 0) {
+    match unlink_at(parent, name, 0) {
         Err(err) if err.kind() == io::ErrorKind::IsADirectory => {}
-        other => return other,
+        other => return other.map(|()| None),
     }
-    let dir = open_dir_at(parent, &name)?;
+    let dir = open_dir_at(parent, name)?;
     if native_dir(&dir)? {
-        return destroy(parent, &name, dir);
+        return destroy(parent, name, dir).map(|()| None);
+    }
+    Ok(Some(dir))
+}
+
+// Remove NAME in PARENT with up to LEVELS of directories. Deeper ones move up
+// into TOP, to be removed from there.
+fn remove_at(
+    parent: &File,
+    name: &OsStr,
+    levels: usize,
+    top: &File,
+    moved: &mut usize,
+) -> io::Result<()> {
+    let name = CString::new(name.as_bytes())?;
+    let Some(dir) = enter(parent, &name)? else {
+        return Ok(());
+    };
+    if levels == 0 {
+        // An empty one can go even if its mode forbids to move it.
+        return match unlink_at(parent, &name, AT_REMOVEDIR) {
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                lift(parent, &name, top, moved)
+            }
+            other => other,
+        };
     }
     for entry in fs::read_dir(inside(&dir))? {
-        remove_at(&dir, &entry?.file_name())?;
+        remove_at(&dir, &entry?.file_name(), levels - 1, top, moved)?;
     }
     unlink_at(parent, &name, AT_REMOVEDIR)
 }
