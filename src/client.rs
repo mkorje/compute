@@ -68,13 +68,8 @@ impl Drop for Stream {
     }
 }
 
-pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error>> {
-    let action = args
-        .first()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_owned();
-    let mut action = action.as_str();
+pub fn manage(args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error>> {
+    let action = args.first().and_then(|s| s.to_str()).unwrap_or_default();
     // Other compute processes also send these internal verbs. src/gate.rs lists
     // which of all actions a key may send.
     if crate::help::find(action).is_none()
@@ -85,8 +80,6 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
     {
         return Err(crate::help::unknown(action).into());
     }
-    // Usage errors name the command as the user typed it.
-    let topic = action;
     let remote = client.then(scheduler).transpose()?;
     // These read their arguments themselves, and forward what they need.
     let rest = &args[1..];
@@ -101,128 +94,10 @@ pub fn manage(mut args: Vec<OsString>, client: bool) -> Result<(), Box<dyn Error
         "submit" | "sweep" => return submit(action, rest, remote),
         _ => {}
     }
-    if action == "logs" && args.get(1).is_some_and(|a| a == "-f") {
-        args.remove(1);
-        args[0] = "follow".into();
-        action = "follow";
-    }
-    if action == "inspect" && args.get(1).is_some_and(|a| a == "--json") && args.len() == 3 {
-        args.swap(1, 2);
-    }
-    // Worker-wide controls can name one worker instead of the whole fleet.
-    let mut worker = None;
-    if matches!(action, "pause" | "resume" | "mode")
-        && let Some(i) = args.iter().position(|arg| arg == "--host")
-    {
-        let host = args
-            .get(i + 1)
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| usage(topic))?;
-        validate_name(host)?;
-        if host.starts_with('-') || !(client || queue::scheduling()) {
-            return Err(usage(topic).into());
-        }
-        worker = Some(host.to_owned());
-        args.drain(i..i + 2);
-    }
-    let name = args
-        .get(1)
-        .map(|arg| arg.to_str().ok_or_else(|| usage(topic)))
-        .transpose()?;
-    let extra = args
-        .get(2)
-        .map(|s| s.to_str().ok_or_else(|| usage(topic)))
-        .transpose()?;
-    let queued = name.is_some_and(queue::is_id);
-    let valid = match (action, name, extra) {
-        ("clean", Some("--older-than"), Some(age)) => {
-            crate::jobs::seconds(age).is_ok() && age.bytes().all(|b| b.is_ascii_alphanumeric())
-        }
-        ("clean", _, None) => queued,
-        ("priority", _, Some("high" | "normal" | "low")) => queued,
-        ("inspect", _, None | Some("--json")) => queued,
-        ("restore", _, number) => queued && number.is_none_or(|n| n.parse::<u64>().is_ok()),
-        ("ready" | "follow" | "checkpoint" | "retry" | "logs" | "cancel", _, None) => queued,
-        ("snapshot", _, None | Some("--remove")) => queued,
-        // A client names its own host, and the scheduler asks that worker.
-        ("grant", _, host) => queued && host.is_none_or(|h| validate_name(h).is_ok()),
-        (
-            "mode",
-            None
-            | Some("background" | "quiet" | "idle-only" | "disabled" | "unlimited" | "default"),
-            None,
-        ) => true,
-        ("nodes" | "status" | "pause" | "resume" | "load", None, None)
-        | ("nodes", Some("--json"), None)
-        | ("pause", Some("--gpu"), None)
-        | ("wake", Some(_), None) => true,
-        ("status" | "pause" | "resume", Some(_), None) => queued && worker.is_none(),
-        ("drain", _, None) => !queued,
-        _ => false,
-    };
-    if args.len() > 3 || !valid {
-        return Err(usage(topic).into());
-    }
-    if let Some(name) = name {
-        validate_name(name)?;
-        if action == "drain" && name.starts_with('-') {
-            return Err(usage(topic).into());
-        }
-    }
-
-    // SSH invokes a shell. Forward only the fixed verbs and validated names.
-    if let Some(host) = remote {
-        return Err(on_scheduler(&host, action)
-            .args(&args[1..])
-            .args(worker.iter().flat_map(|w| ["--host", w]))
-            .exec()
-            .into());
-    }
-
-    if queue::scheduling() && crate::scheduler::route(action, name, &args, worker.as_deref())? {
-        return Ok(());
-    }
-    if queue::scheduling() && action == "status" {
-        return queue::status(name);
-    }
-    if action == "mode" {
-        return crate::pressure::command(name);
-    }
-    if action == "clean" {
-        return match (name, extra) {
-            (Some(id), None) => {
-                remove(id)?;
-                println!("{id}");
-                Ok(())
-            }
-            _ => crate::jobs::clean(extra.ok_or_else(|| usage(topic))?),
-        };
-    }
-    if let ("wake", Some(target)) = (action, name) {
-        return crate::wake::send(target);
-    }
-
-    if let Some(id) = name.filter(|id| queue::is_id(id)) {
-        return match action {
-            "ready" if queue::root().join(id).join("result").is_file() => Ok(()),
-            "ready" => Err("result not collected yet".into()),
-            "status" => queue::status(Some(id)),
-            "logs" => queue::logs(id),
-            "cancel" => queue::cancel(id),
-            _ => crate::jobs::action(action, id, extra),
-        };
-    }
-    match (action, name) {
-        ("pause", mode) => queue::pause(Some(mode.unwrap_or(""))),
-        ("resume", None) => queue::pause(None),
-        ("drain", None) => queue::drain_worker(),
-        ("load", None) => select::report(),
-        ("status", None) if queue::available() => queue::status(None),
-        ("status", None) => {
-            println!("No queue on this host");
-            Ok(())
-        }
-        _ => Err(usage(topic).into()),
+    let command = Checked::read(args, client || queue::scheduling())?;
+    match remote {
+        Some(host) => Err(command.forward(&host).into()),
+        None => command.run(),
     }
 }
 
@@ -235,6 +110,143 @@ fn scheduler() -> Result<OsString, Box<dyn Error>> {
         return Err("invalid scheduler alias".into());
     }
     Ok(name.into())
+}
+
+/// A command for the scheduler or a worker that takes only what `read` lets
+/// through: fixed words, checked names and numbers. So SSH may pass it on.
+#[derive(Debug)]
+struct Checked {
+    /// Its verb, then its arguments.
+    words: Vec<String>,
+    /// The one worker that a control of whole workers is for.
+    worker: Option<String>,
+}
+
+impl Checked {
+    /// Check the verb and arguments in ARGS. HOSTS says whether they can name
+    /// a worker with --host.
+    fn read(mut args: Vec<OsString>, hosts: bool) -> Result<Self, Box<dyn Error>> {
+        // Usage errors name the command as the user typed it.
+        let topic = args[0].to_string_lossy().into_owned();
+        let usage = || usage(&topic);
+        if topic == "logs" && args.get(1).is_some_and(|a| a == "-f") {
+            args.remove(1);
+            args[0] = "follow".into();
+        }
+        if topic == "inspect" && args.get(1).is_some_and(|a| a == "--json") && args.len() == 3 {
+            args.swap(1, 2);
+        }
+        // Worker-wide controls can name one worker instead of the whole fleet.
+        let mut worker = None;
+        if matches!(&*topic, "pause" | "resume" | "mode")
+            && let Some(i) = args.iter().position(|arg| arg == "--host")
+        {
+            let host = args.get(i + 1).and_then(|s| s.to_str()).ok_or_else(usage)?;
+            validate_name(host)?;
+            if host.starts_with('-') || !hosts {
+                return Err(usage().into());
+            }
+            worker = Some(host.to_owned());
+            args.drain(i..i + 2);
+        }
+        let words = args.into_iter().map(OsString::into_string);
+        let words: Vec<String> = words.collect::<Result<_, _>>().map_err(|_| usage())?;
+        let command = Self { words, worker };
+        let valid = match command.words()[..] {
+            [
+                "clean" | "ready" | "follow" | "checkpoint" | "retry" | "logs" | "cancel"
+                | "inspect" | "restore" | "snapshot" | "grant",
+                id,
+            ]
+            | ["priority", id, "high" | "normal" | "low"]
+            | ["inspect", id, "--json"]
+            | ["snapshot", id, "--remove"] => queue::is_id(id),
+            ["restore", id, number] => queue::is_id(id) && number.parse::<u64>().is_ok(),
+            // A client names its own host, and the scheduler asks that worker.
+            ["grant", id, host] => queue::is_id(id) && validate_name(host).is_ok(),
+            ["clean", "--older-than", age] => {
+                crate::jobs::seconds(age).is_ok() && age.bytes().all(|b| b.is_ascii_alphanumeric())
+            }
+            ["nodes" | "status" | "pause" | "resume" | "mode" | "drain" | "load"]
+            | ["nodes", "--json"]
+            | ["pause", "--gpu"]
+            | [
+                "mode",
+                "background" | "quiet" | "idle-only" | "disabled" | "unlimited" | "default",
+            ] => true,
+            ["status" | "pause" | "resume", id] => queue::is_id(id) && command.worker.is_none(),
+            ["wake", target] => {
+                validate_name(target)?;
+                true
+            }
+            ["drain", worker] => {
+                validate_name(worker)?;
+                !worker.starts_with('-') && !queue::is_id(worker)
+            }
+            _ => false,
+        };
+        if valid {
+            Ok(command)
+        } else {
+            Err(usage().into())
+        }
+    }
+
+    fn words(&self) -> Vec<&str> {
+        self.words.iter().map(String::as_str).collect()
+    }
+
+    /// Have the scheduler HOST run it in place of this process. Returns only
+    /// if that fails.
+    fn forward(&self, host: &OsStr) -> std::io::Error {
+        on_scheduler(host, &self.words[0])
+            .args(&self.words[1..])
+            .args(self.worker.iter().flat_map(|w| ["--host", w]))
+            .exec()
+    }
+
+    /// Run it on this host's scheduler or worker.
+    fn run(&self) -> Result<(), Box<dyn Error>> {
+        let words = self.words();
+        if queue::scheduling() {
+            if crate::scheduler::route(&words, self.worker.as_deref())? {
+                return Ok(());
+            }
+            if let ["status", ref name @ ..] = words[..] {
+                return queue::status(name.first().copied());
+            }
+        }
+        match words[..] {
+            ["mode", ref choice @ ..] => crate::pressure::command(choice.first().copied()),
+            ["clean", "--older-than", age] => crate::jobs::clean(age),
+            ["clean", id] => {
+                remove(id)?;
+                println!("{id}");
+                Ok(())
+            }
+            ["wake", target] => crate::wake::send(target),
+            ["ready", id] if queue::root().join(id).join("result").is_file() => Ok(()),
+            ["ready", _] => Err("result not collected yet".into()),
+            ["logs", id] => queue::logs(id),
+            ["cancel", id] => queue::cancel(id),
+            ["pause"] => queue::pause(Some("")),
+            ["pause", "--gpu"] => queue::pause(Some("--gpu")),
+            ["resume"] => queue::pause(None),
+            ["drain"] => queue::drain_worker(),
+            ["load"] => select::report(),
+            ["status", id] => queue::status(Some(id)),
+            ["status"] if queue::available() => queue::status(None),
+            ["status"] => {
+                println!("No queue on this host");
+                Ok(())
+            }
+            [action, id, ref extra @ ..] if queue::is_id(id) => {
+                crate::jobs::action(action, id, extra.first().copied())
+            }
+            // Only a scheduler knows the workers.
+            _ => Err(usage(words[0]).into()),
+        }
+    }
 }
 
 fn fetch(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error>> {
@@ -414,4 +426,72 @@ fn wait(args: &[OsString], remote: Option<OsString>) -> Result<(), Box<dyn Error
             .into());
     }
     std::process::exit(crate::jobs::wait(&ids, any, json)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "q-01797914845536547937";
+
+    fn read(line: &str, hosts: bool) -> Result<Checked, String> {
+        let args = line.split(' ').map(OsString::from).collect();
+        Checked::read(args, hosts).map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn only_checked_arguments_reach_a_shell() {
+        let passes = |line: &str| {
+            let line = line.replace("ID", ID);
+            let Checked { mut words, worker } = read(&line, true).unwrap();
+            words.extend(worker.map(|worker| format!("on {worker}")));
+            words.join(" ").replace(ID, "ID")
+        };
+        for line in [
+            "status",
+            "status ID",
+            "nodes --json",
+            "pause --gpu",
+            "drain desk",
+            "clean --older-than 7d",
+            "restore ID 3",
+            "priority ID high",
+            "grant ID laptop",
+        ] {
+            assert_eq!(passes(line), line);
+        }
+        assert_eq!(passes("logs -f ID"), "follow ID");
+        assert_eq!(passes("inspect --json ID"), "inspect ID --json");
+        assert_eq!(passes("mode --host desk quiet"), "mode quiet on desk");
+        for line in [
+            "status ID;reboot",
+            "status --all",
+            "pause ID --host desk",
+            "pause --host desk --host lamp",
+            "drain ID",
+            "drain -v",
+            "wake",
+            "clean --older-than +7",
+            "restore ID last",
+            "grant ID $HOME",
+            "priority ID high now",
+            "submit true",
+        ] {
+            let refused = read(&line.replace("ID", ID), true).unwrap_err();
+            let verb = line.split(' ').next().unwrap();
+            assert!(refused.contains(&format!("compute {verb}")), "{refused}");
+        }
+        for line in ["wake a;b", "drain a;b", "mode --host a;b"] {
+            assert!(read(line, true).unwrap_err().contains("use letters"));
+        }
+        // A worker knows no others.
+        assert!(read("pause --host desk", false).is_err());
+    }
+
+    #[test]
+    fn errors_name_the_command_as_it_was_typed() {
+        let refused = |line: &str| read(line, true).unwrap_err();
+        assert!(refused("logs -f").starts_with("usage: compute logs [-f] ID"));
+        assert_eq!(refused("follow"), "invalid arguments for compute follow");
+    }
 }

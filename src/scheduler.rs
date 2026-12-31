@@ -1086,13 +1086,9 @@ pub const SSH_CONFIG: &str = "/etc/compute/ssh_config";
 
 // Only fixed verbs and previously validated arguments cross the SSH shell.
 // Wait and retry use the collected copy, so wait also guarantees fetch is ready.
-pub fn route(
-    action: &str,
-    name: Option<&str>,
-    args: &[std::ffi::OsString],
-    worker: Option<&str>,
-) -> Result<bool> {
+pub fn route(args: &[&str], worker: Option<&str>) -> Result<bool> {
     use std::os::unix::process::CommandExt;
+    let (action, name) = (args[0], args.get(1).copied());
     let inventory = workers()?;
     let configured = |host: &str| {
         if !inventory.iter().any(|h| h == host) {
