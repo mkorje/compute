@@ -493,17 +493,46 @@ fn unsuspend(pids: &[u32], helper: Helper) -> Result<()> {
     }
 }
 
-/// The processes of the job.
-fn members(helper: Helper) -> Result<Vec<u32>> {
+/// The processes that the job still has. There are none once its main process
+/// has exited, since that ends the job.
+fn living(helper: Helper) -> Result<Vec<u32>> {
     match helper {
-        Helper::Drain { pid, .. } => Ok(supervise::tree(pid)?),
+        Helper::Drain { pid, .. } => {
+            // One whose parent has exited comes to the drain.
+            let mut living = supervise::tree(std::process::id())?;
+            living.retain(|&process| process != std::process::id());
+            Ok(if living.contains(&pid) {
+                living
+            } else {
+                Vec::new()
+            })
+        }
         Helper::Warden => job_tree(),
     }
 }
 
+/// Drop those of PIDS that have exited, and say whether there were any.
+fn forget_exited(pids: &mut Vec<u32>, helper: Helper) -> bool {
+    // If this fails, the driver still says whether they are there.
+    let Ok(living) = living(helper) else {
+        return false;
+    };
+    let exited: Vec<u32> = pids.extract_if(.., |pid| !living.contains(pid)).collect();
+    // Without any, the job is about to end.
+    if !exited.is_empty() && !living.is_empty() {
+        let message =
+            format!("processes exited while their GPU state was in host memory: {exited:?}");
+        match helper {
+            Helper::Drain { state, .. } => queue::note(state, &message),
+            Helper::Warden => eprintln!("compute: {message}"),
+        }
+    }
+    !exited.is_empty()
+}
+
 /// The VRAM that the job still holds. State that is parked holds none.
 fn on_device(helper: Helper) -> u64 {
-    let pids = members(helper).unwrap_or_default();
+    let pids = living(helper).unwrap_or_default();
     let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
     crate::resources::gpu_footprint(&pids.join(" ")).unwrap_or(0)
 }
@@ -511,7 +540,7 @@ fn on_device(helper: Helper) -> u64 {
 /// Park CUDA contexts while their CPU threads can still respond to the driver.
 /// Returns the processes that have to return to the device later.
 pub fn release_gpu(helper: Helper, log: impl Fn(&str)) -> Vec<u32> {
-    let tree = match members(helper) {
+    let tree = match living(helper) {
         Ok(tree) => tree,
         Err(err) => {
             log(&format!("GPU release failed: {err}"));
@@ -552,16 +581,31 @@ fn vram_short(footprint: u64) -> Option<String> {
     }
 }
 
-/// Try to restore the parked GPU state of PIDS. Returns why it stays in host
-/// memory for now if the driver has no room for all of it on the device, and
-/// an error if it can never return. The job's threads must run meanwhile.
-fn unpark(pids: &[u32], helper: Helper) -> Result<Option<String>> {
-    let Err(err) = unsuspend(pids, helper) else {
-        return Ok(None);
+/// Try to restore the parked GPU state of PIDS, except of those that have
+/// exited, which it drops. Returns why it stays in host memory for now if the
+/// driver has no room for all of it on the device, and an error if it can
+/// never return. The job's threads must run meanwhile.
+fn unpark(pids: &mut Vec<u32>, helper: Helper) -> Result<Option<String>> {
+    // The kernel frees the memory of a killed process, which can hold all of
+    // its GPU state, before the process is gone.
+    const EXIT: Duration = Duration::from_secs(10);
+    forget_exited(pids, helper);
+    let err = loop {
+        let Err(err) = unsuspend(pids, helper) else {
+            return Ok(None);
+        };
+        if err.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY") {
+            break err;
+        }
+        // The driver also refuses a process that exits just then.
+        let deadline = Instant::now() + EXIT;
+        while !forget_exited(pids, helper) {
+            if Instant::now() >= deadline {
+                return Err(format!("cannot resume GPU state: {err}").into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     };
-    if !err.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY") {
-        return Err(format!("cannot resume GPU state: {err}").into());
-    }
     // Some processes can have their state back. Park all of them again, or
     // they would hold VRAM through a pause, and CRIU could not dump the job.
     if let Err(Unsuspended { why, .. }) = suspend(pids, helper) {
@@ -572,7 +616,8 @@ fn unpark(pids: &[u32], helper: Helper) -> Result<Option<String>> {
 
 /// Return the parked GPU state of PIDS to the device once there is VRAM for
 /// what the job lacks of its FOOTPRINT in bytes, retrying a driver that runs
-/// out of memory with backoff.
+/// out of memory with backoff. Those that have exited get nothing back, and
+/// the rest of the job goes on.
 /// Without PIDS, the state never left the device and needs no more room
 /// there. RUN continues or stops the job's CPU threads, which stay stopped
 /// while the job waits. HOLD names a reason to keep waiting, such as a new
@@ -588,6 +633,7 @@ pub fn return_gpu(
     report: impl Fn(Option<&str>),
 ) -> Result<bool> {
     const FIRST: Duration = Duration::from_secs(2);
+    let mut pids = pids.to_vec();
     let mut delay = FIRST;
     let mut held = None;
     loop {
@@ -595,6 +641,7 @@ pub fn return_gpu(
             report(None);
             return Ok(false);
         }
+        forget_exited(&mut pids, helper);
         let hold_now = hold();
         if hold_now != held {
             delay = FIRST;
@@ -621,7 +668,7 @@ pub fn return_gpu(
             }
             None => {
                 run(true);
-                let refused = unpark(pids, helper);
+                let refused = unpark(&mut pids, helper);
                 let Ok(Some(why)) = refused else {
                     report(None);
                     return refused.map(|_| true);
@@ -632,8 +679,16 @@ pub fn return_gpu(
         };
         report(Some(&why));
         let until = Instant::now() + delay;
+        let mut look = Instant::now() + Duration::from_secs(1);
         while Instant::now() < until && !interrupted() && hold() == held {
             std::thread::sleep(Duration::from_millis(200));
+            // The job can need less by then, or be over.
+            if held.is_none() && Instant::now() >= look {
+                look = Instant::now() + Duration::from_secs(1);
+                if forget_exited(&mut pids, helper) {
+                    break;
+                }
+            }
         }
         delay = (delay * 2).min(Duration::from_secs(30));
     }

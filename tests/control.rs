@@ -265,8 +265,12 @@ if [ "$1" = suspend ]; then echo "$2"; fi
         read(&dir.join("log")).contains("suspended in memory")
     });
     assert!(!dir.join("compute").exists());
-    fs::write(dir.join("work/done"), "").unwrap();
     queue.run(&["resume"]);
+    // The job could otherwise end before its state returns.
+    wait_for("the end of the pause", || {
+        read(&dir.join("log")).contains("resumed")
+    });
+    fs::write(dir.join("work/done"), "").unwrap();
     exits(drain);
     let calls = read(&queue.0.join("calls"));
     assert!(calls.starts_with(&format!("suspend {}", pid.trim())));
@@ -411,6 +415,214 @@ fn a_job_whose_state_stayed_on_the_gpu_resumes_without_more_vram() {
     queue.run(&["resume"]);
     exits(drain);
     assert_eq!(read(&dir.join("result")), "completed");
+}
+
+/// A plain job whose GPU state is in host memory.
+struct ParkedJob {
+    queue: Queue,
+    dir: PathBuf,
+    drain: Child,
+}
+
+impl ParkedJob {
+    /// SCRIPT writes the processes that use CUDA to a file of that name. The
+    /// device has no VRAM free, and the job needs some if a process does.
+    fn new(name: &str, script: &str, vram: &str) -> Self {
+        Self::with(name, script, vram, Path::new(""))
+    }
+
+    /// The same for a SCRIPT that runs PROGRAM.
+    fn with(name: &str, script: &str, vram: &str, program: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let queue = Queue::new(name);
+        for (name, text) in [
+            (
+                "cuda",
+                r#"#!/bin/sh
+action=$1
+shift
+if [ "$action" = suspend ]; then
+    for pid; do grep -x "$pid" "$XDG_STATE_HOME/work/cuda"; done
+    exit 0
+fi
+echo "$@" >> "$COMPUTE_QUEUE_DIR/returns"
+for pid; do
+    if [ -e "$COMPUTE_QUEUE_DIR/refuse" ] ||
+        ! grep -Eq '^(State:[[:space:]][^Z]|Threads:[[:space:]][^1])' "/proc/$pid/status"
+    then echo "cannot restore $pid" >&2; exit 1; fi
+done
+"#,
+            ),
+            ("nvidia-smi", "#!/bin/sh\necho 'GPU-test, 0, 8192'\n"),
+        ] {
+            let path = queue.0.join(name);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let script = format!("{script}\ntouch started; while ! test -f finish; do sleep 0.1; done");
+        let (_, dir) = queue.submit(&["--no-checkpoint", "--", "sh", "-c", &script]);
+        let path = std::env::var("PATH").unwrap();
+        let drain = queue
+            .compute(&["queue-drain"])
+            .env("COMPUTE_CUDA_HELPER", queue.0.join("cuda"))
+            .env("COMPUTE_CAPACITY", "gpu=1\nvramReserve=0")
+            .env("COMPUTE_READABLE", program)
+            .env("PATH", format!("{}:{path}", queue.0.display()))
+            .spawn()
+            .unwrap();
+        wait_for("the job", || started(&dir));
+        fs::write(dir.join("vram_bytes"), vram).unwrap();
+        queue.run(&["pause", "--gpu"]);
+        wait_for("GPU pause", || {
+            read(&dir.join("log")).contains("suspended in memory")
+        });
+        Self { queue, dir, drain }
+    }
+
+    /// The process that the script wrote to FILE.
+    fn pid(&self, file: &str) -> String {
+        read(&self.dir.join("work").join(file)).trim().to_owned()
+    }
+
+    /// Kill the process that the script wrote to FILE.
+    fn kill(&self, file: &str) {
+        let pid = self.pid(file);
+        let killed = Command::new("sh")
+            .args(["-c", "kill -9 \"$1\"", "kill", &pid])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        let stat = PathBuf::from(format!("/proc/{pid}/stat"));
+        wait_for("the process to exit", || {
+            let stat = read(&stat);
+            stat.is_empty() || stat.contains(") Z ")
+        });
+    }
+
+    /// End the pause and the job. Returns its result and the processes whose
+    /// state returned, for each attempt.
+    fn resume(self) -> (String, String) {
+        self.queue.run(&["resume"]);
+        // The job could otherwise end before anyone looks at its processes.
+        wait_for("the end of the pause", || {
+            read(&self.dir.join("log")).contains("resumed") || self.dir.join("result").exists()
+        });
+        finish(&self.dir);
+        exits(self.drain);
+        assert!(!self.dir.join("gpu_wait").exists());
+        (
+            read(&self.dir.join("result")),
+            read(&self.queue.0.join("returns")),
+        )
+    }
+}
+
+#[test]
+fn a_job_goes_on_without_a_process_that_exits_while_it_is_parked() {
+    let script = "sleep 60 & echo $! > child; echo $$ > main; cat main child > cuda";
+    let job = ParkedJob::new("exit-one", script, "0");
+    let main = job.pid("main");
+    job.kill("child");
+    assert_eq!(job.resume(), ("completed".into(), format!("{main}\n")));
+}
+
+#[test]
+fn a_job_whose_parked_processes_have_all_exited_waits_for_no_vram() {
+    let script = "sleep 60 & echo $! > cuda";
+    let job = ParkedJob::new("exit-all", script, "1000000");
+    job.kill("cuda");
+    assert_eq!(job.resume(), ("completed".into(), String::new()));
+}
+
+#[test]
+fn a_job_whose_main_process_exits_while_it_is_parked_ends_with_its_status() {
+    let script = "sleep 60 & echo $! > cuda; echo $$ > main";
+    let job = ParkedJob::new("exit-main", script, "1000000");
+    let child = job.pid("cuda");
+    job.kill("main");
+    let (result, returns) = job.resume();
+    assert!(result.starts_with("failed (signal: 9"), "{result}");
+    assert_eq!(returns, "");
+    let _ = Command::new("kill").arg(child).status();
+}
+
+#[test]
+fn a_parked_process_whose_parent_exits_gets_its_state_back() {
+    let script = "sh -c 'sleep 60 & echo $! > cuda; echo $$ > parent; wait' &
+        while ! test -s parent; do sleep 0.05; done";
+    let job = ParkedJob::new("exit-parent", script, "0");
+    let orphan = job.pid("cuda");
+    job.kill("parent");
+    assert_eq!(job.resume(), ("completed".into(), format!("{orphan}\n")));
+    let _ = Command::new("kill").arg(orphan).status();
+}
+
+#[test]
+fn a_process_whose_parent_has_exited_parks_with_the_job() {
+    let script = "sh -c 'sleep 60 & echo $! > cuda'";
+    let job = ParkedJob::new("orphan", script, "0");
+    let orphan = job.pid("cuda");
+    assert!(read(&job.dir.join("log")).contains("released GPU state"));
+    assert_eq!(job.resume(), ("completed".into(), format!("{orphan}\n")));
+    let _ = Command::new("kill").arg(orphan).status();
+}
+
+#[test]
+fn a_parked_process_whose_main_thread_has_ended_gets_its_state_back() {
+    let source = std::env::temp_dir().join(format!("compute-thread-{}.c", std::process::id()));
+    let program = source.with_extension("out");
+    let text = r##"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void *go_on(void *unused) {
+    char stat[256] = "";
+    while (!strstr(stat, ") Z")) {
+        FILE *file = fopen("/proc/self/stat", "r");
+        if (!fgets(stat, sizeof stat, file)) abort();
+        fclose(file);
+    }
+    fclose(fopen("started", "w"));
+    while (access("finish", F_OK)) usleep(100000);
+    exit(0);
+}
+
+int main(void) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, go_on, NULL)) return 1;
+    pthread_exit(NULL);
+}
+"##;
+    fs::write(&source, text).unwrap();
+    let built = Command::new("cc")
+        .arg(&source)
+        .args(["-pthread", "-o"])
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let script = format!("echo $$ > cuda; exec {}", program.display());
+    let job = ParkedJob::with("thread", &script, "0", &program);
+    let main = job.pid("cuda");
+    assert_eq!(job.resume(), ("completed".into(), format!("{main}\n")));
+    fs::remove_file(source).unwrap();
+    fs::remove_file(program).unwrap();
+}
+
+#[test]
+fn a_job_ends_if_the_driver_refuses_a_process_that_is_still_there() {
+    let job = ParkedJob::new("refused", "echo $$ > cuda", "0");
+    let main = job.pid("cuda");
+    fs::write(job.queue.0.join("refuse"), "").unwrap();
+    let (result, returns) = job.resume();
+    assert!(
+        result.contains(&format!("cannot resume GPU state: cannot restore {main}")),
+        "{result}"
+    );
+    assert_eq!(returns, format!("{main}\n"));
 }
 
 #[test]

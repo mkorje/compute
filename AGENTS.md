@@ -502,6 +502,12 @@ All client jobs go through one scheduler.
 - If the driver refuses one of a job's processes, some of the others can
   stay parked. Keep them in the list of what returns later, and park the
   rest before a dump, since CRIU cannot save state on the device.
+- A process can exit while its state is parked. Drop it from the list and let
+  the rest of the job go on. The driver refuses a process that is exiting
+  before /proc shows that it is gone, so check for some seconds whether it goes
+  before an error ends the job. A plain job's processes come to the drain when
+  their parent exits, so look for them below the drain and not below the job.
+  Those of a CRIU job come to its warden, which loses sight of them.
 - The supervisor takes a `stop` file away just before it answers that the
   stop failed. The answer goes to everyone who had asked by then, and a file
   that comes later is a new request, which it must not ignore.

@@ -369,6 +369,10 @@ worker stops the job again and retries with backoff, up to every 30
 seconds. A running job waits in the same way if another program takes its
 VRAM during a dump.
 
+If one of the job's processes exits while its state is parked, the rest of
+the job goes on, as it would without a pause. If its main process has exited,
+the job ends once the pause does.
+
 ## Disk space
 
 `--disk` requests space beyond the job's inputs and checkpoints. With

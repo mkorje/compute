@@ -45,6 +45,12 @@ struct Host {
     /// The driver cannot suspend the last process that is on the device, nor
     /// return any other.
     stuck: bool,
+    /// The child exits once the driver is to return its state, but is still
+    /// there the next few times that someone looks.
+    exits: bool,
+    lingers: usize,
+    /// It has exited.
+    exited: bool,
     /// How often GPU state of the job left the device.
     suspended: usize,
     /// For each dump that worked, whether the job ran on.
@@ -67,7 +73,11 @@ impl Host {
             // SIGKILL, as a raw status.
             ["wait"] if self.killed => vec!["exited", "9"],
             ["wait"] => vec!["running"],
-            ["tree"] => vec!["pids", PID, CHILD],
+            ["tree"] if self.exited && self.lingers == 0 => vec!["pids", PID],
+            ["tree"] => {
+                self.lingers -= usize::from(self.exited);
+                vec!["pids", PID, CHILD]
+            }
             ["signal", signal] => {
                 match *signal {
                     "stop" => self.stopped = true,
@@ -77,8 +87,15 @@ impl Host {
                 vec!["signalled"]
             }
             // The driver needs the job's threads to answer.
-            ["cuda", action, _, PID, ..] => {
+            ["cuda", action, _, PID, others @ ..] => {
                 assert!(!self.stopped);
+                self.exited |= self.exits;
+                if self.exited && others.contains(&CHILD) {
+                    self.parked.clear();
+                    return ["ran", failed, "", "no process 4243"]
+                        .map(|s| s.as_bytes().to_vec())
+                        .to_vec();
+                }
                 match (*action, self.taken) {
                     ("suspend", _) if self.stuck => {
                         if self.parked.is_empty() {
@@ -596,6 +613,35 @@ fn a_process_that_a_failed_pause_leaves_parked_returns() {
     job.free_vram(50);
     job.host().stuck = false;
     job.pause(None);
+    job.wait_until_back();
+}
+
+#[test]
+fn a_job_goes_on_without_a_process_that_exits_as_its_state_returns() {
+    let job = Job::start("parking-exit");
+    job.park();
+    {
+        let mut host = job.host();
+        (host.exits, host.lingers) = (true, 3);
+    }
+    job.pause(None);
+    job.wait_until_back();
+    assert!(job.host().exited);
+}
+
+#[test]
+fn a_dump_goes_on_without_a_process_that_exits_during_it() {
+    let job = Job::start("parking-dump-exit");
+    fs::write(job.dir.join("checkpoint"), "").unwrap();
+    job.host().dumps_hang = true;
+    job.wait("the dump", || job.host().begun == 1);
+    {
+        let mut host = job.host();
+        (host.exits, host.dumps_hang) = (true, false);
+    }
+    job.wait("the job's image", || {
+        job.log().contains("manual checkpoint complete")
+    });
     job.wait_until_back();
 }
 
