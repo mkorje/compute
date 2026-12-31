@@ -70,6 +70,8 @@ pub const PROGRESS: &str = "report";
 /// The VRAM a GPU job last occupied, in bytes. Parking and dumps move this
 /// much into host memory.
 pub const VRAM_BYTES: &str = "vram_bytes";
+/// What each of its processes held of that, in lines of a PID and bytes.
+pub const VRAM_BY_PID: &str = "vram_by_pid";
 /// Why a parked GPU job's state stays on the device.
 pub const GPU_HELD: &str = "gpu_held";
 /// Why a GPU job's parked state waits in host memory to return.
@@ -113,6 +115,22 @@ pub fn parking(dir: &Path, r: &crate::resources::Request) -> u64 {
         .parse()
         .unwrap_or(0);
     r.vram.max(seen)
+}
+
+/// How much of VRAM_BYTES belonged to processes of the job in DIR that have
+/// exited, given those still LIVING if known.
+pub fn exited_vram(dir: &Path, living: Option<&[u32]>) -> u64 {
+    let Some(living) = living else {
+        return 0;
+    };
+    crate::jobs::read(dir, VRAM_BY_PID)
+        .lines()
+        .filter_map(|line| {
+            let (pid, bytes) = line.split_once(' ')?;
+            let bytes = bytes.parse::<u64>().ok()?;
+            (!living.contains(&pid.parse().ok()?)).then_some(bytes)
+        })
+        .sum()
 }
 
 // Shared by x86, Arm, RISC-V and PowerPC.
@@ -2919,14 +2937,14 @@ fn pause_running(
     let _ = fs::remove_file(dir.join(EVICT));
     // Parked state waits in host memory, with the job stopped, until the
     // device has room for it.
-    let footprint = crate::jobs::read(dir, VRAM_BYTES)
+    let footprint: u64 = crate::jobs::read(dir, VRAM_BYTES)
         .trim()
         .parse()
         .unwrap_or(0);
     let restored = crate::criu::return_gpu(
         &suspended.unwrap_or_default(),
         crate::criu::Helper::Drain { pid, state: dir },
-        footprint,
+        |living| footprint.saturating_sub(exited_vram(dir, living)),
         |run| {
             let _ = halt(group, !run);
         },

@@ -521,13 +521,21 @@ impl<'a> Usage<'a> {
             return seen;
         };
         let ours = fs::read_to_string(g.path.join("cgroup.procs")).unwrap_or_default();
-        let found = crate::resources::gpu_footprint(&ours);
-        let Some(bytes) = found.and_then(|found| {
-            let parked = self.dir.join(queue::GPU_PARKED).exists();
-            remembered(seen, found, parked)
-        }) else {
+        let Some(found) = crate::resources::gpu_processes(&ours) else {
             return seen;
         };
+        let parked = self.dir.join(queue::GPU_PARKED).exists();
+        let total = found.iter().map(|(_, bytes)| bytes).sum();
+        let Some(bytes) = remembered(seen, total, parked) else {
+            return seen;
+        };
+        let by_pid: String = found
+            .iter()
+            .map(|(pid, bytes)| format!("{pid} {bytes}\n"))
+            .collect();
+        if by_pid != read(self.dir, queue::VRAM_BY_PID) {
+            let _ = publish(self.dir, queue::VRAM_BY_PID, by_pid.as_bytes());
+        }
         if bytes != seen {
             put(self.dir, queue::VRAM_BYTES, bytes);
             put(self.dir, PEAK_VRAM, bytes.max(number(self.dir, PEAK_VRAM)));

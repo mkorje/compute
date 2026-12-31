@@ -615,9 +615,10 @@ fn unpark(pids: &mut Vec<u32>, helper: Helper) -> Result<Option<String>> {
 }
 
 /// Return the parked GPU state of PIDS to the device once there is VRAM for
-/// what the job lacks of its FOOTPRINT in bytes, retrying a driver that runs
-/// out of memory with backoff. Those that have exited get nothing back, and
-/// the rest of the job goes on.
+/// what the job lacks, retrying a driver that runs out of memory with backoff.
+/// FOOTPRINT tells how many bytes the job needs there with only the given
+/// processes left, or with all of them if that is unknown. Those that have
+/// exited get nothing back, and the rest of the job goes on.
 /// Without PIDS, the state never left the device and needs no more room
 /// there. RUN continues or stops the job's CPU threads, which stay stopped
 /// while the job waits. HOLD names a reason to keep waiting, such as a new
@@ -626,7 +627,7 @@ fn unpark(pids: &mut Vec<u32>, helper: Helper) -> Result<Option<String>> {
 pub fn return_gpu(
     pids: &[u32],
     helper: Helper,
-    footprint: u64,
+    footprint: impl Fn(Option<&[u32]>) -> u64,
     run: impl Fn(bool),
     hold: impl Fn() -> Option<String>,
     interrupted: impl Fn() -> bool,
@@ -649,7 +650,8 @@ pub fn return_gpu(
         }
         let short = || {
             // The driver can fail to park a part again that it has restored.
-            let lacks = || footprint.saturating_sub(on_device(helper));
+            let lacks =
+                || footprint(living(helper).ok().as_deref()).saturating_sub(on_device(helper));
             (!pids.is_empty()).then(|| vram_short(lacks())).flatten()
         };
         let why = match held.clone().or_else(short) {
@@ -1245,7 +1247,10 @@ fn supervise_job(dir: &Path, restored: Vec<u32>) -> Result<ExitStatus> {
                 match return_gpu(
                     &parked,
                     Helper::Warden,
-                    footprint(),
+                    |living| {
+                        let exited = job.as_ref().map(|job| queue::exited_vram(job, living));
+                        footprint().saturating_sub(exited.unwrap_or(0))
+                    },
                     run_or_stop,
                     hold,
                     stop_requested,

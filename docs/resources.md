@@ -370,8 +370,9 @@ seconds. A running job waits in the same way if another program takes its
 VRAM during a dump.
 
 If one of the job's processes exits while its state is parked, the rest of
-the job goes on, as it would without a pause. If its main process has exited,
-the job ends once the pause does.
+the job goes on, as it would without a pause. The job then no longer waits for
+the VRAM of that process, and for none if no other has parked state.
+If its main process has exited, the job ends once the pause does.
 
 ## Disk space
 

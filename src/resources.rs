@@ -695,6 +695,11 @@ pub fn unreserved(available: u64, requested: u64, held: u64) -> u64 {
 /// The VRAM that the processes OURS occupy, separated by white space, if the
 /// driver answers.
 pub fn gpu_footprint(ours: &str) -> Option<u64> {
+    Some(gpu_processes(ours)?.iter().map(|(_, bytes)| bytes).sum())
+}
+
+/// The same for each of them that occupies some.
+pub fn gpu_processes(ours: &str) -> Option<Vec<(u32, u64)>> {
     let mut cmd = Command::new("nvidia-smi");
     let output = cmd
         .args([
@@ -708,19 +713,18 @@ pub fn gpu_footprint(ours: &str) -> Option<u64> {
     output
         .status
         .success()
-        .then(|| footprint(&String::from_utf8_lossy(&output.stdout), ours))
+        .then(|| occupied(&String::from_utf8_lossy(&output.stdout), ours))
 }
 
-fn footprint(apps: &str, ours: &str) -> u64 {
+fn occupied(apps: &str, ours: &str) -> Vec<(u32, u64)> {
     apps.lines()
         .filter_map(|line| {
             let (pid, mib) = line.split_once(',')?;
-            ours.split_whitespace()
-                .any(|p| p == pid.trim())
-                .then(|| mib.trim().parse::<u64>().ok())?
+            let pid = ours.split_whitespace().find(|&p| p == pid.trim())?;
+            let mib = mib.trim().parse::<u64>().ok()?;
+            Some((pid.parse().ok()?, mib.saturating_mul(MIB)))
         })
-        .sum::<u64>()
-        .saturating_mul(MIB)
+        .collect()
 }
 
 /// Whether host memory can take BYTES of GPU state now, after the RAM
@@ -787,9 +791,9 @@ mod tests {
     #[test]
     fn counts_only_our_processes_in_the_gpu_footprint() {
         let apps = "11, 4096\n22, 300\n33, [N/A]\nnonsense\n";
-        assert_eq!(footprint(apps, "11\n33\n"), 4096 * MIB);
-        assert_eq!(footprint(apps, "44\n"), 0);
-        assert_eq!(footprint("", "11\n"), 0);
+        assert_eq!(occupied(apps, "11\n33\n"), [(11, 4096 * MIB)]);
+        assert_eq!(occupied(apps, "44\n"), []);
+        assert_eq!(occupied("", "11\n"), []);
     }
     #[test]
     fn further_jobs_leave_other_work_and_a_reserve() {

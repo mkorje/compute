@@ -646,6 +646,21 @@ fn a_dump_goes_on_without_a_process_that_exits_during_it() {
 }
 
 #[test]
+fn a_job_waits_only_for_the_vram_of_processes_that_are_left() {
+    let job = Job::start("parking-left");
+    let by_pid = format!("{PID} {}\n{CHILD} {}\n", 60 << 20, 40 << 20);
+    fs::write(job.dir.join("vram_by_pid"), by_pid).unwrap();
+    job.park();
+    job.free_vram(70);
+    job.pause(None);
+    let reason = || fs::read_to_string(job.dir.join("gpu_wait")).unwrap_or_default();
+    job.wait("the reason to wait", || reason().starts_with("needs"));
+    assert!(job.is_parked() && job.host().stopped);
+    job.host().exited = true;
+    job.wait_until_back();
+}
+
+#[test]
 fn a_dump_after_a_failed_pause_parks_the_other_processes_first() {
     let job = Job::start("parking-partly");
     job.host().stuck = true;
