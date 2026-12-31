@@ -93,11 +93,15 @@ clients, including SSH keys and the directories to persist.
   shells, signing closures and garbage collection
 - [Security model](docs/security.md): who can do what, the job sandbox and
   the capabilities CRIU needs
-- [Development](docs/development.md): building, tests and virtual machine
-  checks
+- [Design decisions](docs/design.md): what has been settled, and why
+- [Development](docs/development.md): issues, pull requests, building, tests
+  and virtual machine checks
 
 `compute help` lists every command, and `compute help COMMAND` describes
-one. [TODO.md](TODO.md) is the roadmap.
+one. The roadmap is in the
+[issues](https://github.com/mkorje/compute/issues), and its
+[milestones](https://github.com/mkorje/compute/milestones) say what comes
+next.
 
 ## Status
 

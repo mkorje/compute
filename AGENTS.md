@@ -1,7 +1,10 @@
 # Working on compute
 
-Read README.md and docs/ for usage and TODO.md for the roadmap, then check
-`git status --short` and `git log -6 --oneline`.
+Read README.md and docs/ for usage and docs/design.md for what has been
+decided, then check `git status --short` and `git log -6 --oneline`. The
+roadmap is in
+[GitHub issues](https://github.com/mkorje/compute/issues), as
+[docs/development.md](docs/development.md#issues) describes.
 
 If AGENTS.local.md or TODO.local.md exists, read it too. Git ignores both.
 They hold what applies to one person's machines and habits, such as host
@@ -11,8 +14,12 @@ there and out of the repository, which should suit any fleet.
 - Open a new pull request for each change, with a clean history of small,
   focused commits, as
   [docs/development.md](docs/development.md#pull-requests) describes. When
-  behaviour changes, update docs/, src/help.rs, TODO.md and this file in
-  the same commit.
+  behaviour changes, update docs/, src/help.rs and this file in the same
+  commit.
+- Look for an issue before you start, and put `Closes #N` in the pull
+  request's description when it finishes one. Open an issue for what you
+  leave for later, with a type and an area label, rather than a note in the
+  repository. Record a lasting decision in docs/design.md.
 - Keep README.md a short introduction and put details in docs/. Keep
   CLAUDE.md a relative symlink to AGENTS.md. Keep reusable NixOS and Home
   Manager modules in this flake, and host configuration outside it.

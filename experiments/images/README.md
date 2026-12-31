@@ -1,10 +1,9 @@
 # Compressing checkpoint images
 
 On 2026-12-30 these scripts compared ways to make checkpoints smaller or
-faster (TODO.md, section 7 and phase 6 of section 8.1). They ran in a cloud
-container with 4 cores and images in the page cache, so only the ratios
-between the numbers carry over to a worker. All jobs were Python programs
-with about 300 MB of one kind of data.
+faster ([#188]). They ran in a cloud container with 4 cores and images in the
+page cache, so only the ratios between the numbers carry over to a worker.
+All jobs were Python programs with about 300 MB of one kind of data.
 
 `hold.py KIND SECONDS` is such a job. `compare.py IMAGE...` measures
 compressors on its image, which `DMTCP_GZIP=0` keeps uncompressed, and
@@ -70,3 +69,5 @@ not worth its price now:
 
 Look at this again if a CRIU job turns up that holds many gigabytes, changes
 few of them, and stands still for long.
+
+[#188]: https://github.com/mkorje/compute/issues/188

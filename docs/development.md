@@ -2,6 +2,43 @@
 
 Use `nix develop`, or review `.envrc` and run `direnv allow`.
 
+## Issues
+
+Everything to do is an
+[issue](https://github.com/mkorje/compute/issues). The closed ones include
+what was finished before the roadmap moved there on 2026-12-31, and lead to the
+pull request or commits that did it. Use GitHub's own structure where it has
+one, and labels for the rest:
+
+- **Type:** exactly one.
+  - Bug: something does not work as it should.
+  - Enhancement: a new feature or a better one.
+  - Optimization: less time, memory or disk for the same result.
+  - Documentation: new or corrected documentation.
+  - Cleanup: upkeep that leaves behaviour unchanged, such as refactoring or CI.
+  - Discussion: a question or decision to settle.
+  - Investigation: research or an experiment to learn what to build.
+  - Verification: a test or measurement to confirm that something works.
+  - Tracking issue: a parent, with the issues of one subject as its sub-issues.
+- **Priority and Effort:** on open issues, and a tracking issue has only a
+  priority.
+- **Needs:** what an open issue waits for, which is real hardware with someone
+  beside it, a decision, or a way to reproduce a bug.
+- **Relationships:** the issues that block this one, and others it relates to.
+- **[Milestone](https://github.com/mkorje/compute/milestones):** what comes
+  next. The descriptions say in which order.
+- **[Labels](https://github.com/mkorje/compute/labels):** at least one area,
+  such as `gpu` or `scheduling`, and where they fit:
+  - `breaking change`: whoever updates has to change their setup.
+  - `regression`: it used to work, and a later change broke it.
+  - `good first issue` and `help wanted`: for contributors.
+  - `dependencies`: on the pull requests of Dependabot and `update.yaml`.
+
+Put `Closes #N` in the description of a pull request that finishes an issue.
+GitHub then links the two and closes the issue at the merge. What the pull
+request leaves for later becomes an issue of its own. A decision that should
+last goes into [design.md](design.md) as well.
+
 ## Pull requests
 
 Open a new pull request for each change, from a branch off the current

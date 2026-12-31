@@ -1,10 +1,11 @@
 # Moving a job to another worker
 
-This records what `compute migrate ID WORKER` would take (TODO.md, section 7),
-as of 2026-12-30. It is not built. It can work for DMTCP jobs between workers
-with the same compute build and kernel, to a CPU that has all the features of
-the first. The code is worth writing once a move between two real machines with
-different CPUs has been tried, as [below](#before-building-it).
+This records what `compute migrate ID WORKER` would take, as of 2026-12-30
+([#198]). It is not built, and [#199] tracks the next steps. It can work for
+DMTCP jobs between workers with the same compute build and kernel, to a CPU
+that has all the features of the first. The code is worth writing once a move
+between two real machines with different CPUs has been tried, as
+[below](#before-building-it).
 
 ## What a move carries
 
@@ -101,3 +102,6 @@ and submit them as the `--input` of a new job on the other worker.
    `compute worker resume ID` there.
 2. Decide whether the scheduler may hold images of jobs' memory.
 3. Decide who starts a move: only the user, or also a worker that drains.
+
+[#198]: https://github.com/mkorje/compute/issues/198
+[#199]: https://github.com/mkorje/compute/issues/199
