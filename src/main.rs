@@ -56,8 +56,10 @@ use std::fs::{self, DirBuilder, File};
 use std::num::NonZeroU32;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+use snapshot::Snapshots;
 
 /// Internal commands that other compute processes run report only this.
 const INVALID: &str = "invalid arguments for an internal command";
@@ -285,11 +287,244 @@ fn queue_hold(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Er
 
 /// Whether the restore from CHECKPOINT must start over with the clocks that
 /// it holds. Without them, the job keeps those it has rather than fail.
-fn change_clocks(dir: &std::path::Path, checkpoint: &std::path::Path) -> bool {
+fn change_clocks(dir: &Path, checkpoint: &Path) -> bool {
     snapshot::change_clocks(dir, checkpoint).unwrap_or_else(|err| {
         eprintln!("compute: cannot continue the checkpoint's clocks: {err}");
         false
     })
+}
+
+/// One attempt to run a checkpointed job, ready to begin.
+enum Attempt {
+    /// Launch this job, which CRIU saves.
+    Launch(Vec<OsString>),
+    /// Restore the job from the images that CRIU left.
+    Resume,
+    /// Launch or restore the job under DMTCP.
+    Dmtcp(Box<Dmtcp>),
+}
+
+struct Dmtcp {
+    command: Command,
+    /// Pairs the job's files with its images.
+    snapshots: Option<Snapshots>,
+    /// The images that the job is restored from.
+    images: Option<Vec<PathBuf>>,
+}
+
+/// Lock the job in DIR against another supervisor.
+fn lock(dir: &Path) -> Result<File, Box<dyn Error>> {
+    let lock = File::open(dir)?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
+/// The start of a command that runs DMTCP.
+fn nice() -> Command {
+    let mut command = Command::new("nice");
+    // The job keeps its state in its home, like a job without checkpoints.
+    command.args(["-n", "19"]).env_remove("XDG_STATE_HOME");
+    command
+}
+
+/// Set up a new job in DIR from the ARGS of `queue-task run`. ROOT is its
+/// directory in the queue.
+fn start(
+    mut args: impl ExactSizeIterator<Item = OsString>,
+    dir: &Path,
+    root: &Path,
+) -> Result<(File, Attempt), Box<dyn Error>> {
+    let mut separator = args.next().ok_or(INVALID)?;
+    let mut interval = NonZeroU32::new(pace::DEFAULT).unwrap();
+    if separator == "--interval" {
+        interval = word(&mut args)?.parse()?;
+        separator = args.next().ok_or(INVALID)?;
+    }
+    let criu = separator == "--criu";
+    if criu {
+        separator = args.next().ok_or(INVALID)?;
+    }
+    agree(criu)?;
+    if separator != "--" || args.len() == 0 {
+        return Err(INVALID.into());
+    }
+    let job: Vec<OsString> = args.collect();
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir.parent().unwrap())?;
+    DirBuilder::new().mode(0o700).create(dir)?;
+    let lock = lock(dir)?;
+    // DMTCP syncs its images. Without this metadata they cannot be restored.
+    queue::publish(dir, "interval", interval.to_string().as_bytes())?;
+    queue::publish(
+        dir,
+        "cwd",
+        env::current_dir()?.as_os_str().as_encoded_bytes(),
+    )?;
+    for path in dir.ancestors().skip(1).take(3) {
+        File::open(path)?.sync_all()?;
+    }
+    if !criu {
+        let attempt = start_dmtcp(dir, root, interval, job)?;
+        return Ok((lock, Attempt::Dmtcp(attempt.into())));
+    }
+    queue::publish(dir, "criu", b"")?;
+    if env::var_os("COMPUTE_SNAPSHOT_WORK").is_some() {
+        queue::publish(dir, "paired", b"")?;
+    }
+    Ok((lock, Attempt::Launch(job)))
+}
+
+fn start_dmtcp(
+    dir: &Path,
+    root: &Path,
+    interval: NonZeroU32,
+    job: Vec<OsString>,
+) -> Result<Dmtcp, Box<dyn Error>> {
+    let mut command = nice();
+    command
+        .args(["dmtcp_launch", "--new-coordinator", "--coord-port", "0"])
+        .args(shutdown::register(dir)?);
+    // The hook records the job's clocks for a restore, and pairs its files with
+    // each image.
+    let mut snapshots = None;
+    let plugin = env::var_os("COMPUTE_DMTCP_PLUGIN");
+    if env::var_os("COMPUTE_SNAPSHOT_WORK").is_some() {
+        if plugin.is_none() {
+            return Err("missing DMTCP snapshot plugin".into());
+        }
+        snapshots = Some(Snapshots::open(dir, root.join("work"))?);
+        queue::publish(dir, "paired", b"")?;
+    }
+    if let Some(plugin) = plugin {
+        snapshot::expect_reports(dir)?;
+        command.arg("--with-plugin").arg(plugin);
+    }
+    command
+        .arg("--interval")
+        .arg(if shutdown::runtime().is_some() {
+            "0".into()
+        } else {
+            interval.to_string()
+        })
+        .arg("--ckptdir")
+        .arg(dir)
+        .args(job);
+    Ok(Dmtcp {
+        command,
+        snapshots,
+        images: None,
+    })
+}
+
+/// Set up the restore of the job in DIR. ROOT is its directory in the queue.
+/// None if the restore must start over with the clocks of its checkpoint.
+fn restore(dir: &Path, root: &Path) -> Result<Option<(File, Attempt)>, Box<dyn Error>> {
+    let lock = lock(dir)?;
+    if dir.join("finished").exists() {
+        return Err("job already completed".into());
+    }
+    agree(dir.join("criu").exists())?;
+    snapshot::begin_attempt(dir)?;
+    if let Err(err) = rollback::settle(dir) {
+        eprintln!("compute: cannot complete the records of the checkpoints: {err}");
+    }
+    rollback::apply(root, dir);
+    let rejected = snapshot::take_rejected(dir)?;
+    let rejected = rejected.as_deref();
+    if !dir.join("criu").exists() {
+        let attempt = restore_dmtcp(dir, root, rejected)?;
+        return Ok(attempt.map(|attempt| (lock, Attempt::Dmtcp(attempt.into()))));
+    }
+    if let Err(err) = snapshot::begin(dir) {
+        eprintln!("compute: cannot record that the job is being restored: {err}");
+    }
+    // Choose the images first, since the working tree pairs with them.
+    criu::choose(dir, rejected)?;
+    compat::compare(&dir.join("current"));
+    if dir.join("paired").exists() {
+        snapshot::restore_work(dir, &root.join("work"))?;
+    }
+    Ok(Some((lock, Attempt::Resume)))
+}
+
+fn restore_dmtcp(
+    dir: &Path,
+    root: &Path,
+    rejected: Option<&str>,
+) -> Result<Option<Dmtcp>, Box<dyn Error>> {
+    // Before checking the images, which can take long.
+    if let Some(first) = snapshot::first_choice(dir)?
+        && change_clocks(dir, &first)
+    {
+        return Ok(None);
+    }
+    // Checking a large image can take a while, and the drain must not take that
+    // for the job.
+    snapshot::await_reports(dir)?;
+    let paired = dir.join("paired").exists();
+    // A paired job can still roll back to its last single-process pair.
+    if dir.join(snapshot::MULTIPROCESS).exists()
+        && snapshot::single_image(&if paired {
+            dir.join("current")
+        } else {
+            dir.to_owned()
+        })
+        .is_err()
+    {
+        return Err(
+            "cannot resume: the job had more than one process when it was \
+             checkpointed. Resubmit it with --criu or --no-checkpoint"
+                .into(),
+        );
+    }
+    let mut snapshots = None;
+    let images = if paired {
+        let manager = Snapshots::open(dir, root.join("work"))?;
+        let images = manager.choose(rejected)?;
+        snapshots = Some(manager);
+        images
+    } else {
+        snapshot::restore_point(dir, rejected)?
+    };
+    // Discard what other checkpoints and a failed dump left, so that the drain
+    // cannot mistake a later failure of the job itself for another, and another
+    // attempt starts from here.
+    snapshot::tidy(dir, &images[0])?;
+    if let Some(checkpoint) = images[0].parent() {
+        if change_clocks(dir, checkpoint) {
+            return Ok(None);
+        }
+        compat::compare(checkpoint);
+    }
+    if paired {
+        snapshot::restore_work(dir, &root.join("work"))?;
+    }
+    use std::os::unix::ffi::OsStringExt;
+    let cwd = OsString::from_vec(queue::read_job_file(&dir.join("cwd"))?);
+    // The restored job takes this working directory, and the coordinator writes
+    // its restart script into the variable's.
+    let mut command = nice();
+    command
+        .current_dir(cwd)
+        .env("DMTCP_CHECKPOINT_DIR", dir)
+        .args(["dmtcp_restart", "--new-coordinator", "--coord-port", "0"])
+        .args(shutdown::register(dir)?)
+        .arg("--interval")
+        .arg(if shutdown::runtime().is_some() {
+            "0".into()
+        } else {
+            queue::read_job_text(&dir.join("interval"))?
+        })
+        .arg("--ckptdir")
+        .arg(dir)
+        .args(&images);
+    Ok(Some(Dmtcp {
+        command,
+        snapshots,
+        images: Some(images),
+    }))
 }
 
 /// The drain's entry point for each job: `queue-task run NAME [--interval
@@ -322,182 +557,16 @@ fn queue_task(
         })
         .ok_or("queue-task runs only inside a worker's queue")?
         .to_owned();
-    let mut command = Command::new("nice");
-    // The job keeps its state in its home, like a job without checkpoints.
-    command.args(["-n", "19"]).env_remove("XDG_STATE_HOME");
-    let lock;
-    let mut snapshots = None;
-    // The images that a DMTCP job is restored from.
-    let mut restored = None;
-    // Some(job) launches with CRIU, and Some(None) resumes with CRIU.
-    let mut criu_job = None;
-    let open_snapshots = || snapshot::Snapshots::open(&dir, root.join("work"));
-    match action.as_str() {
-        "run" => {
-            let mut separator = args.next().ok_or(INVALID)?;
-            let mut interval = NonZeroU32::new(pace::DEFAULT).unwrap();
-            if separator == "--interval" {
-                interval = word(&mut args)?.parse()?;
-                separator = args.next().ok_or(INVALID)?;
-            }
-            let criu = separator == "--criu";
-            if criu {
-                separator = args.next().ok_or(INVALID)?;
-            }
-            agree(criu)?;
-            if separator != "--" || args.len() == 0 {
-                return Err(INVALID.into());
-            }
-            let job: Vec<OsString> = args.collect();
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir.parent().unwrap())?;
-            DirBuilder::new().mode(0o700).create(&dir)?;
-            lock = File::open(&dir)?;
-            lock.try_lock()?;
-            // DMTCP syncs its images. Without this metadata they cannot be restored.
-            queue::publish(&dir, "interval", interval.to_string().as_bytes())?;
-            queue::publish(
-                &dir,
-                "cwd",
-                env::current_dir()?.as_os_str().as_encoded_bytes(),
-            )?;
-            for path in dir.ancestors().skip(1).take(3) {
-                File::open(path)?.sync_all()?;
-            }
-            if criu {
-                queue::publish(&dir, "criu", b"")?;
-                if env::var_os("COMPUTE_SNAPSHOT_WORK").is_some() {
-                    queue::publish(&dir, "paired", b"")?;
-                }
-                criu_job = Some(Some(job));
-            } else {
-                command
-                    .args(["dmtcp_launch", "--new-coordinator", "--coord-port", "0"])
-                    .args(shutdown::register(&dir)?);
-                // The hook records the job's clocks for a restore, and pairs
-                // its files with each image.
-                let plugin = env::var_os("COMPUTE_DMTCP_PLUGIN");
-                if env::var_os("COMPUTE_SNAPSHOT_WORK").is_some() {
-                    if plugin.is_none() {
-                        return Err("missing DMTCP snapshot plugin".into());
-                    }
-                    snapshots = Some(open_snapshots()?);
-                    queue::publish(&dir, "paired", b"")?;
-                }
-                if let Some(plugin) = plugin {
-                    snapshot::expect_reports(&dir)?;
-                    command.arg("--with-plugin").arg(plugin);
-                }
-                command
-                    .arg("--interval")
-                    .arg(if shutdown::runtime().is_some() {
-                        "0".into()
-                    } else {
-                        interval.to_string()
-                    })
-                    .arg("--ckptdir")
-                    .arg(&dir)
-                    .args(job);
-            }
-        }
-        "resume" if args.len() == 0 => {
-            lock = File::open(&dir)?;
-            lock.try_lock()?;
-            if dir.join("finished").exists() {
-                return Err("job already completed".into());
-            }
-            agree(dir.join("criu").exists())?;
-            snapshot::begin_attempt(&dir)?;
-            if let Err(err) = rollback::settle(&dir) {
-                eprintln!("compute: cannot complete the records of the checkpoints: {err}");
-            }
-            rollback::apply(&root, &dir);
-            let rejected = snapshot::take_rejected(&dir)?;
-            let rejected = rejected.as_deref();
-            if dir.join("criu").exists() {
-                if let Err(err) = snapshot::begin(&dir) {
-                    eprintln!("compute: cannot record that the job is being restored: {err}");
-                }
-                // Choose the images first, since the working tree pairs with them.
-                criu::choose(&dir, rejected)?;
-                compat::compare(&dir.join("current"));
-                if dir.join("paired").exists() {
-                    snapshot::restore_work(&dir, &root.join("work"))?;
-                }
-                criu_job = Some(None);
-            } else {
-                // Before checking the images, which can take long.
-                if let Some(first) = snapshot::first_choice(&dir)?
-                    && change_clocks(&dir, &first)
-                {
-                    return Ok(ExitCode::FAILURE);
-                }
-                // Checking a large image can take a while, and the drain
-                // must not take that for the job.
-                snapshot::await_reports(&dir)?;
-                let paired = dir.join("paired").exists();
-                // A paired job can still roll back to its last single-process pair.
-                if dir.join(snapshot::MULTIPROCESS).exists()
-                    && snapshot::single_image(&if paired {
-                        dir.join("current")
-                    } else {
-                        dir.clone()
-                    })
-                    .is_err()
-                {
-                    return Err(
-                        "cannot resume: the job had more than one process when it was \
-                                checkpointed. Resubmit it with --criu or --no-checkpoint"
-                            .into(),
-                    );
-                }
-                let images = if paired {
-                    let manager = open_snapshots()?;
-                    let images = manager.choose(rejected)?;
-                    snapshots = Some(manager);
-                    images
-                } else {
-                    snapshot::restore_point(&dir, rejected)?
-                };
-                // Discard what other checkpoints and a failed dump left, so
-                // that the drain cannot mistake a later failure of the job
-                // itself for another, and another attempt starts from here.
-                snapshot::tidy(&dir, &images[0])?;
-                if let Some(checkpoint) = images[0].parent() {
-                    if change_clocks(&dir, checkpoint) {
-                        return Ok(ExitCode::FAILURE);
-                    }
-                    compat::compare(checkpoint);
-                }
-                if paired {
-                    snapshot::restore_work(&dir, &root.join("work"))?;
-                }
-                use std::os::unix::ffi::OsStringExt;
-                let cwd = OsString::from_vec(queue::read_job_file(&dir.join("cwd"))?);
-                // The restored job takes this working directory, and the
-                // coordinator writes its restart script into the variable's.
-                command
-                    .current_dir(cwd)
-                    .env("DMTCP_CHECKPOINT_DIR", &dir)
-                    .args(["dmtcp_restart", "--new-coordinator", "--coord-port", "0"])
-                    .args(shutdown::register(&dir)?)
-                    .arg("--interval")
-                    .arg(if shutdown::runtime().is_some() {
-                        "0".into()
-                    } else {
-                        queue::read_job_text(&dir.join("interval"))?
-                    })
-                    .arg("--ckptdir")
-                    .arg(&dir)
-                    .args(&images);
-                restored = Some(images);
-            }
-        }
+    // The lock keeps other supervisors away until this one is done.
+    let (_lock, attempt) = match action.as_str() {
+        "run" => start(args, &dir, &root)?,
+        "resume" if args.len() == 0 => match restore(&dir, &root)? {
+            Some(attempt) => attempt,
+            None => return Ok(ExitCode::FAILURE),
+        },
         _ => return Err(INVALID.into()),
-    }
-    if criu_job.is_none() {
+    };
+    if matches!(attempt, Attempt::Dmtcp(_)) {
         // DMTCP's coordinator and the job write only their own trees and
         // the engine's state, never the records of the job's resources and
         // result. DMTCP reads its parent's /proc entry, which Landlock hides
@@ -510,10 +579,18 @@ fn queue_task(
         queue::confine(&root, queue::Confined::Checkpointed)?.enter()?;
     }
     eprintln!("Job directory: {}", dir.display());
-    let status = match (criu_job, snapshots) {
-        (Some(Some(job)), _) => criu::launch(&dir, job)?,
-        (Some(None), _) => criu::resume(&dir)?,
-        (None, snapshots) => {
+    // The images that a DMTCP job is restored from.
+    let mut restored = None;
+    let status = match attempt {
+        Attempt::Launch(job) => criu::launch(&dir, job)?,
+        Attempt::Resume => criu::resume(&dir)?,
+        Attempt::Dmtcp(attempt) => {
+            let Dmtcp {
+                mut command,
+                snapshots,
+                images,
+            } = *attempt;
+            restored = images;
             snapshot::run(&dir, snapshots.as_ref(), restored.as_deref(), &mut command)?
         }
     };
