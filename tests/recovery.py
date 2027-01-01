@@ -667,6 +667,31 @@ def test_replaced_program(executable, root):
     assert len(places) == 5 and len(set(places)) == 5, places
 
 
+def test_forked_files(executable, root):
+    """A process restores with the files that it opened itself, not with its siblings'."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    # Each process opens its file between its fork and the first checkpoint.
+    writers = (
+        "write() { exec 3>>$1; i=0; while [ $i -lt 30 ]; do"
+        " i=$((i+1)); echo $1$i >&3; sleep 0.2; done; }; write a & write b & write c & wait"
+    )
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", "sh", "-c", writers], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    interrupt(executable, job, root / "first", "a")
+    interrupt(executable, job, root / "second", "b")
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    for name in "abc":
+        lines = (job / "work" / name).read_text().split()
+        assert lines == [f"{name}{i}" for i in range(1, 31)], (name, lines, log())
+    for message in ("could not save snapshot", "no confirmed"):
+        assert message not in log(), log()
+
+
 def test_lost_child_image(executable, root):
     """A job whose child dies writing its image resumes from its last complete pair."""
     os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
@@ -843,6 +868,7 @@ TESTS = [
     test_slow_dump,
     test_busy_shell,
     test_replaced_program,
+    test_forked_files,
     test_lost_child_image,
     test_full_pause_after_gpu_pause,
     test_memory_eviction,
