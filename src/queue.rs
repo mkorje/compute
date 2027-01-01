@@ -391,7 +391,6 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
             "--no-checkpoint" => unsaved = true,
             "--no-preflight" => job.meta.preflight = Some(0),
             "--notify" => job.meta.notify = true,
-            "--checkpoint" if value()? == "auto" => {}
             "--require-checkpoint" => job.meta.needs_checkpoint = true,
             "--rerun" => job.meta.rerun = true,
             "--interval" => {
@@ -1210,6 +1209,7 @@ mod tests {
         ] {
             assert_eq!(refused(line), "use either --interval or --no-checkpoint");
         }
+        assert!(refused("--checkpoint auto").starts_with("unknown option --checkpoint"));
         // Later values replace earlier ones, and a name can be any text.
         let job = submission(&["--name", "a", "--name", "--wake", "--", "true"]).unwrap();
         assert_eq!(job.meta.name, "--wake");
