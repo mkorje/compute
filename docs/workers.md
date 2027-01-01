@@ -256,7 +256,8 @@ percentages (some avg10), taken from whichever top-level cgroup outside
 `compute.slice` stalls most, so compute's own stalls never pause it. CPU
 and I/O pressure throttle at half the threshold and pause at it. The
 monitor samples once a second. Each level clears after `cooldown`
-seconds of continuous relief.
+seconds of continuous relief. A shortage of memory clears apart from them,
+and ends none of them early.
 
 Low available RAM, or high memory pressure, stops new jobs and frees only
 as much memory as the monitor asks for: enough to restore the reserve, or
