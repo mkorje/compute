@@ -94,8 +94,9 @@ clients, including SSH keys and the directories to persist.
 - [Security model](docs/security.md): who can do what, the job sandbox and
   the capabilities CRIU needs
 - [Design decisions](docs/design.md): what has been settled, and why
-- [Development](docs/development.md): issues, pull requests, building, tests
-  and virtual machine checks
+- [Contributing](CONTRIBUTING.md): issues, changes and pull requests
+- [Development](docs/development.md): how issues are sorted, where things are
+  in the source, tests and virtual machine checks
 
 `compute help` lists every command, and `compute help COMMAND` describes
 one. The roadmap is in the
