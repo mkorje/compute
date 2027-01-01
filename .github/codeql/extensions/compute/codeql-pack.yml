@@ -1,0 +1,9 @@
+# What CodeQL needs to know about compute. It loads every pack in
+# .github/codeql/extensions by itself. See docs/development.md.
+name: mkorje/compute-models
+version: 0.0.1
+library: true
+extensionTargets:
+  codeql/rust-all: "*"
+dataExtensions:
+  - "*.model.yml"
