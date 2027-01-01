@@ -895,6 +895,11 @@ fn finish(root: &Path, id: &str, result: &str) -> Result<()> {
 pub fn cancel(id: &str) -> Result<()> {
     let root = root();
     let dir = root.join(id);
+    if scheduling() {
+        // The array of a job that is still being submitted would seem to have
+        // finished, since the elements to come look like removed ones.
+        drop(crate::batch::lock(&root)?);
+    }
     if !dir.join("command").exists() {
         return Err("unknown job".into());
     }
@@ -910,8 +915,7 @@ pub fn cancel(id: &str) -> Result<()> {
         }
         if dir.join("route").exists() {
             conclude(&dir, "cancelled")?;
-            fs::remove_file(dir.join("route"))?;
-            crate::roots::release(&dir)?;
+            crate::scheduler::close(&dir, id)?;
             println!("{id}  cancelled");
             return Ok(());
         }

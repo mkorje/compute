@@ -2876,6 +2876,78 @@ impl Queue {
 }
 
 #[test]
+fn jobs_that_end_before_they_reach_a_worker_are_announced() {
+    let q = Queue::new("unplaced");
+    let submit = |args: &[&str]| q.hub(&[&["submit", "--notify"], args, &["--", "true"]].concat());
+    let first = submit(&["--name", "first"]);
+    let after = submit(&["--name", "after", "--after", &first]);
+    let array = submit(&["--name", "array", "--array", "0-1", "--after", &after]);
+    let (one, other) = array.split_once('\n').unwrap();
+    for id in [&first, &after, one, other] {
+        fs::create_dir_all(q.0.join(id).join("roots")).unwrap();
+    }
+    for id in [&first, one, other] {
+        q.hub(&["cancel", id]);
+    }
+    // A cancel tells of the job itself, and a pass does not repeat that.
+    assert_eq!(q.hub(&["events"]).lines().count(), 4);
+    q.dispatch_held();
+    q.dispatch_held();
+    let events = q.hub(&["events", "--json"]);
+    let told = |title: &str, notify: bool| {
+        let title = format!(r#""notify":{notify},"title":"{title}""#);
+        assert_eq!(events.matches(&title).count(), 1, "{title}: {events}");
+    };
+    told("first was cancelled", false);
+    told("after did not run", true);
+    told("array[0] was cancelled", false);
+    told("array[1] was cancelled", false);
+    let arrays = events.matches(r#""event":"array-finished""#).count();
+    assert_eq!((arrays, events.lines().count()), (1, 5), "{events}");
+    let stats = q.hub(&["stats", "--json"]);
+    assert!(stats.contains(r#""jobs":4"#), "{stats}");
+    for id in [&first, &after, one, other] {
+        let dir = q.0.join(id);
+        assert!(!dir.join("route").exists() && !dir.join("roots").exists());
+        q.hub(&["clean", id]);
+    }
+}
+
+#[test]
+fn a_cancel_that_was_interrupted_is_announced_by_the_next_pass() {
+    let q = Queue::new("cancel-interrupted");
+    let id = q.hub(&["submit", "--", "true"]);
+    fs::write(q.0.join(&id).join("result"), "cancelled").unwrap();
+    q.dispatch_held();
+    q.dispatch_held();
+    assert_eq!(q.hub(&["events"]).matches("was cancelled").count(), 1);
+    q.hub(&["clean", &id]);
+}
+
+#[test]
+fn a_cancel_waits_until_the_array_is_submitted() {
+    let q = Queue::new("cancel-submitting");
+    let array = q.hub(&["submit", "--array", "0-1", "--", "true"]);
+    let (one, other) = array.split_once('\n').unwrap();
+    // Go back to when only the first element was there.
+    let submission = fs::File::open(&q.0).unwrap();
+    submission.lock().unwrap();
+    let later = q.0.join("later");
+    fs::rename(q.0.join(other), &later).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| q.hub(&["cancel", one]));
+        sleep(Duration::from_millis(500));
+        fs::rename(&later, q.0.join(other)).unwrap();
+        submission.unlock().unwrap();
+    });
+    let events = q.hub(&["events", "--json"]);
+    assert_eq!(events.matches("array-finished").count(), 0, "{events}");
+    q.hub(&["cancel", other]);
+    let events = q.hub(&["events", "--json"]);
+    assert_eq!(events.matches("array-finished").count(), 1, "{events}");
+}
+
+#[test]
 fn arrays_expand_once_and_deliver_independent_indices() {
     use std::io::Write;
     let hub = Queue::new("array");

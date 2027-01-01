@@ -220,7 +220,8 @@ fn resolve(root: &Path, refs: &[(bool, String)]) -> Result<Vec<String>> {
 
 pub const NEEDS: &str = "needs";
 
-// The separate marker is removed durably once all predecessors succeed.
+// Whether the job in DIR may start. Ends it if a predecessor failed. The
+// separate marker is removed durably once all of them succeed.
 // This permits cleaning old results without invalidating later handoffs.
 pub fn ready(dir: &Path) -> Result<bool> {
     let marker = dir.join(NEEDS);
@@ -246,9 +247,6 @@ pub fn ready(dir: &Path) -> Result<bool> {
             continue;
         }
         queue::conclude(dir, &format!("dependency failed ({id})"))?;
-        crate::roots::release(dir)?;
-        fs::remove_file(dir.join("route"))?;
-        File::open(dir)?.sync_all()?;
         return Ok(false);
     }
     if waiting {

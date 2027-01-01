@@ -152,11 +152,15 @@ there and out of the repository, which should suit any fleet.
   is no older than the job's command, which the queue writes once the
   inputs are in place. That is an estimate, and receive enforces the
   reserve during the transfer.
-- src/events.rs records what happened to jobs and workers during dispatch
-  passes, in files that outlive the jobs. Their names are times that never
-  go back, so a reader needs only the last one it saw. Record an event
-  before marking it recorded, and an array's before its last element's
-  mark, so that a crash can repeat an event but not lose one.
+- src/events.rs records what happened to jobs and workers, in files that
+  outlive the jobs. Their names are times that never go back, so a reader
+  needs only the last one it saw. Record an event before marking it recorded,
+  and an array's before its last element's mark, so that a crash can repeat
+  an event but not lose one. Dispatch passes record them, and `cancel` does
+  for a job that no worker has, so hold the lock on them from looking at an
+  array's other elements to that mark. Whatever ends a job on the scheduler
+  publishes its result and then calls scheduler::close, and the next pass
+  does the rest if it gets no further.
 - src/faults.rs passes on what goes wrong with a job's checkpoints while the
   job runs on. Only the drain records it. A supervisor cannot write the
   job's records once confined, and ExecStop must not follow the links that a

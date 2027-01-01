@@ -779,6 +779,16 @@ fn announce(id: &str) {
     }
 }
 
+/// Announce job ID in DIR, which ended while no worker had it, and be done with
+/// it. The caller holds its lock. Until the route is gone, each pass tries
+/// again, so a crash loses nothing.
+pub fn close(dir: &Path, id: &str) -> Result<()> {
+    announce(id);
+    crate::roots::release(dir)?;
+    fs::remove_file(dir.join("route"))?;
+    Ok(File::open(dir)?.sync_all()?)
+}
+
 /// Send each of HOSTS that has a wake target a packet for the job in DIR,
 /// at most every five minutes.
 fn wake_for(dir: &Path, hosts: &[String]) -> Result<()> {
@@ -895,13 +905,11 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
             return Ok(());
         }
     }
+    let ready = dir.join("result").exists() || crate::batch::ready(dir)?;
     if dir.join("result").exists() {
-        announce(id);
-        fs::remove_file(dir.join("route"))?;
-        File::open(dir)?.sync_all()?;
-        return Ok(());
+        return close(dir, id);
     }
-    if !crate::batch::ready(dir)? {
+    if !ready {
         return Ok(());
     }
     if dir.join("paused").exists() || queue::paused(&queue::root()) {
@@ -910,11 +918,7 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
     let Some(hosts) = candidates(dir, target)? else {
         let error = read(dir, "start_error");
         queue::conclude(dir, &format!("failed to start ({error})"))?;
-        announce(id);
-        crate::roots::release(dir)?;
-        fs::remove_file(dir.join("route"))?;
-        File::open(dir)?.sync_all()?;
-        return Ok(());
+        return close(dir, id);
     };
     let data = fs::read(dir.join("command"))?;
     let mut job = queue::decode(&data)?;

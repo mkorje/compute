@@ -1,12 +1,11 @@
 //! What happened to jobs and workers, for anyone who wants to know.
 //!
-//! The scheduler's dispatch passes publish each event as a file of
-//! `name=value` lines, named after its time, in a directory of the
-//! scheduler's state. The names order the events, so a reader needs only
-//! the last one it saw to go on from there, and events outlive their jobs.
-//! `compute events --exec` runs a command for each, on the client. What
-//! that does, such as showing a desktop notification, is not compute's
-//! concern.
+//! The scheduler publishes each event as a file of `name=value` lines, named
+//! after its time, in a directory of its state. The names order the events, so
+//! a reader needs only the last one it saw to go on from there, and events
+//! outlive their jobs. `compute events --exec` runs a command for each, on the
+//! client. What that does, such as showing a desktop notification, is not
+//! compute's concern.
 use crate::faults::{CALM, Fault, LASTING};
 use crate::jobs::{self, quote, read};
 use crate::queue::{self, Submission, publish};
@@ -67,6 +66,25 @@ fn cursor(nanos: u128) -> String {
     format!("{nanos:020}")
 }
 
+/// The scheduler's events, locked to record more. A dispatch pass and a cancel
+/// can do so at once, and a reader that has seen the later of two would miss
+/// the other.
+struct Log {
+    dir: PathBuf,
+    _lock: File,
+}
+
+impl Log {
+    /// Lock the events under ROOT, once nobody else holds them.
+    fn open(root: &Path) -> Result<Self> {
+        let dir = root.join(EVENTS);
+        fs::create_dir_all(&dir)?;
+        let lock = File::open(&dir)?;
+        lock.lock()?;
+        Ok(Self { dir, _lock: lock })
+    }
+}
+
 /// An event about to be recorded.
 struct Event {
     kind: &'static str,
@@ -81,16 +99,11 @@ struct Event {
 }
 
 impl Event {
-    /// Record the event under ROOT.
-    fn record(self, root: &Path) -> Result<()> {
-        let dir = root.join(EVENTS);
-        if !dir.is_dir() {
-            fs::create_dir(&dir)?;
-        }
+    fn record(self, log: &Log) -> Result<()> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         // Readers would miss an event before one they have seen, even if the
         // clock went back.
-        let newest = after(&dir, "")?.pop();
+        let newest = after(&log.dir, "")?.pop();
         let newest = newest.map_or(Ok(0), |name| name.parse::<u128>())?;
         let cursor = cursor(now.as_nanos().max(newest + 1));
         let time = now.as_secs().to_string();
@@ -118,7 +131,7 @@ impl Event {
             quote(&title),
             quote(&text),
         );
-        Ok(publish(&dir, &cursor, out.as_bytes())?)
+        Ok(publish(&log.dir, &cursor, out.as_bytes())?)
     }
 }
 
@@ -207,6 +220,9 @@ pub fn finished(root: &Path, id: &str) -> Result<()> {
     if dir.join(ANNOUNCED).exists() {
         return Ok(());
     }
+    // Two elements that end at once would each wait for the other, and nobody
+    // would announce their array.
+    let log = Log::open(root)?;
     let job = submission(&dir)?;
     let state = jobs::phase(&dir, false);
     let result = read(&dir, "result");
@@ -247,11 +263,11 @@ pub fn finished(root: &Path, id: &str) -> Result<()> {
         ],
         details: vec![("job", jobs::record(&dir, id)?)],
     }
-    .record(root)?;
+    .record(&log)?;
     // Announce the array first. A crash can then repeat an event, but not
     // lose one.
     if element {
-        array(root, id, &job)?;
+        array(root, id, &job, &log)?;
     }
     Ok(publish(&dir, ANNOUNCED, b"")?)
 }
@@ -396,7 +412,7 @@ fn checkpoint_error_at(root: &Path, id: &str, fault: &Fault, now: u64) -> Result
                 ("job", jobs::record(&dir, id)?),
             ],
         }
-        .record(root)?;
+        .record(&Log::open(root)?)?;
     }
     if let Some((arrays, told)) = array {
         if !arrays.is_dir() {
@@ -439,7 +455,7 @@ fn others_fail(root: &Path, id: &str, job: &Submission, now: u64) -> Result<(usi
 
 /// Record that the array of JOB has finished, unless an element other than
 /// LAST is still to be announced.
-fn array(root: &Path, last: &str, job: &Submission) -> Result<()> {
+fn array(root: &Path, last: &str, job: &Submission, log: &Log) -> Result<()> {
     let group = &job.meta.group;
     let elements = elements(job)?.map(|id| (root.join(&id), id == last));
     // Only a finished job can have been removed.
@@ -504,7 +520,7 @@ fn array(root: &Path, last: &str, job: &Submission) -> Result<()> {
             ),
         )],
     }
-    .record(root)
+    .record(log)
 }
 
 /// Which workers hold unfinished jobs, and whether they answered during a
@@ -601,7 +617,7 @@ impl Contact {
                 format!("{{\"host\":{},\"jobs\":[{}]}}", quote(host), ids.join(",")),
             )],
         }
-        .record(root)
+        .record(&Log::open(root)?)
     }
 }
 
@@ -1024,6 +1040,30 @@ mod tests {
     }
 
     #[test]
+    fn elements_that_end_at_once_still_finish_their_array() {
+        for _ in 0..20 {
+            let root = scratch("at-once");
+            for n in 1..=2 {
+                job(&root, n, "cancelled", &[], 2);
+            }
+            let ready = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for n in 1..=2 {
+                    let (root, ready) = (&root, &ready);
+                    scope.spawn(move || {
+                        ready.wait();
+                        finished(root, &id(n)).unwrap();
+                    });
+                }
+            });
+            let events = events(&root);
+            let kinds: Vec<_> = events.iter().map(|e| field(e, "event")).collect();
+            assert_eq!(kinds, ["finished", "finished", "array-finished"]);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn a_sweep_without_a_name_goes_by_what_its_commands_share() {
         let title = |commands: [&str; 2]| {
             let root = scratch("unnamed-sweep");
@@ -1376,7 +1416,8 @@ mod tests {
         for name in [&old, &recent, &ahead] {
             fs::write(dir.join(name), "event=finished\n").unwrap();
         }
-        event("worker-lost", "far").record(&root).unwrap();
+        let log = Log::open(&root).unwrap();
+        event("worker-lost", "far").record(&log).unwrap();
         let names = after(&dir, &ahead).unwrap();
         assert_eq!(names.len(), 1);
         // A temporary file is no event.
