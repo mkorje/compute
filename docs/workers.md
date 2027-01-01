@@ -484,7 +484,7 @@ by itself waits for that sample, and one that [takes nearly all
 VRAM](resources.md#gpus) may stay parked for good. `gpu.maxWatts` parks GPU
 work too, while `gpu.maxTempC` checkpoints and pauses everything. These and
 the VRAM reserve stay active in unlimited mode. A CPU job can keep running
-while the GPU job is parked.
+while the GPU job is parked, and in unlimited mode at full speed.
 
 A game that starts can slow down the CPU and need VRAM at once. `compute mode`
 then shows the reason to pause every job, and `gpu_wanted=yes` if GPU jobs
