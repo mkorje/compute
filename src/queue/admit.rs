@@ -507,7 +507,7 @@ pub(super) fn ready(dir: &Path, job: &Submission, slot: Option<&str>, starts: St
             .all(|name| !dir.join(name).exists())
         && starts.allow(dir, job)
         && !deferred(dir)
-        && !(job.meta.rerun && crate::rerun::alive(dir))
+        && !crate::rerun::alive(dir)
 }
 
 /// What this worker has left for new jobs, after its running jobs and the

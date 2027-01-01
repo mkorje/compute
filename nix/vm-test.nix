@@ -390,6 +390,8 @@ pkgs.testers.runNixOSTest {
         environment = worker.succeed("tr '\\0' '\\n' < /proc/$(pgrep -nf '[q]ueued.py')/environ")
         t.assertIn(f"HOME={job}/home\n", environment)
         t.assertNotIn("XDG_STATE_HOME", environment)
+        # Another slot would wait for these processes if the drain died.
+        worker.succeed(f"grep -q '/workload$' {job}/group")
         as_tester(f"compute worker checkpoint {job_id}")
         worker.wait_until_succeeds(f"grep -q 'manual checkpoint complete' {job}/log", timeout=60)
         worker.succeed(f"test $(ls {task}/current/*.dmtcp | wc -l) = 2")

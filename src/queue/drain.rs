@@ -502,11 +502,12 @@ fn prepare(
         if criu && request.gpu && state.exists() {
             publish(dir, GPU_PARKED, b"")?;
         }
+        let group = budget.as_ref().map(|budget| budget.path.as_path());
+        crate::rerun::enter(dir, group)?;
         // If this fails, a try that never ran must not count as interrupted,
         // nor an interruption twice.
         let again = dir.join("started").exists();
-        let group = budget.as_ref().map(|budget| budget.path.as_path());
-        let begin = || attempt.map_or(Ok(()), |attempt| attempt.begin(dir, group));
+        let begin = || attempt.map_or(Ok(()), |attempt| attempt.begin(dir));
         if !again {
             begin()?;
         }
@@ -1179,6 +1180,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
     } in idle
     {
         let dir = root.join(&id);
+        crate::rerun::follow(&dir);
         if dir.join("result").exists() || dir.join("cancel").exists() {
             finish(root, &id, "cancelled")?;
         } else if completed(&dir, job.interval) {

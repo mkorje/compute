@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
@@ -2154,6 +2155,44 @@ fn a_job_that_goes_on_from_its_own_files_runs_again_after_a_crash() {
     assert!(read(&again.join("log")).contains("so the command runs again"));
     let other = once.file_name().unwrap().to_str().unwrap();
     assert_eq!(reruns(other), "null");
+}
+
+#[test]
+fn a_job_waits_until_its_last_attempt_has_ended() {
+    let q = Queue::new("lingers");
+    let (id, job) = q.submit(&["--no-checkpoint", "--", "sh", "-c", ATTEMPT]);
+    lose_drain(&q, &job, 1);
+    // Tests run without cgroups, so make one up that still holds processes.
+    let group = q.0.join("workload");
+    let events = |populated| fs::write(group.join("cgroup.events"), populated).unwrap();
+    fs::create_dir(&group).unwrap();
+    events("populated 1\n");
+    let boot = read(Path::new("/proc/sys/kernel/random/boot_id"));
+    let number = fs::metadata(&group).unwrap().ino();
+    let record = format!("{} {number} {}", boot.trim(), group.display());
+    fs::write(job.join("group"), record).unwrap();
+    let drain = q.slot();
+    let waiting = "waiting for the processes of the last attempt to end";
+    wait_for("the wait", || read(&job.join("log")).contains(waiting));
+    let status = || String::from_utf8(q.run(&["status", &id]).stdout).unwrap();
+    let expected = "running (waiting for its last attempt to end)";
+    assert!(status().contains(expected), "{}", status());
+    // So does one between retries.
+    fs::write(job.join("retries"), "1").unwrap();
+    fs::rename(job.join("started"), job.join("ran")).unwrap();
+    let expected = "retrying (waiting for its last attempt to end)";
+    assert!(status().contains(expected), "{}", status());
+    fs::rename(job.join("ran"), job.join("started")).unwrap();
+    // The drain looks again several times meanwhile.
+    sleep(Duration::from_secs(2));
+    assert!(!job.join("result").exists());
+    assert_eq!(read(&job.join("log")).matches(waiting).count(), 1);
+    kill(&job);
+    events("populated 0\n");
+    exits(drain);
+    let result = read(&job.join("result"));
+    assert_eq!(result, "interrupted (checkpointing disabled)");
+    assert!(!job.join("lingers").exists());
 }
 
 #[test]
