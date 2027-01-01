@@ -1,0 +1,45 @@
+name: CodeQL
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  # New versions of CodeQL can find more in code that has not changed.
+  schedule:
+    - cron: "41 11 * * 6"
+  workflow_dispatch:
+permissions:
+  contents: read
+# As in ci.yaml.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+jobs:
+  analyze:
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, c-cpp, python, rust]
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # To upload the alerts.
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # This also loads what .github/codeql/extensions says about compute.
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          # Add "local" to distrust every file, argument and variable as well.
+          config: |
+            threat-models:
+              - remote
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
