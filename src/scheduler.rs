@@ -185,9 +185,13 @@ fn recover_input(dir: &Path) -> Result<String> {
 pub fn fork_input(source: &str, target: &str) -> Result<String> {
     // They may cross the network, so find a wrong target first.
     eligible(target)?;
+    let unknown = "unknown job to take inputs from";
+    if !queue::is_id(source) {
+        return Err(unknown.into());
+    }
     let dir = queue::root().join(source);
-    if !queue::is_id(source) || !dir.join("command").is_file() {
-        return Err("unknown job to take inputs from".into());
+    if !dir.join("command").is_file() {
+        return Err(unknown.into());
     }
     // Collection renames the original tree, so let it finish first.
     let lock = File::open(&dir)?;

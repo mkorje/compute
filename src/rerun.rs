@@ -158,10 +158,14 @@ pub fn ended() {
 /// The job of the service with this RUNTIME directory, if it runs again. The
 /// job itself can write there, so take no more than an ID from it.
 fn running(root: &Path, runtime: &Path) -> Option<PathBuf> {
-    let id = queue::read_job_text(&runtime.join(RERUN)).ok()?;
-    let dir = root.join(&id);
-    let pending = root.join("pending").join(&id);
-    (queue::is_id(&id) && pending.exists() && dir.join(RERUN).exists()).then_some(dir)
+    let record = queue::read_job_text(&runtime.join(RERUN)).ok()?;
+    let id = record.as_str();
+    if !queue::is_id(id) {
+        return None;
+    }
+    let dir = root.join(id);
+    let pending = root.join("pending").join(id);
+    (pending.exists() && dir.join(RERUN).exists()).then_some(dir)
 }
 
 /// ExecStop: note that the interruption to come is no fault of the job.
