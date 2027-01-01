@@ -1,19 +1,42 @@
 use crate::rollback::{self, NUMBER};
 use crate::stall::{Stall, bytes_read};
 use std::cell::Cell;
+use std::ffi::c_int;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant, SystemTime};
 
+unsafe extern "C" {
+    fn syncfs(fd: c_int) -> c_int;
+}
+
+/// How many entries of a tree to sync one by one.
+const FEW: usize = 200;
+
 // Persist file data and directory entries before publishing the slot. The job
 // decides how deep its directories go, so keep only one of them open at a time.
-fn sync_tree(path: &Path) -> io::Result<()> {
+// It stands still meanwhile, and one call for each of many files takes long. A
+// sync of the whole FILESYSTEM does not, but waits for what anyone else has
+// just written there, so leave that to larger trees. Open FILESYSTEM, any
+// directory there, before the copy begins. The sync then fails if any write
+// since has failed, as that of each file would.
+fn sync_tree(path: &Path, filesystem: &File) -> io::Result<()> {
     let mut dirs = vec![path.to_owned()];
+    let mut synced = 0;
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir)? {
+            if synced == FEW {
+                // SAFETY: the descriptor is open.
+                if unsafe { syncfs(filesystem.as_raw_fd()) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(());
+            }
+            synced += 1;
             let entry = entry?;
             let kind = entry.file_type()?;
             if kind.is_dir() {
@@ -37,9 +60,16 @@ fn clone_tree(source: &Path, target: &Path, readonly: bool) -> io::Result<()> {
     crate::btrfs::copy_running(source, target)
 }
 
+/// Copy the working tree SOURCE of a stopped job to TARGET and make the copy
+/// durable. The caller syncs what else is in the directory that holds TARGET.
 pub fn save_work(source: &Path, target: &Path) -> io::Result<()> {
+    let filesystem = File::open(target.parent().unwrap())?;
     clone_tree(source, target, true)?;
-    sync_tree(target)
+    // Btrfs has committed a snapshot, with all its data, once it exists.
+    if crate::btrfs::native(target)? {
+        return Ok(());
+    }
+    sync_tree(target, &filesystem)
 }
 
 /// The working tree that the last restore replaced.
@@ -1001,8 +1031,8 @@ impl Snapshots {
         if let Err(err) = keep_clocks(dir, &slot) {
             eprintln!("compute: cannot keep the checkpoint's clocks: {err}");
         }
-        if let Err(err) = clone_tree(work, &slot.join("work"), true)
-            .and_then(|_| sync_tree(&slot))
+        if let Err(err) = save_work(work, &slot.join("work"))
+            .and_then(|_| sync_images(&slot, &self::images(&slot)?))
             .and_then(|_| crate::queue::publish(&slot, NUMBER, number.to_string().as_bytes()))
             .and_then(|_| crate::queue::publish(&slot, WHOLE, b""))
         {

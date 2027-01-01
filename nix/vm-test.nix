@@ -412,8 +412,15 @@ pkgs.testers.runNixOSTest {
             count = wait_for_lines(count + 20)
 
     with subtest("a failed snapshot keeps the previous pair"):
-        # The queue user cannot read this file, so cloning the tree fails.
-        worker.succeed(f"install -m 000 /dev/null {job}/work/blocker")
+        # A user can only take snapshots of subvolumes that they own. The mode
+        # still lets the restore move this one away. No snapshot commits this
+        # from now on, and it has to outlast the power loss below.
+        worker.succeed(
+            f"chown root {job}/work",
+            f"chmod 777 {job}/work",
+            f"touch {job}/work/blocker",
+            f"btrfs filesystem sync {queue}",
+        )
         worker.wait_until_succeeds(f"grep -q 'could not save snapshot' {job}/log", timeout=60)
         kept = pair()
         worker.wait_until_succeeds(

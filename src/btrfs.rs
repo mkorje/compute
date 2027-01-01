@@ -175,7 +175,11 @@ pub fn move_dir(source: &Path, target: &Path) -> io::Result<()> {
     let mode = source.symlink_metadata()?.permissions();
     permit(source, 0o700)?;
     fs::rename(source, target)?;
-    fs::set_permissions(target, mode)
+    // Only the owner may set a mode, even the same one.
+    if mode.mode() & 0o700 != 0o700 {
+        fs::set_permissions(target, mode)?;
+    }
+    Ok(())
 }
 
 // Move the directory NAME in DIR up into TOP, whose contents all go. MOVED
