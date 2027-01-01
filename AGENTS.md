@@ -193,11 +193,14 @@ there and out of the repository, which should suit any fleet.
 
 ### The worker's queue
 
-- src/queue.rs owns a persistent queue per host. A systemd path unit
-  watches pending links. Publish results before unlinking. Keep
-  uncheckpointed jobs from replaying after an interruption, unless they
-  were submitted with --rerun. Jobs are trusted commands and run as the
-  queue's own account.
+- src/queue.rs owns a persistent queue per host. A systemd path unit watches
+  pending links. Publish results before unlinking. Sync a job's files before
+  any record that it has completed, such as its `exit` of 0 or its engine's
+  `finished`, or a power cut can leave a completed job with empty files. That
+  can take long on a busy disk, so never hold the pending lock for it. Keep
+  uncheckpointed jobs from replaying after an interruption, unless they were
+  submitted with --rerun. Jobs are trusted commands and run as the queue's
+  own account.
 - The parts of the queue are in src/queue/. drain.rs claims, prepares, runs
   and watches jobs, admit.rs decides what may start, pause.rs pauses, parks
   and freezes a running job, evict.rs chooses jobs that make way when memory

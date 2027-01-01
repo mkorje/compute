@@ -1,9 +1,10 @@
 use crate::{queue, room::Claim};
 use std::collections::HashSet;
 use std::error::Error;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{OsStr, OsString, c_int};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -324,11 +325,19 @@ fn shared<'a>(origin: &'a str, key: &'a str) -> Result<(&'a str, &'a str)> {
     Ok((origin, crate::scheduler::token(key)?))
 }
 
-/// Make a new tree durable before anything refers to it.
+unsafe extern "C" {
+    fn syncfs(fd: c_int) -> c_int;
+}
+
+/// Make a new tree durable before anything refers to it. This syncs the whole
+/// filesystem, which takes less time than each file of a large tree by itself.
 pub fn sync(path: &Path) -> io::Result<()> {
-    let status = Command::new("sync").arg("-f").arg(path).status()?;
-    if !status.success() {
-        return Err(io::Error::other(format!("cannot sync {}", path.display())));
+    let tree = File::open(path)?;
+    // SAFETY: syncfs only takes an open file.
+    if unsafe { syncfs(tree.as_raw_fd()) } < 0 {
+        let err = io::Error::last_os_error();
+        let what = format!("cannot sync {}: {err}", path.display());
+        return Err(io::Error::new(err.kind(), what));
     }
     Ok(())
 }

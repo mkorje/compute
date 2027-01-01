@@ -598,6 +598,9 @@ fn queue_task(
     };
     shutdown::unregister();
     if status.success() {
+        // A power cut could otherwise leave a completed job without its files.
+        // They lie on the same filesystem as DIR, and the sandbox hides ROOT.
+        transfer::sync(&dir)?;
         queue::publish(&dir, "finished", b"")?;
     } else if let Some(images) = restored
         // A stop also ends a restore.

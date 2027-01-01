@@ -1953,6 +1953,48 @@ fn a_job_that_ended_just_before_its_drain_gets_its_result() {
     }
 }
 
+#[test]
+fn a_job_completes_only_once_its_files_are_on_disk() {
+    let q = Queue::new("unsynced");
+    let (source, library) = (q.0.join("sync.c"), q.0.join("sync.so"));
+    // Stands for a disk that can be BROKEN. Nothing may have recorded how the
+    // job ended by the time that it is asked.
+    let text = r#"
+#include <errno.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+int syncfs(int fd) {
+    if (!access(getenv("RECORD"), F_OK)) abort();
+    errno = EIO;
+    return getenv("BROKEN") ? -1 : 0;
+}
+"#;
+    fs::write(&source, text).unwrap();
+    let built = Command::new("cc")
+        .arg(&source)
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let run = |broken: bool| {
+        let (_, job) = q.submit(&["--no-checkpoint", "--", "touch", "out"]);
+        let mut drain = q.compute(&["queue-drain"]);
+        drain.env("LD_PRELOAD", &library);
+        drain.env("RECORD", job.join("exit"));
+        if broken {
+            drain.env("BROKEN", "1");
+        }
+        exits(drain.spawn().unwrap());
+        (read(&job.join("result")), read(&job.join("exit")))
+    };
+    assert_eq!(run(false), ("completed".into(), "0".into()));
+    let (result, exit) = run(true);
+    assert!(result.starts_with("failed (cannot sync "), "{result}");
+    assert_eq!(exit, "");
+}
+
 /// Notes the ID of its process for each attempt.
 const ATTEMPT: &str = "echo $$ >> attempts; test -e finish || exec sleep 300";
 

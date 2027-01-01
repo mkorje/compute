@@ -722,6 +722,16 @@ fn watch(
             {
                 return Ok(failed_dump(dir, status));
             }
+            // The record of a clean exit completes a job even if the machine
+            // goes down right after it, so its files have to be on disk first.
+            // A supervisor does the same before it records that.
+            if !checkpointed
+                && status.success()
+                && let Err(err) = with_room(dir, || Ok(crate::transfer::sync(dir)?))
+            {
+                note(dir, &format!("the job's files may be incomplete: {err}"));
+                return Ok(Outcome::Finished(format!("failed ({err})")));
+            }
             let code = status
                 .code()
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));

@@ -66,6 +66,11 @@ were more than twice as large, the worker receives everything. Jobs with
 `--release-input` profit from the scheduler's copy of earlier inputs, but not
 later jobs from them.
 
+A job counts as completed only once the worker has written its files to disk,
+so a power cut cannot leave one with empty or cut-off files. If it wrote a lot
+at the end, it shows as running a little longer. If the disk fails to write
+them, the job counts as failed.
+
 When the job ends, the scheduler collects its working tree. Inputs that
 the job left unchanged do not cross the network again: the scheduler
 compares checksums and links those files from its own copy. With
