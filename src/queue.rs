@@ -314,6 +314,7 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
     let mut nix = None;
     let mut input = None;
     let mut wake = false;
+    let mut unsaved = false;
     let mut host = None;
     let mut release = false;
     let mut fork = None;
@@ -364,7 +365,7 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
             "--input" | "--input-from" | "--host" => {
                 return Err(format!("{flag} can be given only once").into());
             }
-            "--no-checkpoint" => job.interval = 0,
+            "--no-checkpoint" => unsaved = true,
             "--no-preflight" => job.meta.preflight = Some(0),
             "--notify" => job.meta.notify = true,
             "--checkpoint" if value()? == "auto" => {}
@@ -389,6 +390,12 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
     }
     if release && input.is_none() && fork.is_none() {
         return Err("--release-input needs --input or --input-from".into());
+    }
+    if unsaved {
+        if job.fixed {
+            return Err("use either --interval or --no-checkpoint".into());
+        }
+        job.interval = 0;
     }
     if job.meta.rerun {
         if job.fixed || job.criu || job.meta.needs_checkpoint {
@@ -1173,6 +1180,12 @@ mod tests {
             let (flag, value) = line.split_once(' ').unwrap();
             let why = format!("invalid value '{value}' for {flag}: ");
             assert!(refused(line).starts_with(&why), "{}", refused(line));
+        }
+        for line in [
+            "--interval 60 --no-checkpoint",
+            "--no-checkpoint --interval 60",
+        ] {
+            assert_eq!(refused(line), "use either --interval or --no-checkpoint");
         }
         // Later values replace earlier ones, and a name can be any text.
         let job = submission(&["--name", "a", "--name", "--wake", "--", "true"]).unwrap();
