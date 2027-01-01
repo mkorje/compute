@@ -599,6 +599,51 @@ def test_slow_dump(executable, root):
         drain.wait()
 
 
+def test_busy_shell(executable, root):
+    """A job that keeps starting programs can be checkpointed again and again."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    submit = [executable, "worker", "submit", "--"]
+    # With several processes, some run on before others after a checkpoint.
+    # One program runs another here, and DMTCP must not lose track of any.
+    family = 'for i in 1 2 3; do sh -c "$1" & "$2" -c "$3" "$4" & done; wait'
+    busy = "until [ -e finish ]; do env env sleep 0.002; done"
+    spawner = (
+        "import os, subprocess, sys\n"
+        "while not os.path.exists('finish'): subprocess.run([sys.executable, '-c', sys.argv[1]])"
+    )
+    tracked = "'libdmtcp' in open('/proc/self/maps').read() or open('lost', 'w')"
+    job_id = subprocess.check_output(
+        [*submit, "sh", "-c", family, "sh", busy, sys.executable, spawner, tracked], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    runtime = root / "runtime"
+    runtime.mkdir()
+    env = dict(os.environ, COMPUTE_RUNTIME=str(runtime))
+    drain = subprocess.Popen([executable, "queue-drain"], env=env, start_new_session=True)
+    try:
+        wait("the job", lambda: (runtime / "port").exists())
+        # Without nix/dmtcp-fork.patch, most runs fail.
+        for count in range(1, 31):
+            subprocess.run([executable, "worker", "checkpoint", job_id], check=True, stdout=subprocess.DEVNULL)
+            done = lambda: log().count("manual checkpoint complete") >= count
+            deadline = time.monotonic() + 30
+            while not done():
+                assert drain.poll() is None and time.monotonic() < deadline, log()
+                time.sleep(0.1)
+        (job / "work/finish").touch()
+        drain.wait(timeout=60)
+    finally:
+        if drain.poll() is None:
+            os.killpg(drain.pid, signal.SIGKILL)
+        drain.wait()
+    assert (job / "result").read_text() == "completed", log()
+    assert not (job / "work/lost").exists(), log()
+    for message in ("without checkpoints", "Terminating"):
+        assert message not in log(), log()
+
+
 def test_lost_child_image(executable, root):
     """A job whose child dies writing its image resumes from its last complete pair."""
     os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
@@ -773,6 +818,7 @@ TESTS = [
     test_damaged_newest,
     test_unreported_restore,
     test_slow_dump,
+    test_busy_shell,
     test_lost_child_image,
     test_full_pause_after_gpu_pause,
     test_memory_eviction,
