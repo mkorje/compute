@@ -295,20 +295,6 @@ pkgs.testers.runNixOSTest {
         as_tester(f"compute worker checkpoint {job_id}")
         wait(f"grep -q 'manual checkpoint complete' {job}/log")
 
-    with subtest("a planned stop saves the job, which resumes without repeating output"):
-        before = worker.succeed(f"readlink {task}/current")
-        # The path unit restarts the service while work is pending.
-        worker.succeed("systemctl stop compute-queue.path compute-queue.service")
-        stopped_cleanly("compute-queue.service")
-        t.assertNotEqual(worker.succeed(f"readlink {task}/current"), before)
-        worker.fail("pgrep -u tester -f ${counting}")
-        saved = numbers()
-        worker.succeed("systemctl start compute-queue.path")
-        worker.wait_for_unit("compute-queue.service")
-        adopted()
-        current = wait_for_numbers(len(saved) + 20)
-        t.assertEqual(current, list(range(len(current))))
-
     with subtest("power loss resumes from the last periodic checkpoint, with the job's clocks"):
         # Lose enough uptime that a sleep spanning the restore would stand out.
         worker.wait_until_succeeds("awk '{exit $1 < 60}' /proc/uptime", timeout=90)
@@ -325,20 +311,9 @@ pkgs.testers.runNixOSTest {
         t.assertGreater(offsets["boottime"], 30)
         t.assertGreaterEqual(uptime + offsets["monotonic"] + 1, saved)
         # Twenty numbers take seconds, not the uptime that the crash lost.
-        wait(f"test $(wc -l < {output}) -ge {len(current) + 20}", timeout=20)
+        wait(f"test $(wc -l < {output}) -ge {len(numbers()) + 20}", timeout=20)
         after = numbers()
         t.assertEqual(after, list(range(len(after))))
-
-    with subtest("a planned shutdown saves the job"):
-        worker.shutdown()
-        worker.start()
-        worker.wait_for_unit("multi-user.target")
-        journal = worker.succeed("journalctl -b -1 -o cat -u compute-queue.service")
-        t.assertIn("Deactivated successfully", journal)
-        t.assertNotIn("Failed with result", journal)
-        worker.wait_for_unit("compute-queue.service")
-        adopted()
-        wait_for_numbers(len(numbers()) + 20)
 
     with subtest("pausing saves and stops a CRIU job"):
         as_tester("compute worker pause")
@@ -361,6 +336,52 @@ pkgs.testers.runNixOSTest {
         final = numbers()
         t.assertEqual(final, list(range(len(final))))
         worker.succeed(f"test ! -e {job}/roots", f"test ! -e {task}/roots")
+
+    with subtest("a planned shutdown saves a job that has no checkpoint yet"):
+        # Without periodic checkpoints, only a stop saves this job.
+        worker.succeed(f"rm {release}")
+        job_id = as_tester(
+            f"compute worker submit --criu --interval 3600 -- ${python} ${counting} {release}"
+        ).strip()
+        job = f"{queue}/{job_id}"
+        task = f"{job}/compute/jobs/task"
+        output = f"{job}/work/numbers"
+        wait_for_numbers(20)
+        pid = worker.succeed(f"cat {task}/pid").strip()
+        worker.fail(f"test -e {task}/current")
+        # The service has stopped before during this boot.
+        since = worker.succeed("date +%s").strip()
+        worker.shutdown()
+        worker.start()
+        worker.wait_for_unit("multi-user.target")
+        journal = worker.succeed(
+            f"journalctl -b -1 --since @{since} -o cat -u compute-queue.service"
+        )
+        t.assertIn("Deactivated successfully", journal)
+        t.assertNotIn("Failed with result", journal)
+        worker.succeed(f"test -e {task}/current")
+        worker.wait_for_unit("compute-queue.service")
+        adopted()
+        after = wait_for_numbers(len(numbers()) + 20)
+        t.assertEqual(after, list(range(len(after))))
+
+    with subtest("a planned stop saves the job, which resumes without repeating output"):
+        before = worker.succeed(f"readlink {task}/current")
+        # The path unit restarts the service while work is pending.
+        worker.succeed("systemctl stop compute-queue.path compute-queue.service")
+        stopped_cleanly("compute-queue.service")
+        t.assertNotEqual(worker.succeed(f"readlink {task}/current"), before)
+        worker.fail("pgrep -u tester -f ${counting}")
+        saved = numbers()
+        worker.succeed("systemctl start compute-queue.path")
+        worker.wait_for_unit("compute-queue.service")
+        adopted()
+        current = wait_for_numbers(len(saved) + 20)
+        t.assertEqual(current, list(range(len(current))))
+        worker.succeed(f"touch {release}")
+        wait(f"grep -qx completed {job}/result")
+        final = numbers()
+        t.assertEqual(final, list(range(len(final))))
 
     with subtest("other jobs on a CRIU worker run without capabilities"):
         plain = as_tester("compute worker submit -- sleep 600").strip()

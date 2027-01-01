@@ -400,21 +400,6 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"nix-store -q --roots ${queued} | grep -F {job}/roots/")
         worker.succeed(f"nix-store -q --roots ${python} | grep -F {job}/roots/")
 
-    with subtest("planned stops publish a fresh pair and roll back later writes"):
-        for marker in ["extra0", "extra1"]:
-            before = pair()
-            # The path unit restarts the service while work is pending.
-            worker.succeed("systemctl stop compute-queue.path compute-queue.service")
-            stopped_cleanly("compute-queue.service")
-            t.assertNotEqual(pair(), before)
-            count = lines()
-            worker.succeed(f"echo stale >> {numbers}", f"touch {job}/work/{marker}")
-            worker.succeed("systemctl start compute-queue.path")
-            worker.wait_for_unit("compute-queue.service")
-            worker.wait_until_succeeds(f"test -e {task}/interrupted/{marker}", timeout=60)
-            worker.succeed(f"test ! -e {job}/work/{marker}")
-            count = wait_for_lines(count + 20)
-
     with subtest("a failed snapshot keeps the previous pair"):
         # The queue user cannot read this file, so cloning the tree fails.
         worker.succeed(f"install -m 000 /dev/null {job}/work/blocker")
@@ -491,16 +476,6 @@ pkgs.testers.runNixOSTest {
         # It has not ended, so its record names no reason for that.
         t.assertIn('"oom":null', as_tester(f"compute worker inspect {job_id} --json"))
 
-    with subtest("a planned shutdown checkpoints the running job"):
-        worker.shutdown()
-        worker.start()
-        worker.wait_for_unit("multi-user.target")
-        journal = worker.succeed("journalctl -b -1 -o cat -u compute-queue.service")
-        t.assertIn("Deactivated successfully", journal)
-        t.assertNotIn("Failed with result", journal)
-        worker.wait_for_unit("compute-queue.service")
-        count = wait_for_lines(count + 20)
-
     with subtest("pausing checkpoints and stops the job, also across a reboot"):
         as_tester("compute worker pause")
         worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {job}/log", timeout=90)
@@ -554,6 +529,57 @@ pkgs.testers.runNixOSTest {
         worker.wait_until_succeeds(f"grep -qx cancelled {queue}/{closed}/result", timeout=60)
         as_tester(f"compute worker clean {closed}")
         worker.succeed(f"test -z \"$(ls -d {queue}/{closed} {queue}/.cleaned-* 2>/dev/null)\"")
+
+    with subtest("a planned shutdown checkpoints a job that has no checkpoint yet"):
+        # Without periodic checkpoints, only a stop saves this job.
+        worker.succeed(f"rm {release}")
+        job_id = as_tester(
+            f"compute worker submit --interval 3600 -- ${python} ${queued} {release}"
+        ).strip()
+        job = f"{queue}/{job_id}"
+        task = f"{job}/compute/jobs/task"
+        numbers = f"{job}/work/numbers"
+        wait_for_lines(20)
+        worker.fail(f"test -e {task}/current")
+        # The service has stopped before during this boot.
+        since = worker.succeed("date +%s").strip()
+        worker.shutdown()
+        worker.start()
+        worker.wait_for_unit("multi-user.target")
+        journal = worker.succeed(
+            f"journalctl -b -1 --since @{since} -o cat -u compute-queue.service"
+        )
+        t.assertIn("Deactivated successfully", journal)
+        t.assertNotIn("Failed with result", journal)
+        worker.succeed(f"test -e {task}/current")
+        # The restore sets aside the files as the shutdown left them.
+        worker.wait_until_succeeds(f"test -d {task}/interrupted && test -s {numbers}", timeout=60)
+        wait_for_lines(lines() + 20)
+        output = worker.succeed(f"cat {numbers}").split()
+        t.assertEqual(output, [str(i) for i in range(len(output))])
+
+    with subtest("planned stops publish a fresh pair and roll back later writes"):
+        for marker in ["extra0", "extra1"]:
+            before = pair()
+            # The path unit restarts the service while work is pending.
+            worker.succeed("systemctl stop compute-queue.path compute-queue.service")
+            stopped_cleanly("compute-queue.service")
+            t.assertNotEqual(pair(), before)
+            count = lines()
+            worker.succeed(f"echo stale >> {numbers}", f"touch {job}/work/{marker}")
+            worker.succeed("systemctl start compute-queue.path")
+            worker.wait_for_unit("compute-queue.service")
+            worker.wait_until_succeeds(f"test -e {task}/interrupted/{marker}", timeout=60)
+            worker.succeed(f"test ! -e {job}/work/{marker}")
+            count = wait_for_lines(count + 20)
+        worker.succeed(f"touch {release}")
+        worker.wait_until_succeeds(f"grep -qx completed {job}/result", timeout=60)
+        worker.wait_until_fails("systemctl is-active compute-queue.service")
+        output = worker.succeed(f"cat {numbers}").split()
+        t.assertGreaterEqual(len(output), count)
+        t.assertEqual(output, [str(i) for i in range(len(output))])
+        worker.fail(f"find {job}/work -name 'extra*' | grep .")
+        as_tester(f"compute worker clean {job_id}")
 
     with subtest("queued store paths survive garbage collection until the job ends"):
         payload = worker.succeed("echo hello > /tmp/payload && nix-store --add /tmp/payload").strip()
