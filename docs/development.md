@@ -152,7 +152,7 @@ codeql database analyze /tmp/compute-db --rerun \
 | `src/pace.rs` | When a job is saved next |
 | `src/program.rs` | Whether DMTCP can save a job's program |
 | `src/criu.rs`, `src/cuda.c` | CRIU checkpoints and CUDA state |
-| `src/clock.rs`, `src/compat.rs`, `src/stall.rs` | A restored job's clocks, what changed on its host, and restores that hang |
+| `src/clock.rs`, `src/compat.rs`, `src/sessions.rs`, `src/stall.rs` | A restored job's clocks, what changed on its host, which sessions come back, and restores that hang |
 | `src/bin/compute-keeper.rs`, `src/keeper.rs`, `src/caps.rs` | The CRIU helper that holds capabilities |
 | `src/sys.rs` | What several modules need of the C library |
 | `src/landlock.rs`, `src/gate.rs` | The job sandbox and the SSH forced command |

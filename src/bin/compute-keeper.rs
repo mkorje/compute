@@ -63,6 +63,8 @@ mod keeper;
 #[allow(dead_code)]
 #[path = "../landlock.rs"]
 mod landlock;
+#[path = "../sessions.rs"]
+mod sessions;
 #[path = "../stall.rs"]
 mod stall;
 #[allow(dead_code)]
@@ -683,6 +685,11 @@ impl Warden {
             .any(|&task| task != pid && supervise::is_child(task))
         {
             return Err("CRIU cannot save a process of the job that has lost its parent".into());
+        }
+        if let Some(lost) = sessions::lost(pid, &supervise::descendants_of(pid)?) {
+            return Err(
+                format!("CRIU could not restore the session of process {lost} of the job").into(),
+            );
         }
         for task in tasks {
             match caps::held(task) {
