@@ -174,7 +174,7 @@ fn answer(root: &Path, socket: &UnixStream) -> Result<()> {
 
 // Take the offer KEY, of SIZE bytes.
 fn take(root: &Path, socket: &UnixStream, key: &str, size: u64) -> Result<()> {
-    crate::scheduler::token(key)?;
+    let key = crate::scheduler::token(key)?;
     // Reclaim removes offers only while holding this exclusively.
     let lock = crate::reclaim::upload_lock(root)?;
     lock.lock_shared()?;
@@ -338,7 +338,7 @@ pub fn latest(root: &Path, source: &str) -> io::Result<Option<(PathBuf, PathBuf)
 /// gets, so copy them. The upload takes BYTES of the FREE space. Returns
 /// whether there are any.
 pub fn set_aside(root: &Path, name: &str, key: &str, bytes: u64, free: u64) -> Result<bool> {
-    crate::scheduler::token(key)?;
+    let key = crate::scheduler::token(key)?;
     let lock = crate::reclaim::upload_lock(root)?;
     lock.lock_shared()?;
     let scheduling = queue::scheduling();
@@ -377,7 +377,8 @@ pub fn set_aside(root: &Path, name: &str, key: &str, bytes: u64, free: u64) -> R
 
 /// Whether the upload KEY had files to go by.
 pub fn based(key: &str) -> bool {
-    crate::scheduler::token(key).is_ok() && held(&queue::root(), key).symlink_metadata().is_ok()
+    crate::scheduler::token(key)
+        .is_ok_and(|key| held(&queue::root(), key).symlink_metadata().is_ok())
 }
 
 /// The directory whose files rsync may link into the upload KEY, relative to
@@ -390,8 +391,8 @@ pub fn basis(key: &str) -> String {
 /// such offer. Only one upload can link its files, since a job may later
 /// change them in place.
 pub fn claim(offer: &str, key: &str) -> Result<()> {
-    crate::scheduler::token(offer)?;
-    crate::scheduler::token(key)?;
+    let offer = crate::scheduler::token(offer)?;
+    let key = crate::scheduler::token(key)?;
     let root = queue::root();
     let lock = crate::reclaim::upload_lock(&root)?;
     lock.lock_shared()?;
@@ -410,7 +411,7 @@ pub fn claim(offer: &str, key: &str) -> Result<()> {
 
 /// Remove the offer claimed for the upload KEY, if any.
 pub fn discard(key: &str) -> Result<()> {
-    crate::scheduler::token(key)?;
+    let key = crate::scheduler::token(key)?;
     let claimed = held(&queue::root(), key);
     if claimed.symlink_metadata().is_ok() {
         crate::btrfs::remove(&claimed)?;
@@ -432,7 +433,7 @@ pub fn grant(root: &Path, id: &str) -> Result<String> {
 // Pass the files in the working tree of job ID to a client that names its
 // GRANT.
 fn hand_back(root: &Path, socket: &UnixStream, id: &str, grant: &str) -> Result<()> {
-    crate::scheduler::token(grant)?;
+    let grant = crate::scheduler::token(grant)?;
     let dir = root.join(id);
     let granted = || crate::jobs::read(&dir, GRANT) == grant;
     if !queue::is_id(id) || !granted() {

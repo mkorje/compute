@@ -316,11 +316,12 @@ pub fn kept(origin: &str) -> Option<PathBuf> {
     found.then_some(tree)
 }
 
-fn shared(origin: &str, key: &str) -> Result<()> {
+// ORIGIN and KEY, if they could be an input's origin and an upload's key.
+fn shared<'a>(origin: &'a str, key: &'a str) -> Result<(&'a str, &'a str)> {
     if !queue::is_id(origin) {
         return Err("expected the job ID of an input's origin".into());
     }
-    crate::scheduler::token(key)
+    Ok((origin, crate::scheduler::token(key)?))
 }
 
 /// Make a new tree durable before anything refers to it.
@@ -335,7 +336,7 @@ pub fn sync(path: &Path) -> io::Result<()> {
 /// Stage the inputs this worker keeps for ORIGIN as upload KEY, so that a
 /// job sharing them needs no transfer. Fails if it keeps none.
 pub fn reuse(origin: &str, key: &str) -> Result<()> {
-    shared(origin, key)?;
+    let (origin, key) = shared(origin, key)?;
     let root = queue::root();
     // Reclaim removes kept inputs only while holding this exclusively.
     let lock = crate::reclaim::upload_lock(&root)?;
@@ -364,7 +365,7 @@ pub fn renew(origin: &str) -> io::Result<()> {
 /// Keep a copy of upload KEY, the original inputs of ORIGIN, for later jobs
 /// that share them.
 pub fn keep(origin: &str, key: &str) -> Result<()> {
-    shared(origin, key)?;
+    let (origin, key) = shared(origin, key)?;
     let root = queue::root();
     let lock = crate::reclaim::upload_lock(&root)?;
     lock.lock_shared()?;
