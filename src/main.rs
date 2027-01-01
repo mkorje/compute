@@ -112,7 +112,7 @@ fn agree(criu: bool) -> Result<(), Box<dyn Error>> {
 }
 
 /// What a request for help asks about: None for the overview, or one
-/// command. Help for a job's own command, after "--", is not compute's.
+/// command. Help for the command of a job or of --exec is not compute's.
 fn help_topic<'a>(words: &[&'a str]) -> Option<Option<&'a str>> {
     match words {
         [] | ["--help" | "-h"] | ["help"] => Some(None),
