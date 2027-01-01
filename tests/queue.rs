@@ -15,17 +15,23 @@ fn queue_preserves_arguments_and_never_replays_finished_or_interrupted_commands(
             .env("COMPUTE_CAPACITY", "");
         cmd
     };
+    // With a worker to choose, only its length can refuse the submission.
     let mut receiver = compute()
         .arg("queue-hold")
         .args(["auto", "0"])
+        .env("COMPUTE_WORKERS", "far")
         .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut input = receiver.stdin.take().unwrap();
     input.write_all(&100u64.to_be_bytes()).unwrap();
     input.write_all(b"0\0true\0").unwrap();
     drop(input);
-    assert!(!receiver.wait().unwrap().success());
+    let refused = receiver.wait_with_output().unwrap();
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("truncated submission"), "{error}");
     assert_eq!(fs::read_dir(root.join("pending")).unwrap().count(), 0);
 
     let submit = || {
