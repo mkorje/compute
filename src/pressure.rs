@@ -525,6 +525,8 @@ fn pct(mode: &str, level: Level) -> u64 {
     match (mode, level) {
         ("quiet", Level::Throttle | Level::Park) => 10,
         ("quiet", _) => 25,
+        // This mode takes all spare CPU, also while GPU jobs have to make way.
+        ("unlimited", _) => 100,
         (_, Level::Park) => 25,
         (_, Level::Throttle) => 50,
         _ => 100,
@@ -689,6 +691,7 @@ mod tests {
         );
         assert_eq!(pct("quiet", Run), 25);
         assert_eq!(pct("quiet", Throttle), 10);
+        assert_eq!((pct("background", Park), pct("unlimited", Park)), (25, 100));
     }
     #[test]
     fn a_state_can_tell_that_a_job_took_too_much_vram() {
