@@ -541,6 +541,17 @@ pkgs.testers.runNixOSTest {
         as_tester(f"compute worker clean {job_id}")
         worker.fail(f"test -e {job}")
 
+    with subtest("a snapshot that nobody may enter goes with its job"):
+        closed = as_tester(
+            "compute worker submit --interval 2 -- sh -c 'chmod 600 . && exec sleep 600'"
+        ).strip()
+        task = f"{queue}/{closed}/compute/jobs/task"
+        worker.wait_until_succeeds(f"find {task} -mindepth 2 -name work -perm 600 | grep .", timeout=60)
+        as_tester(f"compute worker cancel {closed}")
+        worker.wait_until_succeeds(f"grep -qx cancelled {queue}/{closed}/result", timeout=60)
+        as_tester(f"compute worker clean {closed}")
+        worker.succeed(f"test -z \"$(ls -d {queue}/{closed} {queue}/.cleaned-* 2>/dev/null)\"")
+
     with subtest("queued store paths survive garbage collection until the job ends"):
         payload = worker.succeed("echo hello > /tmp/payload && nix-store --add /tmp/payload").strip()
         as_tester("compute worker pause")

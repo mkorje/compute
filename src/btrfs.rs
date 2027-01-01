@@ -1,6 +1,6 @@
 //! Prefer native snapshots where supported. Keep supporting old, ordinary work directories.
 use std::{
-    ffi::{CStr, CString, OsStr, c_char, c_int},
+    ffi::{CStr, CString, OsStr, c_char, c_int, c_long, c_ulong},
     fs::{self, File},
     io,
     os::{
@@ -14,14 +14,21 @@ use std::{
     process::Command,
 };
 
-use crate::sys::{O_CLOEXEC, O_NOFOLLOW, O_PATH, openat};
+use crate::sys::{O_CLOEXEC, O_NOFOLLOW, O_PATH, ioctl, openat};
 
 unsafe extern "C" {
+    fn fstatfs(fd: c_int, filesystem: *mut c_long) -> c_int;
     fn unlinkat(dir: c_int, path: *const c_char, flags: c_int) -> c_int;
     fn renameat(from: c_int, old: *const c_char, to: c_int, new: *const c_char) -> c_int;
 }
 
 const AT_REMOVEDIR: c_int = 0x200;
+/// More than a struct statfs holds, which begins with the filesystem's type.
+const STATFS_WORDS: usize = 32;
+const BTRFS_SUPER_MAGIC: c_long = 0x9123_683e;
+const BTRFS_IOC_SUBVOL_GETFLAGS: c_ulong = 0x8008_9419;
+const BTRFS_IOC_SUBVOL_SETFLAGS: c_ulong = 0x4008_941a;
+const BTRFS_SUBVOL_RDONLY: u64 = 1 << 1;
 
 /// How many levels of a tree to remove at once, each of which takes two
 /// descriptors.
@@ -298,12 +305,29 @@ fn destroy(parent: &File, name: &CStr, subvolume_dir: File) -> io::Result<()> {
     }
     // With user_subvol_rm_allowed, deletion still requires write access on
     // the retired subvolume. Callers never remove a published snapshot.
-    run(btrfs()
-        .current_dir(inside(&subvolume_dir))
-        .args(["property", "set", "-ts", ".", "ro", "false"]))?;
+    make_writable(&subvolume_dir)?;
     unseal(&subvolume_dir)?;
     drop(subvolume_dir);
     delete()
+}
+
+// Let the snapshot open as SUBVOLUME be changed. Its mode cannot change before
+// that, and may keep the user from entering it, as the btrfs program would.
+fn make_writable(subvolume: &File) -> io::Result<()> {
+    // The handle is only a path. Whoever could make the snapshot can read it.
+    let dir = File::open(inside(subvolume))?;
+    let mut flags = 0u64;
+    // SAFETY: both pass a live integer of the size that the request names.
+    unsafe {
+        if ioctl(dir.as_raw_fd(), BTRFS_IOC_SUBVOL_GETFLAGS, &raw mut flags) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        flags &= !BTRFS_SUBVOL_RDONLY;
+        if ioctl(dir.as_raw_fd(), BTRFS_IOC_SUBVOL_SETFLAGS, &raw const flags) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Whether an ordinary user may remove subvolumes at ROOT. Check the exact mount
@@ -439,10 +463,13 @@ pub fn native_dir(source: &File) -> io::Result<bool> {
     if meta.ino() != 256 {
         return Ok(false);
     }
-    let mut stat = Command::new("stat");
-    stat.current_dir(inside(source))
-        .args(["-f", "-c", "%T", "."]);
-    Ok(stat.output()?.stdout.trim_ascii() == b"btrfs")
+    // The user may not be allowed to enter it, as the stat program would.
+    let mut filesystem = [0; STATFS_WORDS];
+    // SAFETY: the array is larger than the C library's struct statfs.
+    if unsafe { fstatfs(source.as_raw_fd(), filesystem.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(filesystem[0] == BTRFS_SUPER_MAGIC)
 }
 
 /// Copy the open directory SOURCE to TARGET without looking up its path
@@ -542,6 +569,23 @@ mod tests {
         assert!(entered.is_err());
         removed.unwrap();
         assert_eq!(kept, 0o500);
+    }
+
+    #[test]
+    fn a_read_only_snapshot_that_nobody_may_enter_goes_too() {
+        let root = scratch("closed-snapshot");
+        // Only Btrfs has snapshots, and users cannot always remove them.
+        if deletable(&root).is_ok_and(|yes| yes) {
+            let (work, saved) = (root.join("work"), root.join("saved"));
+            create(&work, None).unwrap();
+            for mode in [0o600, 0o400] {
+                fs::set_permissions(&work, fs::Permissions::from_mode(mode)).unwrap();
+                snapshot(&work, &saved, true).unwrap();
+                remove(&saved).unwrap();
+                assert!(!saved.exists());
+            }
+        }
+        remove(&root).unwrap();
     }
 
     #[test]

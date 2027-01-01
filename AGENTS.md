@@ -242,7 +242,7 @@ there and out of the repository, which should suit any fleet.
   decides how deep its tree goes, so never keep a directory open for each
   level: removal lifts what lies deep up to the top of the tree. A directory
   whose mode forbids removal gets another through its open handle, never by
-  path. A running job can swap its tree for a symlink, so never rsync from a
+  path, and no helper program may have to enter it. A running job can swap its tree for a symlink, so never rsync from a
   live job tree.
   Snapshots copy through an O_NOFOLLOW handle instead. Without a native
   Btrfs snapshot, the copy locks the job's freeze file, and its drain
