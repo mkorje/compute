@@ -33,6 +33,10 @@ there and out of the repository, which should suit any fleet.
   --host is a placement constraint.
 - src/help.rs holds a help page for each user command. Give every new
   command or option one, since `compute help` lists only those pages.
+- A command that changes something finishes its work even if nobody reads its
+  output any more, as with `| head -1`. src/main.rs therefore replaces
+  `println!` and its like for every module. Where such a command writes to
+  standard output in another way, ignore a broken pipe too.
 - src/gate.rs is the forced command for client and dispatch keys. It runs
   only the compute commands, rsync server paths and nix-daemon --stdio that
   the peer uses, without a shell. It lists the actions of `scheduler`,
