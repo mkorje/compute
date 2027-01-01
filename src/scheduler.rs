@@ -248,7 +248,7 @@ pub fn hold(
 ) -> Result<String> {
     let root = queue::root();
     let settle = |input: Input| {
-        input.offer.map_or(Ok(()), token)?;
+        input.offer.map(token).transpose()?;
         // rsync syncs only the files it receives, not the links.
         if crate::offer::based(input.key) {
             transfer::sync(&root)?;
@@ -279,9 +279,9 @@ pub fn hold(
 // Invalid dependency references can reject a submission after the input
 // transfer. Only remove unused upload directories with valid tokens.
 pub fn discard_upload(key: &str) {
-    if token(key).is_err() {
+    let Ok(key) = token(key) else {
         return;
-    }
+    };
     let path = queue::root().join(format!(".upload-{key}"));
     if path.symlink_metadata().is_ok_and(|m| m.is_dir())
         && let Err(e) = crate::btrfs::remove(&path)
@@ -375,11 +375,12 @@ pub fn ssh_with(host: &str, options: &[&str]) -> Command {
     cmd
 }
 
-pub fn token(s: &str) -> Result<()> {
+/// S, if it could be the token of an upload or a delivery.
+pub fn token(s: &str) -> Result<&str> {
     if !queue::is_token(s) {
         return Err("invalid delivery token".into());
     }
-    Ok(())
+    Ok(s)
 }
 
 // The worker keeps an uncollected result safe from retention until acknowledged.
@@ -390,7 +391,7 @@ pub fn worker(action: &str, id: &str, key: &str, extra: &[String]) -> Result<()>
     if !queue::is_id(id) {
         return Err("invalid job id".into());
     }
-    token(key)?;
+    let key = token(key)?;
     let dir = queue::root().join(id);
     if action == "queue-deliver" {
         let data = queue::payload()?;
@@ -568,7 +569,7 @@ pub fn snapshot(id: &str) -> Result<&'static str> {
     let Some((host, key)) = assigned.split_once(' ') else {
         return Err("the job has not reached a worker yet".into());
     };
-    token(key)?;
+    let key = token(key)?;
     let control = |args: &[&str]| {
         ssh(host)
             .args(["worker-control", id, key])
@@ -611,7 +612,7 @@ pub fn grant(id: &str, host: &str) -> Result<String> {
     let Some((_, key)) = assigned.split_once(' ').filter(|(h, _)| *h == host) else {
         return Err(format!("the job did not run on {host}").into());
     };
-    token(key)?;
+    let key = token(key)?;
     let reply = ssh(host)
         .args(["worker-control", id, key, "grant", id])
         .output()?;
@@ -852,7 +853,7 @@ fn dispatch(dir: &Path, id: &str, fleet: &mut select::Fleet, contact: &mut Conta
         if !workers()?.iter().any(|h| h == host) {
             return Err(removed(host).into());
         }
-        token(key)?;
+        let key = token(key)?;
         if !dir.join("result").exists() {
             successor = stuck(dir, id, host, target, fleet)?;
             let verb = match successor {
@@ -1059,7 +1060,7 @@ pub fn clean(id: &str) -> Result<()> {
     if let Some((host, key)) = read(&dir, "assigned").split_once(' ') {
         // Never block all submissions and dispatch on a disconnected worker.
         drop(unpinned()?);
-        token(key)?;
+        let key = token(key)?;
         if !ssh(host)
             .args(["worker-control", id, key, "clean", id])
             .stdout(Stdio::null())
@@ -1148,7 +1149,7 @@ pub fn route(args: &[&str], worker: Option<&str>) -> Result<bool> {
             if !inventory.iter().any(|h| h == host) {
                 return Err(removed(host).into());
             }
-            token(key)?;
+            let key = token(key)?;
             // The assignment is durable before the worker receives the command.
             // A follower started at submission may arrive in that window.
             if action == "follow" && read(&dir, "progress").is_empty() {
@@ -1198,7 +1199,7 @@ pub fn route(args: &[&str], worker: Option<&str>) -> Result<bool> {
 }
 
 pub fn control(id: &str, key: &str, args: Vec<std::ffi::OsString>) -> Result<()> {
-    token(key)?;
+    let key = token(key)?;
     if !queue::is_id(id)
         || args.len() > 3
         || args.get(1).is_none_or(|s| s != id)
