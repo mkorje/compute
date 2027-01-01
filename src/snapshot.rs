@@ -61,9 +61,9 @@ pub fn restore_work(dir: &Path, work: &Path) -> io::Result<()> {
         if previous.try_exists()? {
             crate::btrfs::remove(&previous)?;
         }
-        fs::rename(work, previous)?;
+        crate::btrfs::move_dir(work, &previous)?;
     }
-    fs::rename(restored, work)?;
+    crate::btrfs::move_dir(&restored, work)?;
     File::open(work.parent().unwrap())?.sync_all()
 }
 
@@ -1192,6 +1192,34 @@ mod tests {
         assert!(dir.join("current/work").exists());
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_working_tree_that_forbids_changes_is_restored_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("compute-closed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (dir, work) = (root.join("task"), root.join("work"));
+        fs::create_dir_all(dir.join("current")).unwrap();
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("data"), "saved").unwrap();
+        let mode = |mode| fs::set_permissions(&work, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o555);
+        save_work(&work, &dir.join("current/work")).unwrap();
+        mode(0o755);
+        fs::write(work.join("data"), "later").unwrap();
+        // Each restore moves one such tree in, and the next one moves it away.
+        let restored = [0o500, 0o555].map(|before| {
+            mode(before);
+            restore_work(&dir, &work).map_err(|err| err.to_string())
+        });
+        let found = (
+            fs::read_to_string(work.join("data")).unwrap(),
+            work.metadata().unwrap().permissions().mode() & 0o777,
+        );
+        crate::btrfs::remove(&root).unwrap();
+        assert_eq!(restored, [Ok(()), Ok(())]);
+        assert_eq!(found, ("saved".into(), 0o555));
     }
 
     #[test]

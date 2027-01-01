@@ -603,11 +603,11 @@ pub fn store(
     let native = crate::btrfs::use_native(&root)?;
     if let Some(source) = source {
         if route.is_some() && crate::btrfs::native(&source)? {
-            fs::rename(source, dir.join("work"))?;
+            crate::btrfs::move_dir(&source, &dir.join("work"))?;
         } else if native {
             crate::btrfs::create(&dir.join("work"), Some(&source))?;
         } else {
-            fs::rename(source, dir.join("work"))?;
+            crate::btrfs::move_dir(&source, &dir.join("work"))?;
         }
     } else if native {
         crate::btrfs::create(&dir.join("work"), None)?;
