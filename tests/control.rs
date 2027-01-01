@@ -1661,6 +1661,32 @@ fn a_draining_worker_finishes_started_jobs_and_returns_the_rest() {
     assert!(q.0.join("paused").exists() && !q.0.join("draining").exists());
 }
 
+#[test]
+fn a_draining_worker_keeps_a_job_between_two_attempts() {
+    let q = Queue::new("attempts");
+    let key = "a".repeat(32);
+    let poll = |id: &str| String::from_utf8(q.run(&["queue-poll", id, &key]).stdout).unwrap();
+    let submit = |args: &[&str]| {
+        let (id, dir) = q.submit(&[args, &["--", "true"]].concat());
+        fs::write(dir.join("delivery"), &key).unwrap();
+        (id, dir)
+    };
+    let (fresh, _) = submit(&["--no-checkpoint"]);
+    // As after a failed attempt, whose working tree the next one goes on in.
+    let (failed, dir) = submit(&["--retries", "1", "--no-checkpoint"]);
+    fs::write(dir.join("retries"), "1").unwrap();
+    // As after a stop, with a checkpoint that only this worker has.
+    let (stopped, dir) = submit(&[]);
+    fs::write(dir.join("started"), "").unwrap();
+    fs::create_dir_all(dir.join("compute/jobs/task")).unwrap();
+    fs::write(dir.join("compute/jobs/task/ckpt.dmtcp"), "").unwrap();
+    q.run(&["drain"]);
+    assert_eq!(poll(&fresh), "withdrawn normal\n");
+    assert_eq!(poll(&failed), "pending retrying\n");
+    assert_eq!(poll(&stopped), "pending running / recovering\n");
+    assert!(q.0.join("draining").exists());
+}
+
 /// `queue-reboot` with ARGS, which looks at the queue without a pause.
 fn reboot(q: &Queue, args: &[&str]) -> Child {
     q.compute(&[&["queue-reboot"], args].concat())
