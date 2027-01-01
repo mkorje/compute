@@ -164,9 +164,10 @@ there and out of the repository, which should suit any fleet.
   DMTCP is no error. Errors that follow each other form a run that keeps the
   time of its first, and the scheduler announces each run once. Checkpoints
   that fail now and then must not flood anyone, nor hide it when they later
-  fail for good. An array goes by how many of its elements' checkpoints
-  fail, so that neither one that always fails nor one that ended hides it
-  when the others begin to.
+  fail for good. A job that cannot start again begins a run of its own each
+  time, and neither kind hides the other. An array goes by how many of its
+  elements' checkpoints fail, so that neither one that always fails nor one
+  that ended hides it when the others begin to.
 - The scheduler asks for them with more arguments to queue-poll, which
   workers have always ignored if they do not know them. An answer without
   those arguments must stay as it was, since an older scheduler takes all of

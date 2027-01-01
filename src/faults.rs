@@ -10,7 +10,8 @@
 //! What made one checkpoint fail, such as a full disk, usually fails the
 //! next ones too. Faults that follow each other therefore form a run, which
 //! the scheduler announces once. Checkpoints that fail now and then belong
-//! to the same run, but not ones that fail for good after others worked.
+//! to the same run, but not ones that fail for good after others worked. A
+//! job that cannot start again has a run of its own each time.
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
@@ -29,6 +30,9 @@ pub const CALM: Duration = Duration::from_secs(6 * 3600);
 /// So do checkpoints that worked once more and have then failed for this
 /// long. A run must not hide that they no longer work at all.
 pub const LASTING: Duration = Duration::from_secs(3 * 3600);
+/// Begins a fault that keeps the job from running at all. That is not for the
+/// run of its failed checkpoints to hide, or the other way round.
+const STUCK: &str = "the job cannot start again yet: ";
 /// The most characters of an error to pass on. The job's log has the rest.
 const LONGEST: usize = 240;
 /// Asks a worker to add a job's fault to its answer about the job. A worker
@@ -84,6 +88,10 @@ impl Record {
             why: parts.next()?.to_owned(),
         })
     }
+
+    fn stuck(&self) -> bool {
+        self.why.starts_with(STUCK)
+    }
 }
 
 /// Whether the job in DIR has saved a checkpoint since THEN.
@@ -94,9 +102,11 @@ fn saved_since(dir: &Path, then: u64) -> bool {
         .any(|checkpoint| checkpoint.taken > Some(then))
 }
 
-fn note(dir: &Path, why: &str, now: u64) -> io::Result<()> {
-    let (since, failing) = match Record::read(dir) {
+/// Record WHY at NOW, as the first of a run if it is a NEW one.
+fn note(dir: &Path, why: &str, now: u64, new: bool) -> io::Result<()> {
+    let (since, failing) = match Record::read(dir).filter(|_| !new) {
         None => (now, now),
+        Some(record) if record.stuck() != why.starts_with(STUCK) => (now, now),
         Some(record) => {
             let passed =
                 |since: u64, time: Duration| now.saturating_sub(since) >= time.as_millis() as u64;
@@ -116,12 +126,21 @@ fn note(dir: &Path, why: &str, now: u64) -> io::Result<()> {
 /// Note in the job's directory DIR what went wrong with a checkpoint. Only
 /// the drain does so.
 pub fn record(dir: &Path, why: &str) {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let now = now.map_or(0, |now| now.as_millis() as u64);
     // The log has it in any case, and the next fault tries again.
-    if let Err(error) = note(dir, why, now) {
+    if let Err(error) = record_at(dir, why, SystemTime::now(), false) {
         eprintln!("compute: cannot record a checkpoint error: {error}");
     }
+}
+
+/// The same once the job in DIR has kept failing to start again, with ERROR
+/// AT a time. NEW says that it has run since the last one.
+pub fn record_stuck(dir: &Path, error: &str, at: SystemTime, new: bool) -> io::Result<()> {
+    record_at(dir, &format!("{STUCK}{error}"), at, new)
+}
+
+fn record_at(dir: &Path, why: &str, at: SystemTime, new: bool) -> io::Result<()> {
+    let at = at.duration_since(UNIX_EPOCH);
+    note(dir, why, at.map_or(0, |at| at.as_millis() as u64), new)
 }
 
 /// Leave a fault for the drain of this unit, from a process that cannot
@@ -243,7 +262,7 @@ mod tests {
     impl Job {
         /// Fail a checkpoint, and return the hour that its run began.
         fn fails(&self, hour: f64) -> f64 {
-            note(&self.0, "disk full", (hour * 3.6e6) as u64).unwrap();
+            note(&self.0, "disk full", (hour * 3.6e6) as u64, false).unwrap();
             Record::read(&self.0).unwrap().since as f64 / 3.6e6
         }
 
@@ -307,6 +326,28 @@ mod tests {
         // Once is enough.
         assert_eq!(job.fails(10.5), 6.5);
         assert_eq!(job.fails(50.), 6.5);
+    }
+
+    #[test]
+    fn a_job_that_cannot_run_is_no_checkpoint_that_fails() {
+        let job = Job(scratch("faults-stuck"));
+        let stuck = |hour: f64, new| {
+            let at = (hour * 3.6e6) as u64;
+            note(&job.0, &format!("{STUCK}no memory"), at, new).unwrap();
+            Record::read(&job.0).unwrap().since as f64 / 3.6e6
+        };
+        assert_eq!(job.fails(1.), 1.);
+        // Even if nothing counted the attempts before.
+        assert_eq!(stuck(1.5, false), 1.5);
+        assert_eq!(stuck(1.75, false), 1.5);
+        assert_eq!(stuck(50., false), 1.5);
+        // It ran for a while, without a checkpoint.
+        assert_eq!(stuck(51., true), 51.);
+        assert_eq!(stuck(60., false), 51.);
+        // It runs, but its checkpoints still fail.
+        assert_eq!(job.fails(60.5), 60.5);
+        assert_eq!(job.fails(61.), 60.5);
+        assert_eq!(stuck(61.5, true), 61.5);
     }
 
     #[test]

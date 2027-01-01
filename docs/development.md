@@ -140,7 +140,7 @@ codeql database analyze /tmp/compute-db --rerun \
 | `src/sweep.rs` | What runs of commands that differ only in numbers tell about another |
 | `src/events.rs` | What happened to jobs and workers, and running a command for it |
 | `src/stats.rs` | What finished jobs used, added up |
-| `src/faults.rs` | What went wrong with a job's checkpoints |
+| `src/faults.rs` | What went wrong with a job's checkpoints, or why it cannot start again |
 | `src/queue.rs`, `src/supervise.rs`, `src/jobs.rs` | The worker's queue, its processes, job records and controls |
 | `src/queue/drain.rs`, `src/queue/admit.rs` | Claiming, running and watching jobs, and what may start |
 | `src/queue/pause.rs`, `src/queue/evict.rs` | Pausing, parking and freezing a job, and which jobs make way when memory runs short |

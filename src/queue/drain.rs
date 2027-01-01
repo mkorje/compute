@@ -57,20 +57,22 @@ fn start_failed(root: &Path, id: &str, error: &str) -> Result<()> {
         .parse::<u32>()
         .unwrap_or(0)
         + 1;
+    let at = SystemTime::now();
     // A full disk can be why it failed.
     with_room(&dir, || {
         let pending = File::open(root.join("pending"))?;
         pending.lock()?;
-        // The count comes last, since tests and readers take it as the signal.
         publish(&dir, "start_error", error.as_bytes())?;
+        if attempts >= 3 && begun(&dir) {
+            crate::faults::record_stuck(&dir, &error, at, attempts == 3)?;
+        }
+        // The count comes last, since tests and readers take it as the signal,
+        // and the fault above must not go missing once it has counted.
         publish(&dir, "start_failures", attempts.to_string().as_bytes())?;
         let delay = match attempts {
             1 => 2,
             2 => 10,
-            _ if begun(&dir) => {
-                crate::faults::record(&dir, &format!("the job cannot start again yet: {error}"));
-                300
-            }
+            _ if begun(&dir) => 300,
             _ if dir.join("delivery").exists() => {
                 return Ok(publish(&dir, "unstartable", b"")?);
             }

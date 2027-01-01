@@ -213,9 +213,10 @@ again](jobs.md#time-limits-and-retries) after three attempts.
 Errors that follow each other make one event, however often they repeat, and
 so do checkpoints that fail only now and then. The job gets another event
 for an error after checkpoints have worked for six hours, or once they have
-failed for three hours in a row after one that worked. A job that ends, for
-example since none of its checkpoints can be restored, has the event of a
-finished job instead.
+failed for three hours in a row after one that worked. A job that cannot
+start again gets an event each time, and another one if its checkpoints then
+fail once it runs. A job that ends, for example since none of its checkpoints
+can be restored, has the event of a finished job instead.
 
 What fails a checkpoint of one element of an array, such as a full disk,
 often fails those of the others. Each element has an event of its own, but
