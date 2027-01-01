@@ -206,7 +206,7 @@ fn make_room(root: &Path, scheduler: bool, failed: &mut bool) -> io::Result<()> 
         if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        let lock = match File::open(&dir) {
+        let lock = match crate::queue::open_job(&dir) {
             Ok(lock) => lock,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {

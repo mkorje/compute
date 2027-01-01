@@ -8,7 +8,9 @@ use crate::storage::Space;
 
 use super::drain::failed_dumps;
 use super::evict::{KEPT, OUTGROWN, outgrown};
-use super::{DRAINING, Result, Submission, begun, ids, load, now, parking, read_job_file};
+use super::{
+    DRAINING, Result, Submission, begun, ids, load, now, open_job, parking, read_job_file,
+};
 
 /// Which jobs a worker still starts.
 #[derive(Clone, Copy, PartialEq)]
@@ -323,7 +325,7 @@ pub(super) fn queued(root: &Path) -> Result<Vec<Queued>> {
     let mut jobs = Vec::new();
     for id in ids(&root.join("pending"))? {
         let dir = root.join(&id);
-        let lock = File::open(&dir)?;
+        let lock = open_job(&dir)?;
         let job = load(&dir)?;
         let lock = match lock.try_lock() {
             Ok(()) => Some(lock),
