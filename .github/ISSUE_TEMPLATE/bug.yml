@@ -1,0 +1,36 @@
+name: Bug report
+description: Something does not work as it should
+type: Bug
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Please report a security problem
+        [privately](https://github.com/mkorje/compute/security/advisories/new)
+        instead.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happens, and what should happen instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can it be reproduced?
+      description: The commands and settings that lead to it, or what you know if it is rare.
+  - type: input
+    id: revision
+    attributes:
+      label: Revision of compute
+      description: The commit in your flake.lock. compute has no releases yet.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Logs and system
+      description: >-
+        What `compute logs` and `compute inspect` say about the job, or the
+        service's journal, and the kernel, GPU and driver if they matter. Remove
+        anything private, such as host names and keys.
