@@ -84,7 +84,8 @@ impl Metadata {
             "preflight" if val == "0" => self.preflight = Some(0),
             "preflight" => self.preflight = Some(seconds(val)?),
             "priority" if matches!(val, "high" | "normal" | "low") => self.priority = val.into(),
-            _ => return Err("invalid job option or priority".into()),
+            "priority" => return Err("expected high, normal or low".into()),
+            _ => return Err("invalid job option".into()),
         }
         Ok(())
     }
