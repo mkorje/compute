@@ -168,8 +168,8 @@ codeql database analyze /tmp/compute-db --rerun \
 | `nix/*-test.nix`, `nix/check.nix` | NixOS virtual machine tests and the module check |
 | `tests/control.rs`, `tests/queue.rs`, `tests/keeper.rs`, `tests/parking.rs`, `tests/cuda.rs`, `tests/events.rs`, `tests/counts.rs`, `tests/top.rs` | Local scheduling, queue, keeper, GPU parking, CUDA helper, event, count and live view tests |
 
-[AGENTS.md](../AGENTS.md) records design decisions and invariants in more
-detail.
+[AGENTS.md](../AGENTS.md) records what each part has to keep to, and
+[design.md](design.md) what has been decided.
 
 ## Tests
 
