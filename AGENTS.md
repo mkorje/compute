@@ -562,7 +562,9 @@ there and out of the repository, which should suit any fleet.
   experiments/images has the measurements, also for CRIU's compression and
   for incremental images, which compute leaves alone.
 - flake.nix patches CRIU to open some directories with O_PATH, so that the
-  job sharing its Landlock domain need not list every directory.
+  job sharing its Landlock domain need not list every directory. It also
+  patches how a restore waits for zombies, or it could wait forever for one
+  that has yet to come to its new parent.
 - DMTCP checkpoints a CUDA process only after the driver moves its state
   into host memory, and a restarted image cannot restore GPU state. CRIU
   can. experiments/cuda records the evidence.

@@ -52,12 +52,20 @@
       # A process in the session of one that has exited starts below a helper
       # of CRIU's, which then exits. The job's first process adopts it only if
       # it is a subreaper by then, and CRIU sets that at the end.
+      # A process that waits for a zombie to come to it looks again only once
+      # another process counts itself out of a stage of the restore. But one
+      # that exits has done so before, and if the rest have too, nothing ever
+      # wakes it. So have it look again every 10 ms.
       criu = pkgs.criu.overrideAttrs (old: {
         postPatch = (old.postPatch or "") + ''
           substituteInPlace criu/cr-restore.c --replace-fail \
             'pr_info("Calling restore_sid() for init\n");' \
             'if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) { goto err; }
              pr_info("Calling restore_sid() for init\n");'
+          substituteInPlace criu/pie/restorer.c --replace-fail \
+            'futex_wait_while_eq(&task_entries_local->nr_in_progress, nr_in_progress);' \
+            'sys_futex((uint32_t *)&task_entries_local->nr_in_progress.raw.counter, FUTEX_WAIT,
+                       nr_in_progress, &(struct timespec){ .tv_nsec = 10000000 }, NULL, 0);'
           substituteInPlace criu/mount.c --replace-fail \
             'fd = open("/", O_RDONLY | O_DIRECTORY);' \
             'fd = open("/", O_PATH | O_DIRECTORY);'
