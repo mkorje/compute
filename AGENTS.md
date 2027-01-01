@@ -55,6 +55,10 @@ All client jobs go through one scheduler.
   `worker` and `worker-control` for each role, so extend it with any new
   remote command or action. Keys in scheduler.eventKeys have a role that can
   only read events and counts, since they lie unprotected on clients.
+- CodeQL learns from .github/codeql/extensions which functions take input
+  from another host, a local user or a job, and which checks make it safe.
+  Update it with them, as docs/development.md#code-scanning describes, and
+  check such input before it becomes part of a path or a command.
 - src/batch.rs expands arrays and resolves dependencies on the scheduler.
   Hold its lock while listing jobs for dispatch, staging a submission or
   removing results. A journal protects against dispatching a partial
