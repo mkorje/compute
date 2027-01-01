@@ -749,19 +749,27 @@ fn retire(dir: &Path) -> io::Result<()> {
             continue;
         };
         let kept = !s.starts_with('.') && (number == current || Some(number) == previous);
-        if !kept && item.file_type()?.is_dir() {
-            // Mark it partial first, since its removal can be interrupted.
-            let partial = images.join(format!(".{number}"));
-            if !s.starts_with('.') {
-                if partial.try_exists()? {
-                    crate::btrfs::remove(&partial)?;
-                }
-                fs::rename(item.path(), &partial)?;
-            }
-            crate::btrfs::remove(&partial)?;
+        if kept || !item.file_type()?.is_dir() {
+            continue;
+        }
+        if s.starts_with('.') {
+            crate::btrfs::remove(&images.join(format!(".{number}")))?;
+        } else {
+            discard_generation(&images, number, &item.path())?;
         }
     }
     Ok(())
+}
+
+/// Remove generation NUMBER of IMAGES, in PATH. Mark it partial first, since
+/// its removal can be interrupted.
+fn discard_generation(images: &Path, number: u64, path: &Path) -> io::Result<()> {
+    let partial = images.join(format!(".{number}"));
+    if partial.try_exists()? {
+        crate::btrfs::remove(&partial)?;
+    }
+    fs::rename(path, &partial)?;
+    crate::btrfs::remove(&partial)
 }
 
 /// Lists the checksums of a generation's images.
@@ -889,7 +897,7 @@ pub fn choose(dir: &Path, rejected: Option<&str>) -> Result<()> {
     eprintln!("compute: {why}");
     crate::faults::leave(&why);
     point_to(dir, other)?;
-    crate::btrfs::remove(&images.join(newest.to_string()))?;
+    discard_generation(&images, newest, &images.join(newest.to_string()))?;
     Ok(())
 }
 
@@ -1680,6 +1688,21 @@ mod tests {
         assert_eq!(current(&task).unwrap(), 4);
         assert!(choose(&task, Some("4")).is_err());
         fs::remove_dir_all(task).unwrap();
+    }
+
+    #[test]
+    fn a_rejected_generation_is_marked_partial_before_it_goes() {
+        let task = env::temp_dir().join(format!("compute-criu-partial-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&task);
+        for n in ["3", "4"] {
+            fs::create_dir_all(task.join("images").join(n)).unwrap();
+        }
+        symlink("images/4", task.join("current")).unwrap();
+        let removed = File::open(task.join("images/4")).unwrap();
+        choose(&task, Some("4")).unwrap();
+        let name = crate::snapshot::last_name(&removed);
+        fs::remove_dir_all(task).unwrap();
+        assert_eq!(name, ".4");
     }
 
     #[test]

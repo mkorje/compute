@@ -393,7 +393,9 @@ there and out of the repository, which should suit any fleet.
 - src/snapshot.rs restores the newest whole set that passes gzip's check,
   falling back to the one before. It removes newer and partial sets before
   a restore, and retires all but the last two whole sets once a newer one
-  is durable.
+  is durable. Rename a checkpoint before you remove it, as `discard` there and
+  `discard_generation` in src/criu.rs do. A stop can interrupt the removal, and
+  what is left could pass for a whole checkpoint of fewer processes.
 - With worker.snapshotWork, on by default, it also pairs each image with a
   copy of the working tree, using a DMTCP RESUME hook, a Unix socket and
   reflinks or Btrfs snapshots. Roll back only managed work directories.
