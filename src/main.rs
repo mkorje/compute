@@ -115,7 +115,7 @@ fn agree(criu: bool) -> Result<(), Box<dyn Error>> {
 /// command. Help for a job's own command, after "--", is not compute's.
 fn help_topic<'a>(words: &[&'a str]) -> Option<Option<&'a str>> {
     match words {
-        [] | ["--help" | "-h"] | ["help"] => Some(None),
+        [] | ["--help" | "-h"] | ["help"] | ["help", "--help" | "-h", ..] => Some(None),
         ["help", topic, ..] => Some(Some(topic)),
         ["scheduler" | "worker", rest @ ..]
             if rest.first().is_some_and(|w| help::find(w).is_some()) =>

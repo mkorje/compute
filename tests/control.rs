@@ -1011,6 +1011,8 @@ fn help_lists_every_command_and_a_bad_call_shows_its_usage() {
     assert!(page.contains("--preflight DURATION"), "{page}");
     assert_eq!(text(compute(&["submit", "--gpu", "--help"])), page);
     assert_eq!(text(compute(&["worker", "submit", "--help"])), page);
+    assert_eq!(text(compute(&["help", "submit", "--help"])), page);
+    assert_eq!(text(compute(&["help", "--help"])), overview);
     let bad = compute(&["logs"]);
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("usage: compute logs [-f] ID"));
