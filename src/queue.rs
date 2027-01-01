@@ -158,8 +158,8 @@ pub fn read_job_text(path: &Path) -> io::Result<String> {
     String::from_utf8(read_job_file(path)?).map_err(io::Error::other)
 }
 
-/// Sync a directory that a job can replace with a symlink or a FIFO.
-pub fn sync_job_dir(path: &Path) -> io::Result<()> {
+/// Open a directory that a job can replace with a symlink or a FIFO.
+pub fn open_job_dir(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let dir = OpenOptions::new()
         .read(true)
@@ -171,7 +171,12 @@ pub fn sync_job_dir(path: &Path) -> io::Result<()> {
             path.display()
         )));
     }
-    dir.sync_all()
+    Ok(dir)
+}
+
+/// Sync such a directory.
+pub fn sync_job_dir(path: &Path) -> io::Result<()> {
+    open_job_dir(path)?.sync_all()
 }
 
 /// The current time, in seconds since the Unix epoch.

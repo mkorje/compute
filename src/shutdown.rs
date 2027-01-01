@@ -138,8 +138,9 @@ pub fn periodic(runtime: &Path) -> Result<bool, Box<dyn Error>> {
 }
 
 /// Request a checkpoint from the job registered in RUNTIME and wait until it
-/// is published, until DMTCP makes no more progress with it, or, except for
-/// a CRIU job, until MEANWHILE fails.
+/// is published, until neither its images nor the copy of the job's files have
+/// grown for a while, except while the disk takes them, or, unless it is a CRIU
+/// job, until MEANWHILE fails.
 pub fn request(
     runtime: &Path,
     meanwhile: &mut dyn FnMut() -> Result<(), Box<dyn Error>>,
@@ -174,6 +175,7 @@ pub fn request(
     let previous = identity(&newest(&dir)?);
     let mut deadline = Instant::now() + patience();
     let mut progress = written(&images);
+    let mut copied = crate::snapshot::copied(&images);
     let mut accepted = false;
     let mut refusal = String::new();
     while port_file.exists() {
@@ -216,6 +218,17 @@ pub fn request(
         }
         meanwhile()?;
         if Instant::now() >= deadline {
+            // The job's files are copied once its images are written. Measuring
+            // the copy can take a while, so look only now whether it has grown.
+            // Nobody can see how far the sync after that has come.
+            if paired && !stopping() {
+                let now = crate::snapshot::copied(&images);
+                if now != copied || crate::snapshot::syncing(&images) {
+                    copied = now;
+                    deadline = Instant::now() + patience();
+                    continue;
+                }
+            }
             if let Some(name) = outsider() {
                 return Err(format!("the job runs {name}, which DMTCP cannot save").into());
             }

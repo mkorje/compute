@@ -443,10 +443,11 @@ there and out of the repository, which should suit any fleet.
 - src/shutdown.rs requests a fresh image before planned stops. DMTCP can
   acknowledge a checkpoint before the writer finishes, so wait for
   publication. It refuses requests during a periodic checkpoint, so retry.
-  Wait for as long as the image grows, except in a planned stop. The drain's
-  watch loop stands still meanwhile, so `save` in src/queue/drain.rs keeps up
-  what cannot wait that long: cancellation, the time limit, the disk reserve
-  and memory.
+  Wait for as long as the image grows, and then the copy of the working tree,
+  except in a planned stop. The sync after that shows no progress, so the
+  supervisor locks the slot while the disk is at work. The drain's watch loop
+  stands still meanwhile, so `save` in src/queue/drain.rs keeps up what cannot
+  wait that long: cancellation, the time limit, the disk reserve and memory.
 - src/pace.rs spaces the periodic checkpoints of both engines. Each
   checkpoint records how long the job stood still for it, which its next
   interval follows unless the user set one. A plus sign before the interval
