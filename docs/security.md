@@ -4,6 +4,13 @@ compute is built for one person or a small trusted group running their
 own code on their own machines. It limits what a buggy or runaway job can
 damage. It is not designed to contain a hostile user.
 
+## Reporting a security problem
+
+Report it [privately on GitHub](https://github.com/mkorje/compute/security/advisories/new),
+not in a public issue or pull request. Say which revision of compute you run,
+what someone needs in order to use the problem, such as a client key or a
+running job, and what they gain.
+
 ## Who can do what
 
 | Holder | Can |
