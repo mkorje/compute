@@ -261,6 +261,8 @@ pub(super) struct Monitor {
     // Once a job is parked its memory looks free. Retain what each of its
     // processes held before that until resume or until they have exited.
     parked: Vec<(u32, f64)>,
+    // Whether the last decision was to keep the job off the device.
+    wanted: bool,
     // What they held in the last sample that could tell.
     own: Vec<(u32, f64)>,
     // What other programs held before the job took any, or less if some of
@@ -293,6 +295,7 @@ impl Default for Monitor {
             workload: Path::new(crate::resources::SLICE).join("compute-gpu.service/workload"),
             proc: "/proc".into(),
             parked: Vec::new(),
+            wanted: false,
             own: Vec::new(),
             others_mib: None,
             plays: 0,
@@ -575,7 +578,13 @@ impl Monitor {
         {
             self.own.clone_from(&p.own);
         }
-        let required = (total(&self.parked) - own).max(0.);
+        // A job that was free to return may be back, and would count twice if
+        // the processes could not be read.
+        let required = if p.is_none() && !self.wanted {
+            0.
+        } else {
+            (total(&self.parked) - own).max(0.)
+        };
         let high = |value: Option<f64>, threshold: Option<f64>| {
             threshold.is_some_and(|max| value.is_none_or(|n| n >= max))
         };
@@ -595,6 +604,7 @@ impl Monitor {
             Response::default()
         };
         let wanted = response.0 == Level::Park;
+        self.wanted = wanted;
         let response = if high(temp, limits.temp) {
             Response(Level::Hold, "gpu-temperature")
         } else {
@@ -974,6 +984,31 @@ mod tests {
         assert_eq!(sample("5120", 0.), Level::Run);
     }
 
+    #[test]
+    fn a_failed_reading_does_not_count_a_returned_job_twice() {
+        let mut m = Monitor::default();
+        let mut sample = |free: &str, own_mib: Option<f64>| {
+            let processes = own_mib.map(|mib| Processes {
+                own: vec![(11, mib)],
+                ..Default::default()
+            });
+            let limits = Limits {
+                reserve: Some(1024.),
+                ..Default::default()
+            };
+            let reading = m.evaluate(Device::parse(free), processes, true, "background", limits);
+            reading.response.0
+        };
+        assert_eq!(sample("500", Some(4096.)), Level::Park);
+        // Until there is room for the job, a reading that fails changes nothing.
+        assert_eq!(sample("4596", None), Level::Park);
+        assert_eq!(sample("5200", Some(0.)), Level::Run);
+        // Then it may be back on the device.
+        assert_eq!(sample("1104", None), Level::Run);
+        assert_eq!(sample("1104", Some(4096.)), Level::Run);
+        // Without readings, the reserve still holds.
+        assert_eq!(sample("1000", None), Level::Park);
+    }
     #[test]
     fn a_job_that_its_own_size_keeps_parked_is_told_apart() {
         // Whether it parks, and what the state then says of the job.
