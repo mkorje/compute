@@ -342,11 +342,11 @@ pub fn verify(task: &Path, number: u64) -> Result<(), String> {
     let intact = if task.join("criu").exists() {
         criu::verify(&checkpoint.dir)
     } else {
-        snapshot::images(&checkpoint.dir)
-            .map_err(|error| error.to_string())
-            .and_then(|images| snapshot::intact(&images))
+        snapshot::images(&checkpoint.dir).and_then(|images| snapshot::intact(&images))
     };
-    intact.map_err(|why| format!("is damaged ({why})"))
+    intact
+        .map_err(|error| format!("cannot be checked ({error})"))?
+        .map_err(|why| format!("is damaged ({why})"))
 }
 
 /// Before a restore, make the checkpoint that the user chose for the job in

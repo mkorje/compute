@@ -206,7 +206,9 @@ after an hour, or after the interval that you set. The job's log says each
 time what went wrong, and the scheduler records a `checkpoint-error`
 [event](jobs.md#events-and-notifications), which shows a notification for a
 job submitted with `--notify`. It also does so when a restore has to fall
-back to an older checkpoint, or when a planned stop could not save the job.
+back to an older checkpoint, when a planned stop could not save the job, or
+once a job that has run before [cannot start
+again](jobs.md#time-limits-and-retries) after three attempts.
 
 Errors that follow each other make one event, however often they repeat, and
 so do checkpoints that fail only now and then. The job gets another event
