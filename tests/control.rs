@@ -369,6 +369,57 @@ fn a_full_pause_does_not_keep_gpu_state_on_the_device() {
 }
 
 #[test]
+fn a_job_chosen_to_free_memory_runs_on_if_the_shortage_has_ended() {
+    let q = Queue::new("chosen");
+    let monitor = q.0.with_extension("monitor");
+    fs::create_dir_all(&monitor).unwrap();
+    let state = |line: &str| {
+        fs::write(monitor.join("new"), line).unwrap();
+        fs::rename(monitor.join("new"), monitor.join("state")).unwrap();
+    };
+    // Nothing is left to free, so the worker itself chooses no job.
+    let short = "action=hold reason=memory-reserve cpu_pct=100 shortfall_mib=0";
+    let run = "action=run reason=clear cpu_pct=100";
+    state(run);
+    let fresh = keep_fresh(monitor.join("state"));
+    let gate = "touch started; while ! test -f finish; do sleep 0.05; done";
+    let (_, dir) = q.submit(&["--no-checkpoint", "--", "sh", "-c", gate]);
+    let drain = q
+        .compute(&["queue-drain"])
+        .env("COMPUTE_CAPACITY", "automatic=1")
+        .env("COMPUTE_PRESSURE_DIR", &monitor)
+        .spawn()
+        .unwrap();
+    wait_for("the job", || started(&dir));
+    let suspended = || {
+        read(&dir.join("log"))
+            .matches("suspended in memory")
+            .count()
+    };
+    let mark = dir.join("evict");
+    let choose = || fs::write(&mark, "").unwrap();
+    // The mark comes too late, and is gone by the next shortage.
+    choose();
+    wait_for("the mark to go", || !mark.exists());
+    state(short);
+    sleep(Duration::from_secs(1));
+    assert_eq!(suspended(), 0);
+    choose();
+    wait_for("the job to pause", || suspended() == 1);
+    wait_for("the answer", || read(&mark) == "suspended");
+    state(run);
+    wait_for("the job to go on", || {
+        read(&dir.join("log")).contains("compute: resumed")
+    });
+    assert!(!mark.exists());
+    finish(&dir);
+    exits(drain);
+    drop(fresh);
+    assert_eq!(read(&dir.join("result")), "completed");
+    fs::remove_dir_all(&monitor).unwrap();
+}
+
+#[test]
 fn a_gpu_pause_parks_a_plain_job_that_another_pause_already_holds() {
     use std::os::unix::fs::PermissionsExt;
     if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {

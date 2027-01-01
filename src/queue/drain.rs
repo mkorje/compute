@@ -15,7 +15,7 @@ use crate::program::Obstacle;
 use crate::supervise;
 
 use super::admit::{Idle, Starts, Survey, rank, ready, survey};
-use super::evict::{EVICT, OUTGROWN, contain, outgrown, relieve};
+use super::evict::{EVICT, OUTGROWN, contain, forget_choice, outgrown, relieve};
 use super::pause::{
     FROZEN, Freezer, Pause, explain_vram, give_up_gpu, halt, mirror_pause, pause_running, paused,
 };
@@ -769,6 +769,7 @@ fn watch(
             let spared = requests.check.as_ref().map(|check| check.process.id());
             supervise::reap_orphans(&[child.id(), spared.unwrap_or(0)])?;
             relieve(root);
+            forget_choice(dir);
             explain_vram(dir, &mut usage.explained);
             if usage.contained
                 && let Some(group) = usage.group()

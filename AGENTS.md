@@ -284,7 +284,8 @@ there and out of the repository, which should suit any fleet.
   being written, choose no other job that may not fit beside them. Its drain
   would only see the space that is still free, and a full disk ends DMTCP
   jobs. A job already chosen is judged by its drain, since its own
-  half-written image takes the space it was chosen for.
+  half-written image takes the space it was chosen for. Its drain also takes
+  the mark away if the shortage ends before the job has paused.
 - Suspending a job without checkpoints frees nothing. If several outgrow
   their sizes, all but the largest leave half of the worker's memory
   unclaimed, and the largest of those that wait goes on first.
