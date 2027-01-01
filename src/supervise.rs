@@ -41,65 +41,85 @@ pub fn adopt_orphans() -> io::Result<()> {
     }
 }
 
-// The state and parent of PID, unless it has vanished. One whose main thread
-// has ended looks like a zombie, but lives on in its other threads.
-fn stat(pid: c_int) -> Option<(u8, c_int)> {
+/// A process as /proc shows it. One whose main thread has ended looks like a
+/// zombie there, but lives on in its other threads, and its state says so.
+#[derive(Clone, Copy)]
+pub struct Process {
+    pub pid: u32,
+    pub parent: u32,
+    /// The PID of the session's leader, which may have exited.
+    // Used by compute-keeper.
+    #[allow(dead_code)]
+    pub session: u32,
+    pub state: u8,
+}
+
+// PID, unless it has vanished.
+fn stat(pid: c_int) -> Option<Process> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name is parenthesized and may contain spaces or parentheses.
     let (_, rest) = stat.rsplit_once(')')?;
     let mut fields = rest.split_whitespace();
     let state = fields.next()?.as_bytes()[0];
     let parent = fields.next()?.parse().ok()?;
-    let threads: u32 = fields.nth(15)?.parse().ok()?;
+    // -1 if the process vanishes just now.
+    let session: c_int = fields.nth(1)?.parse().ok()?;
+    let threads: u32 = fields.nth(13)?.parse().ok()?;
     let state = if state == b'Z' && threads > 1 {
         b'S'
     } else {
         state
     };
-    Some((state, parent))
+    Some(Process {
+        pid: pid as u32,
+        parent,
+        session: session as u32,
+        state,
+    })
 }
 
 /// Whether PID is a child of this process. Its PID cannot be reused until
 /// this process collects it.
 pub fn is_child(pid: u32) -> bool {
-    stat(pid as c_int).is_some_and(|(_, parent)| parent as u32 == std::process::id())
+    stat(pid as c_int).is_some_and(|process| process.parent == std::process::id())
 }
 
-// Process IDs and states below ROOT. Entries can vanish while we scan.
-fn descendants_of(root: c_int) -> io::Result<Vec<(c_int, u8)>> {
-    let mut children: HashMap<c_int, Vec<(c_int, u8)>> = HashMap::new();
+/// The processes below ROOT, with those that nobody has collected yet.
+/// Entries can vanish while we scan.
+pub fn descendants_of(root: u32) -> io::Result<Vec<Process>> {
+    let mut children: HashMap<u32, Vec<Process>> = HashMap::new();
     for entry in fs::read_dir("/proc")? {
         let Ok(pid) = entry?.file_name().to_string_lossy().parse::<c_int>() else {
             continue;
         };
-        if let Some((state, parent)) = stat(pid) {
-            children.entry(parent).or_default().push((pid, state));
+        if let Some(process) = stat(pid) {
+            children.entry(process.parent).or_default().push(process);
         }
     }
-    let spared = SPARED.load(Ordering::Relaxed);
+    let spared = SPARED.load(Ordering::Relaxed) as u32;
     let mut found = Vec::new();
     let mut parents = vec![root];
     while let Some(parent) = parents.pop() {
-        for &(pid, state) in children.get(&parent).into_iter().flatten() {
-            if pid != spared {
-                found.push((pid, state));
+        for &process in children.get(&parent).into_iter().flatten() {
+            if process.pid != spared {
+                found.push(process);
             }
-            parents.push(pid);
+            parents.push(process.pid);
         }
     }
     Ok(found)
 }
 
-fn descendants() -> io::Result<Vec<(c_int, u8)>> {
-    descendants_of(std::process::id() as c_int)
+fn descendants() -> io::Result<Vec<Process>> {
+    descendants_of(std::process::id())
 }
 
 /// ROOT and every live process below it.
 pub fn tree(root: u32) -> io::Result<Vec<u32>> {
     let mut pids = vec![root];
-    for (pid, state) in descendants_of(root as c_int)? {
-        if state != b'Z' {
-            pids.push(pid as u32);
+    for process in descendants_of(root)? {
+        if process.state != b'Z' {
+            pids.push(process.pid);
         }
     }
     Ok(pids)
@@ -134,10 +154,10 @@ pub fn reap_until(pid: u32) -> Option<ExitStatus> {
 }
 
 pub fn signal_all(signal: c_int) -> io::Result<()> {
-    for (pid, state) in descendants()? {
-        if state != b'Z' {
+    for process in descendants()? {
+        if process.state != b'Z' {
             // SAFETY: kill has no memory effects. A vanished process returns ESRCH.
-            unsafe { kill(pid, signal) };
+            unsafe { kill(process.pid as c_int, signal) };
         }
     }
     Ok(())
@@ -156,7 +176,8 @@ pub fn reap_orphans(spared: &[u32]) -> io::Result<()> {
             .split_whitespace()
             .filter_map(|p| p.parse::<c_int>().ok())
         {
-            if !spared.contains(&(pid as u32)) && stat(pid).is_some_and(|(state, _)| state == b'Z')
+            if !spared.contains(&(pid as u32))
+                && stat(pid).is_some_and(|process| process.state == b'Z')
             {
                 // SAFETY: a null status pointer is allowed.
                 unsafe { waitpid(pid, std::ptr::null_mut(), WNOHANG) };
