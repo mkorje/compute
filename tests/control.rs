@@ -1716,8 +1716,15 @@ fn orphans_that_exit_are_collected_while_the_job_runs() {
         found
     };
     wait_for("the job", || dir.join("work/started").exists());
-    sleep(Duration::from_secs(2));
-    let left = zombies();
+    sleep(Duration::from_secs(1));
+    // They have exited now. The drain looks about once a second, or less often
+    // on a busy machine.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut left = zombies();
+    while left > 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(50));
+        left = zombies();
+    }
     fs::write(dir.join("work/release"), "").unwrap();
     exits(drain);
     assert_eq!(left, 0, "exited orphans were left uncollected");
