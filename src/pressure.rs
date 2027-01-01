@@ -191,13 +191,18 @@ pub fn summary() -> String {
 }
 
 pub fn pause() -> Option<Vec<u8>> {
+    pause_in(&summary())
+}
+
+/// The pause that the monitor's STATE asks for. Take every part of an answer
+/// from one reading, since the monitor can write another between two.
+fn pause_in(state: &str) -> Option<Vec<u8>> {
     if !enabled() {
         return None;
     }
     if profile() == "disabled" {
         return Some(b"disabled".to_vec());
     }
-    let state = summary();
     let mut fields = state.split_whitespace();
     match fields.next() {
         Some("action=run" | "action=throttle") => None,
@@ -229,10 +234,10 @@ fn vram_of(state: &str) -> Option<(u64, u64)> {
 /// Why the monitor pauses jobs, such as io-pressure, or None while it lets
 /// them run.
 pub fn reason() -> Option<String> {
-    if pause()? == b"disabled" {
+    let state = summary();
+    if pause_in(&state)? == b"disabled" {
         return Some("mode-disabled".into());
     }
-    let state = summary();
     let reason = state
         .split_whitespace()
         .find_map(|field| field.strip_prefix("reason="))
@@ -287,11 +292,12 @@ pub const MEMORY: &[u8] = b"memory";
 /// The memory the monitor asks compute to free, in bytes, during a pause
 /// for memory alone. A state without an estimate asks for everything.
 pub fn shortfall() -> Option<u64> {
-    if pause().as_deref() != Some(MEMORY) {
+    let state = summary();
+    if pause_in(&state).as_deref() != Some(MEMORY) {
         return None;
     }
     Some(
-        summary()
+        state
             .split_whitespace()
             .find_map(|v| v.strip_prefix("shortfall_mib=")?.parse::<f64>().ok())
             .map_or(u64::MAX, |mib| (mib * (1 << 20) as f64) as u64),
