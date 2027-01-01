@@ -775,6 +775,8 @@ pkgs.testers.runNixOSTest {
             "grep -qE '^action=(run|throttle) mode=background ' /run/compute-pressure/state"
         )
         t.assertIn("Queue paused", alice("compute status"))
+        # The job would go on within a second of that.
+        worker2.succeed("sleep 3", f"tail -n 1 {queue}/{job}/log | grep 'suspended in memory'")
         alice("compute resume")
         worker2.wait_until_succeeds(f"grep -q resumed {queue}/{job}/log", timeout=20)
         alice(f"compute cancel {job}")
