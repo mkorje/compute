@@ -516,7 +516,8 @@ fn restore_dmtcp(
         .arg(if shutdown::runtime().is_some() {
             "0".into()
         } else {
-            queue::read_job_text(&dir.join("interval"))?
+            let interval = queue::read_job_text(&dir.join("interval"))?;
+            interval.trim().parse::<u32>()?.to_string()
         })
         .arg("--ckptdir")
         .arg(dir)
