@@ -349,11 +349,24 @@ pkgs.testers.runNixOSTest {
           wait(f"test ! -e {second}/home/parked-pid")
           wait(f"grep -q 'compute: resumed' {second}/log")
 
+      with subtest("a plain job makes way for others while the monitor holds all jobs"):
+          user("mode disabled")
+          wait(f"test $(grep -c 'suspended in memory' {second}/log) = 2")
+          worker.succeed("sleep 2")
+          worker.fail(f"test -e {second}/home/parked-pid")
+          worker.succeed("touch /run/video")
+          wait("grep -q 'action=hold .* reason=disabled .* gpu_wanted=yes' /run/compute-pressure/state")
+          wait(f"test -e {second}/home/parked-pid")
+          worker.succeed("rm /run/video")
+          user("mode default")
+          wait(f"test $(grep -c 'compute: resumed' {second}/log) = 2")
+          worker.fail(f"test -e {second}/home/parked-pid")
+
       with subtest("a job waiting for VRAM can be cancelled"):
           # A full pause leaves the state on the device until someone wants the
           # GPU.
           user("pause")
-          wait(f"test $(grep -c 'suspended in memory' {second}/log) = 2")
+          wait(f"test $(grep -c 'suspended in memory' {second}/log) = 3")
           worker.fail(f"test -e {second}/home/parked-pid")
           user("pause --gpu")
           wait(f"test -e {second}/home/parked-pid")

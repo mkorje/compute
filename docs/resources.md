@@ -353,12 +353,11 @@ is when:
 - it runs without
   [`worker.snapshotWork`](checkpoints.md#restoring-the-working-tree).
 
-The same happens if host memory is below its reserve as well, when all jobs
-pause and a GPU job usually cannot be saved. If the worker has another
-reason to pause all jobs, such as high CPU pressure, it stops such a job only
-after `compute pause --gpu`. Any other job that cannot be saved keeps its
-VRAM until that reason is gone. One without checkpoints still moves its state
-into host memory after `compute pause --gpu`, if there is room.
+The same happens to a job that could not be saved when the worker paused all
+jobs, such as for high CPU pressure, or with host memory below its reserve,
+when a GPU job usually cannot be saved. Any other such job keeps its VRAM until
+that pause ends. One without checkpoints still moves its state into host memory
+as soon as someone wants the GPU, if there is room.
 
 If a stop finds the job's state already parked but cannot save it, for
 example on a full disk, the state stays parked while the job is paused, and

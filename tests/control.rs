@@ -321,7 +321,7 @@ fn a_full_pause_does_not_keep_gpu_state_on_the_device() {
     let state = |line: &str| fs::write(monitor.join("state"), line).unwrap();
     let run = "action=run reason=clear cpu_pct=100";
     state(run);
-    // The GPU can be wanted before memory runs short, or only with that.
+    // The GPU can be wanted before all jobs have to stop, or only after that.
     for gpu_first in [true, false] {
         let (_, dir) = q.submit(&[
             "--no-checkpoint",
@@ -348,8 +348,13 @@ fn a_full_pause_does_not_keep_gpu_state_on_the_device() {
         if gpu_first {
             q.run(&["pause", "--gpu"]);
             logged("GPU state stays on the device", 1);
+        } else {
+            state("action=hold reason=cpu-pressure cpu_pct=100");
+            logged("suspended in memory", 1);
+            sleep(Duration::from_secs(1));
+            logged("GPU state", 0);
         }
-        state("action=hold reason=memory-and-gpu cpu_pct=100");
+        state("action=hold reason=cpu-pressure cpu_pct=100 gpu_wanted=yes");
         logged("suspended in memory", 1);
         logged("GPU state stays on the device", 1);
         assert!(dir.join("gpu_held").exists());
