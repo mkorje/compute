@@ -1265,7 +1265,9 @@ fn further_jobs_start_only_beside_other_work() {
     let (_, second) = q.submit(&job);
     let slots = [slot(), slot()];
     wait_for("the first job", || first.join("work/started").exists());
-    // Other work fills the machine, so only the first job runs.
+    // A further job first waits for the last one to settle. Without this
+    // record, only the other work that fills the machine holds it back.
+    fs::remove_file(q.0.join("last-start")).unwrap();
     sleep(Duration::from_secs(6));
     assert!(!second.join("work/started").exists());
     state("0");
