@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 const SUPPLIES: &str = "/sys/class/power_supply";
 pub const ON_BATTERY: &str = "on-battery";
 pub const LOW: &str = "battery-low";
+/// In the monitor's state, the lowest charge since jobs began to wait for it.
+const LOWEST: &str = "battery_low=";
 /// The time between readings, which can cost laptop firmware some effort.
 const EVERY: Duration = Duration::from_secs(5);
 /// How many readings in a row a weaker sign of a charger than a mains adapter
@@ -138,14 +140,19 @@ pub struct Reading {
 }
 
 impl Monitor {
-    pub fn new(least: Option<f64>) -> Self {
+    /// Go on from the monitor's last STATE, or a restart would forget that the
+    /// battery was low. That does not matter to a lower limit than before.
+    pub fn new(least: Option<f64>, state: &str) -> Self {
+        let low = state
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix(LOWEST)?.parse().ok());
         let supplies = std::env::var_os("COMPUTE_POWER_SUPPLY")
             .map_or_else(|| PathBuf::from(SUPPLIES), PathBuf::from);
         Self {
             supplies,
             least,
             steady: 0,
-            low: None,
+            low: low.filter(|low| least.is_some_and(|least| least >= 100. || *low < least)),
             charge: None,
             last: None,
         }
@@ -196,7 +203,7 @@ impl Monitor {
         }
         let hold =
             (short || self.low.is_some()).then_some(if least >= 100. { ON_BATTERY } else { LOW });
-        let summary = match power {
+        let mut summary = match power {
             Power::Mains => " power=mains".into(),
             Power::Charger => " power=charger".into(),
             Power::Battery(charge) => format!(
@@ -204,6 +211,10 @@ impl Monitor {
                 crate::pressure::metric(charge)
             ),
         };
+        // Hours or a mode can hide the reason, so the charge goes on its own.
+        if let Some(low) = self.low {
+            summary.push_str(&format!(" {LOWEST}{low}"));
+        }
         Reading { hold, summary }
     }
 }
@@ -336,7 +347,7 @@ mod tests {
 
     /// What a monitor that needs LEAST holds jobs for, reading by reading.
     fn holds(least: f64) -> impl FnMut(Power) -> Option<&'static str> {
-        let mut monitor = Monitor::new(Some(least));
+        let mut monitor = Monitor::new(Some(least), "");
         move |power| monitor.judge(least, power).hold
     }
 
@@ -365,6 +376,36 @@ mod tests {
         assert_eq!(hold(at(45.)), Some(LOW));
         assert_eq!(hold(Power::Mains), None);
         assert_eq!(hold(at(45.)), None);
+    }
+
+    #[test]
+    fn a_restarted_monitor_remembers_a_low_battery() {
+        let restart = |state: &str| {
+            let mut monitor = Monitor::new(Some(40.), state);
+            move |power| monitor.judge(40., power).hold
+        };
+        // The hours are the reason there, since they come first.
+        let state =
+            "action=hold reason=outside-hours power=battery battery_pct=42.0 battery_low=39.0";
+        let mut hold = restart(state);
+        assert_eq!(hold(at(42.)), Some(LOW));
+        assert_eq!(hold(at(45.)), Some(LOW));
+        assert_eq!(hold(at(50.)), None);
+        let mut hold = restart(state);
+        assert_eq!(hold(Power::Charger), Some(LOW));
+        assert_eq!(hold(Power::Mains), None);
+        assert_eq!(hold(at(42.)), None);
+        // It was low only for a higher limit, was not low, or nobody knows.
+        let higher = state.replace("low=39.0", "low=41.0");
+        let clear = "action=run reason=clear power=battery battery_pct=42.0";
+        for state in [&higher, clear, ""] {
+            assert_eq!(restart(state)(at(42.)), None);
+        }
+        // What one monitor writes, the next reads.
+        let mut monitor = Monitor::new(Some(40.), "");
+        monitor.judge(40., at(39.));
+        let state = monitor.judge(40., at(42.)).summary;
+        assert_eq!(restart(&state)(at(42.)), Some(LOW));
     }
 
     #[test]
@@ -408,14 +449,20 @@ mod tests {
 
     #[test]
     fn a_hundred_percent_asks_for_mains_power() {
-        let mut monitor = Monitor::new(Some(100.));
+        let mut monitor = Monitor::new(Some(100.), "");
         let full = monitor.judge(100., at(100.));
         assert_eq!(full.hold, Some(ON_BATTERY));
-        assert_eq!(full.summary, " power=battery battery_pct=100.0");
+        assert_eq!(
+            full.summary,
+            " power=battery battery_pct=100.0 battery_low=100"
+        );
         monitor.judge(100., at(80.));
         assert_eq!(monitor.judge(100., at(100.)).hold, Some(ON_BATTERY));
         assert_eq!(monitor.judge(100., Power::Mains).hold, None);
         // Without the setting, nothing is read or reported.
-        assert_eq!(Monitor::new(None).poll(), Reading::default());
+        assert_eq!(
+            Monitor::new(None, "battery_low=39.0").poll(),
+            Reading::default()
+        );
     }
 }

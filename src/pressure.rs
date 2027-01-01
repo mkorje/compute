@@ -553,7 +553,8 @@ pub fn monitor() -> io::Result<()> {
     let mut activity = Activity::default();
     let mut gpu = gpu::Monitor::default();
     let mut energy = crate::energy::Counters::default();
-    let mut battery = battery::Monitor::new(limit("MIN_BATTERY"));
+    let last = fs::read_to_string(dir.join("state")).unwrap_or_default();
+    let mut battery = battery::Monitor::new(limit("MIN_BATTERY"), &last);
     let mut previous = String::new();
     let mut last_action = None;
     let mut other_cpus = None;
