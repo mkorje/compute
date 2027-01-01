@@ -133,9 +133,8 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("compute-pressure.service")
 
     with subtest("no job starts before the worker's hours"):
-        # A Wednesday, by the worker's own time zone. The clock moves only
-        # before there are jobs, since the monitor's last report looks old
-        # after a jump, and that pauses them too.
+        # A Wednesday, by the worker's own time zone. The monitor has to report
+        # anew, since what it last said was for another time.
         machine.succeed("date -s '2026-12-30 21:59'", "rm -f /run/compute-pressure/state")
         monitored("action=hold mode=background reason=outside-hours ")
         t.assertEqual([0, epoch("2026-12-30 22:00")], closed()[0])
@@ -150,6 +149,13 @@ pkgs.testers.runNixOSTest {
         counts_on(saved)
         t.assertEqual([epoch("2026-12-31 07:00"), epoch("2026-12-31 22:00")], closed()[0])
         held = compute("submit --cpus 1 --memory 256M --no-checkpoint -- ${count}")
+        counts_on(held)
+
+    with subtest("a jump of the clock stops no job"):
+        # The monitor's last report then looks old, as after a sleep. The next
+        # subtest checks that neither job has paused by then.
+        machine.succeed("date -s '1 minute'")
+        counts_on(saved)
         counts_on(held)
 
     with subtest("its hours end with a checkpoint, or a job suspended in memory"):

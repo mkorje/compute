@@ -281,9 +281,13 @@ job's log records when it was chosen.
 
 A configured temperature limit checkpoints and pauses every job. The CPU
 reading comes from coretemp, k10temp, zenpower or cpu_thermal sensors. If
-the limit is set and no sensor is readable, work stays paused. A monitor
-that stops reporting also pauses the queue. These limits supplement the
-host's own thermal protection.
+the limit is set and no sensor is readable, work stays paused. These limits
+supplement the host's own thermal protection.
+
+If the monitor has not reported for 20 seconds, no further job starts. Running
+jobs pause too once this has lasted for ten more, so that a worker that wakes
+from sleep has time for its first report. What the monitor said before the
+sleep holds until then.
 
 Manual and automatic pauses are independent. `resume` ends only a manual
 pause. `compute status` shows why the queue and each paused job are

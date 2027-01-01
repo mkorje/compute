@@ -600,8 +600,10 @@ there and out of the repository, which should suit any fleet.
   writes an atomic state file in /run/compute-pressure. The worker reads
   it to adjust workload cpu.max and distinguish full holds from GPU-only
   automatic pauses. Keep manual pauses independent. Missing or stale
-  readings from an enabled monitor cause a hold. A hold for memory alone
-  reports a shortfall, and the drains mark only enough running jobs to
+  readings from an enabled monitor cause a hold. Every reading looks stale just
+  after a sleep or a jump of the clock, so a running job keeps to the last one
+  until its drain has seen for a while that no other comes. A hold for memory
+  alone reports a shortfall, and the drains mark only enough running jobs to
   free it. The action and reason tell only what holds the most, so a field of
   its own says that someone wants the GPU.
 - src/energy.rs gives each job its share of what the processors and the GPU

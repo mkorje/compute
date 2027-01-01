@@ -547,6 +547,72 @@ fn a_job_chosen_to_free_memory_runs_on_if_the_shortage_has_ended() {
 }
 
 #[test]
+fn a_running_job_gives_the_monitor_time_to_report_after_a_sleep() {
+    let q = Queue::new("wakes");
+    let monitor = q.0.with_extension("monitor");
+    fs::create_dir_all(&monitor).unwrap();
+    let state = |line: &str| {
+        fs::write(monitor.join("new"), line).unwrap();
+        fs::rename(monitor.join("new"), monitor.join("state")).unwrap();
+    };
+    // As after a sleep, or once the monitor is gone.
+    let age = || {
+        let file = fs::File::options().write(true).open(monitor.join("state"));
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        file.unwrap().set_modified(hour_ago).unwrap();
+    };
+    let run = "action=run reason=clear cpu_pct=100";
+    let hold = "action=hold reason=io-pressure cpu_pct=100";
+    state(run);
+    let gate = "touch started; while ! test -f finish; do sleep 0.05; done";
+    let (id, dir) = q.submit(&["--no-checkpoint", "--", "sh", "-c", gate]);
+    let compute = |args: &[&str]| {
+        let mut command = q.compute(args);
+        command
+            .env("COMPUTE_CAPACITY", "automatic=1")
+            .env("COMPUTE_PRESSURE_DIR", &monitor);
+        command
+    };
+    let drain = compute(&["queue-drain"]).spawn().unwrap();
+    wait_for("the job", || started(&dir));
+    let logged = |text: &str| read(&dir.join("log")).matches(text).count();
+    // Nothing new starts meanwhile, but the job goes on.
+    age();
+    let status = compute(&["status"]).output().unwrap();
+    let status = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(
+        status.contains("Queue paused (monitor: monitor unavailable)"),
+        "{status}"
+    );
+    sleep(Duration::from_secs(3));
+    state(run);
+    sleep(Duration::from_secs(1));
+    assert_eq!(logged("suspended in memory"), 0);
+    // A monitor that is gone for good stops it all the same.
+    age();
+    let gone = Instant::now();
+    wait_for("the job to pause", || logged("suspended in memory") == 1);
+    assert!(gone.elapsed() > Duration::from_secs(8));
+    state(run);
+    wait_for("the job to go on", || logged("compute: resumed") == 1);
+    // A job that was paused before the sleep stays so.
+    state(hold);
+    wait_for("the next pause", || logged("suspended in memory") == 2);
+    age();
+    sleep(Duration::from_secs(2));
+    state(hold);
+    sleep(Duration::from_secs(1));
+    assert_eq!(logged("compute: resumed"), 1);
+    state(run);
+    wait_for("the job to go on again", || logged("compute: resumed") == 2);
+    finish(&dir);
+    exits(drain);
+    assert_eq!(read(&dir.join("result")), "completed");
+    assert_eq!(logged("suspended in memory"), 2, "{id}");
+    fs::remove_dir_all(&monitor).unwrap();
+}
+
+#[test]
 fn a_gpu_pause_parks_a_plain_job_that_another_pause_already_holds() {
     use std::os::unix::fs::PermissionsExt;
     if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {

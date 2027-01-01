@@ -6,6 +6,7 @@ mod gpu;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::battery;
@@ -173,21 +174,50 @@ pub fn command(choice: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub fn summary() -> String {
+/// What stands in for the state of a monitor that is gone.
+const GONE: &str = "action=hold reason=monitor-unavailable";
+/// How long a job runs on without the monitor. After a sleep or a jump of the
+/// clock, the last state looks old until the monitor writes the next one.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// What the monitor last said, if anything, and whether that is recent.
+fn state() -> Option<(String, bool)> {
     // Tests drain a queue with a simulated monitor.
     let dir = std::env::var_os("COMPUTE_PRESSURE_DIR").unwrap_or_else(|| DIRECTORY.into());
     let path = Path::new(&dir).join("state");
-    if path
+    let recent = path
         .metadata()
         .and_then(|m| m.modified())
         .ok()
         .and_then(|m| m.elapsed().ok())
-        .is_some_and(|age| age.as_secs() < 20)
-        && let Ok(state) = fs::read_to_string(path)
-    {
-        return state;
+        .is_some_and(|age| age.as_secs() < 20);
+    Some((fs::read_to_string(path).ok()?, recent))
+}
+
+pub fn summary() -> String {
+    match state() {
+        Some((state, true)) => state,
+        _ => GONE.into(),
     }
-    "action=hold reason=monitor-unavailable".into()
+}
+
+/// The same for a job that already runs. What the monitor last said holds for
+/// it until this process has seen for a while that the monitor is gone. Only a
+/// process that keeps looking can tell.
+fn patient_summary() -> String {
+    static GONE_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    let state = state();
+    let mut since = GONE_SINCE.lock().unwrap();
+    match state {
+        Some((state, true)) => {
+            *since = None;
+            state
+        }
+        Some((state, false)) if since.get_or_insert_with(Instant::now).elapsed() < PATIENCE => {
+            state
+        }
+        _ => GONE.into(),
+    }
 }
 
 pub fn pause() -> Option<Vec<u8>> {
@@ -214,6 +244,11 @@ fn pause_in(state: &str) -> Option<Vec<u8>> {
         }
         _ => Some(b"pressure".to_vec()),
     }
+}
+
+/// The pause for a job that already runs, as its own processes follow it.
+pub fn running_pause() -> Option<Vec<u8>> {
+    pause_in(&patient_summary())
 }
 
 /// The VRAM that the parked GPU job took and what would fit, in bytes, if only
@@ -271,11 +306,11 @@ const MEMORY_AND_GPU: &str = "memory-and-gpu";
 /// monitor decides.
 const GPU_WANTED: &str = "gpu_wanted=yes";
 
-/// Whether the monitor wants GPU jobs off the device, even if it holds all
+/// Whether the monitor wants a running job off the GPU, even if it holds all
 /// jobs for another reason.
 pub fn wants_gpu() -> bool {
     enabled()
-        && summary()
+        && patient_summary()
             .split_whitespace()
             .any(|field| matches!(field, "action=park" | GPU_WANTED))
 }
@@ -308,7 +343,7 @@ pub fn quota() -> u64 {
     if !enabled() {
         return 100;
     }
-    summary()
+    patient_summary()
         .split_whitespace()
         .find_map(|v| v.strip_prefix("cpu_pct=")?.parse().ok())
         .unwrap_or(100)
