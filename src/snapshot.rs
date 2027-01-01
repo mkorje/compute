@@ -306,13 +306,20 @@ fn reinstate(dir: &Path, number: u64, aside: &Path) -> io::Result<PathBuf> {
     Ok(generation)
 }
 
-/// Remove the checkpoint in PATH within the job's directory DIR. A partly
-/// removed one could look complete with fewer processes, so rename it first.
-pub fn discard(dir: &Path, path: &Path) -> io::Result<()> {
+/// Where the next checkpoint on its way out of the job's directory DIR goes,
+/// once what an interrupted removal left there is gone.
+fn retired(dir: &Path) -> io::Result<PathBuf> {
     let retired = dir.join(RETIRED);
     if retired.try_exists()? {
         crate::btrfs::remove(&retired)?;
     }
+    Ok(retired)
+}
+
+/// Remove the checkpoint in PATH within the job's directory DIR. A partly
+/// removed one could look complete with fewer processes, so rename it first.
+pub fn discard(dir: &Path, path: &Path) -> io::Result<()> {
+    let retired = retired(dir)?;
     fs::rename(path, &retired)?;
     crate::btrfs::remove(&retired)
 }
@@ -418,7 +425,7 @@ fn point_to(dir: &Path, path: &Path) -> io::Result<PathBuf> {
     let free = free_slot(&slot);
     let target = dir.join(free);
     if target.try_exists()? {
-        crate::btrfs::remove(&target)?;
+        discard(dir, &target)?;
     }
     fs::rename(path, &target)?;
     crate::queue::repoint(dir, "current", Path::new(free))?;
@@ -604,8 +611,12 @@ pub fn tidy(dir: &Path, keep: &Path) -> io::Result<()> {
             continue;
         }
         if kept.is_none_or(|kept| number > kept) || !complete(&generation)? {
-            crate::btrfs::remove(&generation)?;
+            discard(dir, &generation)?;
         }
+    }
+    // What an interrupted removal left only takes space.
+    if let Err(error) = retired(dir) {
+        eprintln!("compute: could not remove the rest of an old checkpoint: {error}");
     }
     for partial in partial_images(dir)? {
         fs::remove_file(partial)?;
@@ -971,7 +982,7 @@ impl Snapshots {
             .unwrap_or_else(|| pairs(dir).map_or(1, |p| p.last().map_or(1, |(n, _)| n + 1)));
         let number = rollback::assign(dir, natural)?;
         if slot.try_exists()? {
-            crate::btrfs::remove(&slot)?;
+            discard(dir, &slot)?;
         }
         fs::create_dir(&slot)?;
         for image in images {
@@ -990,7 +1001,7 @@ impl Snapshots {
             .and_then(|_| crate::queue::publish(&slot, NUMBER, number.to_string().as_bytes()))
             .and_then(|_| crate::queue::publish(&slot, WHOLE, b""))
         {
-            let _ = crate::btrfs::remove(&slot);
+            let _ = discard(dir, &slot);
             return Err(err);
         }
         // An older hook writes the image into the job's directory.
@@ -1016,10 +1027,7 @@ impl Snapshots {
     // current, so rename before removing, and a kept pair is never partial.
     fn keep_previous(dir: &Path, old: &Path) -> io::Result<()> {
         let previous = dir.join(PREVIOUS);
-        let retired = dir.join(RETIRED);
-        if retired.try_exists()? {
-            crate::btrfs::remove(&retired)?;
-        }
+        let retired = retired(dir)?;
         if previous.try_exists()? {
             fs::rename(&previous, &retired)?;
         }
@@ -1066,7 +1074,7 @@ impl Snapshots {
             };
             eprintln!("compute: {goes_on}");
             crate::faults::leave(&goes_on);
-            crate::btrfs::remove(&point_to(&self.dir, &other)?)?;
+            discard(&self.dir, &point_to(&self.dir, &other)?)?;
         }
         images(&current)
     }
@@ -1170,6 +1178,15 @@ impl Drop for Snapshots {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.dir.join("snapshot.sock"));
     }
+}
+
+/// The name that the directory open as DIR had when it was removed.
+#[cfg(test)]
+pub fn last_name(dir: &File) -> String {
+    use std::os::fd::AsRawFd;
+    let path = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    name.strip_suffix(" (deleted)").unwrap().to_owned()
 }
 
 #[cfg(test)]
@@ -1465,6 +1482,63 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("work/out")).unwrap(), "second");
         drop(snapshots);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Removal can stop after any file, and what is left could pass for a whole
+    // checkpoint of fewer processes.
+    #[test]
+    fn a_checkpoint_goes_only_under_a_name_that_no_restore_looks_for() {
+        let dir = std::env::temp_dir().join(format!("compute-removal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("work")).unwrap();
+        let image = |n: u32| dir.join(format!("generation-{n}/ckpt_python3_1.dmtcp"));
+        let write = |n: u32| {
+            fs::create_dir_all(image(n).parent().unwrap()).unwrap();
+            fs::write(image(n), "image").unwrap();
+        };
+        let mut gone = Vec::new();
+        let mut watch = |path: &Path| gone.push((path.to_owned(), File::open(path).unwrap()));
+        // A newer generation, and one that another process never finished.
+        for n in [1, 2, 3] {
+            write(n);
+        }
+        let partial = image(1).with_file_name("ckpt_sh_2.dmtcp.temp");
+        fs::write(partial, "image").unwrap();
+        for n in [1, 3] {
+            watch(image(n).parent().unwrap());
+        }
+        // An earlier removal was interrupted.
+        fs::create_dir(dir.join(RETIRED)).unwrap();
+        tidy(&dir, &image(2)).unwrap();
+        assert!(!dir.join(RETIRED).exists());
+        let save = || Snapshots::save(&dir, &dir.join("work"), &[image(2)]);
+        for _ in 0..3 {
+            save().unwrap();
+        }
+        // A pair that has yet to become the previous one, when the next is saved.
+        let free = || dir.join(free_slot(&fs::read_link(dir.join("current")).unwrap()));
+        fs::rename(dir.join(PREVIOUS), free()).unwrap();
+        watch(&free());
+        save().unwrap();
+        // The same when another takes its place.
+        fs::create_dir(free()).unwrap();
+        watch(&free());
+        point_to(&dir, &dir.join(PREVIOUS)).unwrap();
+        save().unwrap();
+        // One that could not be restored.
+        let slot = fs::read_link(dir.join("current")).unwrap();
+        watch(&dir.join(&slot));
+        let snapshots = Snapshots::open(&dir, dir.join("work")).unwrap();
+        snapshots.choose(slot.to_str()).unwrap();
+        let names: Vec<_> = gone
+            .iter()
+            .map(|(path, dir)| (path, last_name(dir)))
+            .collect();
+        drop(snapshots);
+        fs::remove_dir_all(&dir).unwrap();
+        for (path, name) in names {
+            assert_eq!(name, RETIRED, "{}", path.display());
+        }
     }
 
     // The numbers of the checkpoints kept in DIR, then of those set aside.
