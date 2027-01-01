@@ -3,7 +3,8 @@
 use std::ffi::{c_char, c_int, c_long, c_ulong, c_void};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 
 /// What poll waits for on a descriptor, and what it found.
 #[repr(C)]
@@ -32,6 +33,13 @@ pub struct Tm {
 unsafe extern "C" {
     pub fn close(fd: c_int) -> c_int;
     pub fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+    fn getsockopt(
+        socket: c_int,
+        level: c_int,
+        name: c_int,
+        value: *mut c_void,
+        length: *mut u32,
+    ) -> c_int;
     pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     pub fn kill(pid: c_int, signal: c_int) -> c_int;
     fn localtime_r(time: *const i64, tm: *mut Tm) -> *mut Tm;
@@ -69,6 +77,33 @@ pub const O_NOFOLLOW: c_int = 0o100_000;
     target_arch = "powerpc64"
 )))]
 pub const O_NOFOLLOW: c_int = 0o400_000;
+
+const SOL_SOCKET: c_int = 1;
+#[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
+const SO_PEERCRED: c_int = 21;
+#[cfg(not(any(target_arch = "powerpc", target_arch = "powerpc64")))]
+const SO_PEERCRED: c_int = 17;
+
+/// The process that connected SOCKET, as the kernel recorded it then.
+pub fn peer(socket: &UnixStream) -> io::Result<u32> {
+    // The C library's struct ucred: a process, its user and its group.
+    let mut peer = [0u32; 3];
+    let mut length = size_of_val(&peer) as u32;
+    // SAFETY: the kernel writes at most LENGTH bytes to PEER.
+    let result = unsafe {
+        getsockopt(
+            socket.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            peer.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(peer[0])
+}
 
 /// Choose whether programs that this process executes keep FD. It only makes a
 /// system call, so it can run between fork and exec.

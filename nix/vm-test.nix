@@ -81,6 +81,15 @@ let
             print(i, file=out)
         time.sleep(0.5)
   '';
+  # Connects to a Unix socket more often than a process may open files.
+  crowd = pkgs.writeText "crowd.py" ''
+    import resource, socket, sys
+    resource.setrlimit(resource.RLIMIT_NOFILE, (4096, 4096))
+    connections = []
+    for _ in range(2000):
+        connections.append(socket.socket(socket.AF_UNIX))
+        connections[-1].connect(sys.argv[1])
+  '';
   # Counts the steps of a training run that saves its own state once in a while
   # and when it is told to stop, and goes on from there.
   trainer = pkgs.writeText "trainer.py" ''
@@ -673,6 +682,20 @@ pkgs.testers.runNixOSTest {
         ]:
             t.assertIn(line, report)
         worker.succeed(f"test ! -e {queue}/{probed}/beside")
+
+    with subtest("only a job's own processes can ask for a copy of its files"):
+        asked = as_tester("compute worker submit --interval 5 -- ${python} ${counter}").strip()
+        asked_task = f"{queue}/{asked}/compute/jobs/task"
+        # Before its first checkpoint, each question would be an error.
+        worker.wait_until_succeeds(f"test -S {asked_task}/snapshot.sock", timeout=60)
+        as_tester(f"${python} ${crowd} {asked_task}/snapshot.sock")
+        worker.wait_until_succeeds(f"test -e {queue}/{asked}/result", timeout=120)
+        report = worker.succeed(f"cat {queue}/{asked}/log")
+        t.assertEqual(worker.succeed(f"cat {queue}/{asked}/result").strip(), "completed", report)
+        t.assertNotIn("could not save snapshot", report)
+        # The job itself still gets its answer.
+        t.assertNotIn("no confirmed filesystem snapshot", report)
+        worker.succeed(f"test -e {asked_task}/current/whole")
 
     with subtest("jobs that end at once never exhaust the queue's starts"):
         # The drain starts anew for each, more often than systemd's defaults
