@@ -644,6 +644,29 @@ def test_busy_shell(executable, root):
         assert message not in log(), log()
 
 
+def test_replaced_program(executable, root):
+    """A program does not lose memory to the one that it replaced in a process."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    # DMTCP reserves room for a restore, the only shared mapping without access.
+    # If it takes the place of the last program's, it has unmapped what was there.
+    reserved = (
+        "import os, sys\n"
+        "with open('reserved', 'a') as out:\n"
+        "    for line in open('/proc/self/maps'):\n"
+        "        if ' ---s ' in line: print(line.split('-')[0], file=out)\n"
+        "if len(sys.argv) < 5: os.execv(sys.executable, sys.orig_argv + ['again'])"
+    )
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", reserved], text=True
+    ).strip()
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    job = root / job_id
+    assert (job / "result").read_text() == "completed", (job / "log").read_text()
+    places = (job / "work/reserved").read_text().split()
+    assert len(places) == 5 and len(set(places)) == 5, places
+
+
 def test_lost_child_image(executable, root):
     """A job whose child dies writing its image resumes from its last complete pair."""
     os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
@@ -819,6 +842,7 @@ TESTS = [
     test_unreported_restore,
     test_slow_dump,
     test_busy_shell,
+    test_replaced_program,
     test_lost_child_image,
     test_full_pause_after_gpu_pause,
     test_memory_eviction,
@@ -836,8 +860,9 @@ if __name__ == "__main__":
         help="run just this test (repeatable)",
     )
     args = parser.parse_args()
-    # nix develop turns off address space randomization, without which a
-    # program that a DMTCP job runs crashes as it starts. Workers keep it.
+    # Workers keep address space randomization, which nix develop turns off.
+    # test_replaced_program depends on it, and so do DMTCP jobs of builds from
+    # before nix/dmtcp-exec.patch, whose programs crash without it.
     libc = ctypes.CDLL(None)
     libc.personality(libc.personality(0xFFFFFFFF) & ~0x0040000)
     # Jobs cannot write to /tmp when the queue lives there, and DMTCP needs
