@@ -97,7 +97,8 @@ The files in `.github/codeql/extensions/compute/` tell it what is what:
 - **Flow:** functions of the standard library that CodeQL loses track in.
 
 CodeQL then opens an alert for a path or command made of such input without
-a check. Keep the files true:
+a check. On a pull request it only shows those in lines that the pull request
+changes, and the scan of main shows the rest. Keep the files true:
 
 - Add a function that takes arguments from another host to the sources, and
   change its name or the order of its parameters there too. Nothing warns
