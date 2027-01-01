@@ -1461,6 +1461,31 @@ fn waits_and_followers_end_when_their_reader_goes() {
 }
 
 #[test]
+fn a_command_finishes_its_work_without_a_reader() {
+    let q = Queue::new("unread");
+    let closed = || std::io::pipe().unwrap().1;
+    let jobs = [(); 3].map(|()| q.submit(&["--no-checkpoint", "--", "true"]));
+    for (id, dir) in &jobs {
+        fs::write(dir.join("result"), "completed").unwrap();
+        fs::write(dir.join("log"), "hello\n").unwrap();
+        fs::remove_file(q.0.join("pending").join(id)).unwrap();
+    }
+    // One that only prints ends early, and without a word.
+    let logs = q.compute(&["logs", &jobs[0].0]).stdout(closed()).output();
+    let logs = logs.unwrap();
+    assert_eq!(logs.status.code(), Some(141));
+    assert!(logs.stderr.is_empty(), "{logs:?}");
+    sleep(Duration::from_secs(1));
+    let mut clean = q.compute(&["clean", "--older-than", "1s"]);
+    let cleaned = clean.stdout(closed()).stderr(closed()).status().unwrap();
+    assert!(cleaned.success(), "{cleaned}");
+    assert!(jobs.iter().all(|(_, dir)| !dir.exists()));
+    let mut again = q.compute(&["clean", &jobs[0].0]);
+    let status = again.stderr(closed()).status().unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+#[test]
 fn an_interrupted_delivery_is_discarded_only_with_evidence() {
     use std::io::Write;
     let q = Queue::new("void");

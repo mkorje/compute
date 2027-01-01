@@ -1,3 +1,16 @@
+// A command must finish its work even if nobody reads its output any more, as
+// in `compute clean --older-than 30d | head -1`. The standard macros panic then,
+// so every module uses these instead.
+macro_rules! print {
+    ($($arg:tt)*) => { crate::print(format_args!($($arg)*)) };
+}
+macro_rules! println {
+    ($($arg:tt)*) => { crate::print(format_args!("{}\n", format_args!($($arg)*))) };
+}
+macro_rules! eprintln {
+    ($($arg:tt)*) => { crate::warn(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
 mod batch;
 mod battery;
 mod btrfs;
@@ -53,7 +66,9 @@ mod wake;
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
+use std::fmt::Arguments;
 use std::fs::{self, DirBuilder, File};
+use std::io::{self, ErrorKind, Write};
 use std::num::NonZeroU32;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::ExitStatusExt;
@@ -61,6 +76,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use snapshot::Snapshots;
+
+fn print(text: Arguments) {
+    match io::stdout().write_fmt(text) {
+        Err(err) if err.kind() != ErrorKind::BrokenPipe => panic!("cannot print: {err}"),
+        _ => {}
+    }
+}
+
+fn warn(text: Arguments) {
+    // There is nowhere else to say it.
+    let _ = io::stderr().write_fmt(text);
+}
 
 /// Internal commands that other compute processes run report only this.
 const INVALID: &str = "invalid arguments for an internal command";
@@ -614,6 +641,11 @@ fn queue_task(
 
 fn main() -> ExitCode {
     run().unwrap_or_else(|error| {
+        let broken = |err: &io::Error| err.kind() == ErrorKind::BrokenPipe;
+        if error.downcast_ref().is_some_and(broken) && jobs::reader_gone() {
+            // It only had more to print.
+            return ExitCode::from(jobs::READER_GONE as u8);
+        }
         eprintln!("compute: {error}");
         ExitCode::FAILURE
     })
