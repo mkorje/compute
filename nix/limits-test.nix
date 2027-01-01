@@ -214,6 +214,8 @@ pkgs.testers.runNixOSTest {
         # A battery can seem to recover without load.
         supply("BAT0", capacity=45)
         monitored("battery_pct=45.0")
+        # Nor does a monitor that starts anew forget that it was low.
+        machine.succeed("systemctl restart compute-pressure.service")
         machine.sleep(20)
         t.assertEqual(before, steps(held))
         supply("AC", online=1)
