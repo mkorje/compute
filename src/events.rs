@@ -477,6 +477,7 @@ fn array(root: &Path, last: &str, job: &Submission) -> Result<()> {
     text.push(group.clone());
     let (state, title) = match (failed, cancelled) {
         (0, 0) => ("completed", "completed".to_owned()),
+        (0, n) if n == count => ("cancelled", "was cancelled".to_owned()),
         (0, _) => ("cancelled", "was cancelled in part".to_owned()),
         _ => (
             "failed",
@@ -1002,6 +1003,24 @@ mod tests {
         let text = "1 completed, 1 failed, 1 cancelled, 1 already removed";
         assert_eq!(field(&events[4], "text"), format!("{text}, {}", id(1)));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_array_says_how_much_of_it_was_cancelled() {
+        for (first, title) in [
+            ("completed", "sweep was cancelled in part"),
+            ("cancelled", "sweep was cancelled"),
+        ] {
+            let root = scratch("cancelled-array");
+            for (n, result) in [(1, first), (2, "cancelled")] {
+                job(&root, n, result, &["--notify", "--name", "sweep"], 2);
+                finished(&root, &id(n)).unwrap();
+            }
+            let event = events(&root).pop().unwrap();
+            assert_eq!(field(&event, "title"), title);
+            assert_eq!(field(&event, "state"), "cancelled");
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
