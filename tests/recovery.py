@@ -211,7 +211,7 @@ def test_failed_dump(executable, root):
     assert log().count("ended while writing a checkpoint") == 1, log()
     assert log().count("manual checkpoint complete") == 1, log()
     assert "manual checkpoint failed: the job ended while writing" in log(), log()
-    assert not list(task.glob("*.temp")), log()
+    assert not list(task.glob("**/*.temp")), log()
 
 
 HOLDING = WORKLOAD.replace(

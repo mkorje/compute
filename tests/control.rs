@@ -1793,7 +1793,12 @@ fn a_reboot_leaves_pauses_and_drains_that_someone_asked_for() {
         status.starts_with("Queue draining\nQueue paused (manual)\n"),
         "{status}"
     );
+    let drain = q.drain();
+    sleep(Duration::from_secs(1));
     assert!(!waiting.join("started").exists());
+    q.run(&["resume"]);
+    exits(drain);
+    assert_eq!(read(&waiting.join("result")), "completed");
 }
 
 /// When this boot began, in seconds since the epoch.
