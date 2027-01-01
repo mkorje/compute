@@ -1,0 +1,20 @@
+name: Enhancement
+description: A new feature or a better one
+type: Enhancement
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        [Design decisions](https://github.com/mkorje/compute/blob/main/docs/design.md)
+        lists what has been settled, and why.
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to do, and what is in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: What could change?
+      description: If you have an idea, such as a command or an option.
