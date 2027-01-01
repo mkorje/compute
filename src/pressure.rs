@@ -81,6 +81,8 @@ struct Policy {
     // Each threshold clears independently. Moderate CPU use after a game
     // must not keep a GPU parked forever.
     last: [Option<(Instant, Response)>; 3],
+    // When someone last wanted the GPU, whatever the response was then.
+    gpu: Option<Instant>,
 }
 
 impl Policy {
@@ -99,6 +101,19 @@ impl Policy {
             .next()
             .map(|(_, value)| *value)
             .unwrap_or_default()
+    }
+
+    /// Whether the GPU is WANTED, or was within the same COOLDOWN.
+    fn gpu_wanted(&mut self, now: Instant, wanted: bool, cooldown: Duration) -> bool {
+        if wanted {
+            self.gpu = Some(now);
+        } else if self
+            .gpu
+            .is_some_and(|at| now.duration_since(at) >= cooldown)
+        {
+            self.gpu = None;
+        }
+        self.gpu.is_some()
     }
 }
 
@@ -226,9 +241,17 @@ pub fn off_duty() -> bool {
 /// Memory is short, and someone else wants the GPU too.
 const MEMORY_AND_GPU: &str = "memory-and-gpu";
 
-/// Whether the monitor wants GPU jobs off the device, even if memory is short.
+/// What the state says while someone else wants the GPU, whatever else the
+/// monitor decides.
+const GPU_WANTED: &str = "gpu_wanted=yes";
+
+/// Whether the monitor wants GPU jobs off the device, even if it holds all
+/// jobs for another reason.
 pub fn wants_gpu() -> bool {
-    pause().as_deref() == Some(b"--gpu") || reason().as_deref() == Some(MEMORY_AND_GPU)
+    enabled()
+        && summary()
+            .split_whitespace()
+            .any(|field| matches!(field, "action=park" | GPU_WANTED))
 }
 
 /// Whether a pause for REASON frees memory and leaves other jobs running.
@@ -452,6 +475,12 @@ fn decide(s: &Sample, l: &Limits, mode: &str, gpu: Response) -> Response {
     combine(memory(s, l), if gpu.0 > other.0 { gpu } else { other })
 }
 
+// Whether someone else wants the GPU, which its own monitor may have found, even
+// if all jobs are on hold.
+fn wants(s: &Sample, mode: &str, found: bool) -> bool {
+    found || (s.game && mode != "unlimited")
+}
+
 // Every response except a pause for memory.
 fn besides_memory(s: &Sample, l: &Limits, mode: &str) -> Response {
     use Level::*;
@@ -543,7 +572,9 @@ pub fn monitor() -> io::Result<()> {
         other_cpus = Some(smooth(other_cpus, s.load * cores as f64 / 100.));
         let reading = gpu.poll(&mode);
         let decision = decide(&s, &limits, &mode, reading.response);
-        let response = policy.update(Instant::now(), decision, cooldown);
+        let now = Instant::now();
+        let response = policy.update(now, decision, cooldown);
+        let wanted = policy.gpu_wanted(now, wants(&s, &mode, reading.wanted), cooldown);
         let Response(level, reason) = response;
         let action = match level {
             Level::Hold => "hold",
@@ -565,9 +596,12 @@ pub fn monitor() -> io::Result<()> {
             metric(s.available),
             shortfall_mib(&s, &limits).max(0.)
         );
-        let summary = summary + &power.summary + &reading.summary;
+        let mut summary = summary + &power.summary + &reading.summary;
+        if wanted {
+            summary.push_str(&format!(" {GPU_WANTED}"));
+        }
         queue::publish(dir, "state", summary.as_bytes())?;
-        if last_action != Some((level, reason, quota)) {
+        if last_action != Some((level, reason, quota, wanted)) {
             eprintln!("compute: {summary}");
             match level {
                 Level::Hold if memory_only(reason) => queue::publish(dir, "paused", MEMORY)?,
@@ -579,7 +613,7 @@ pub fn monitor() -> io::Result<()> {
                     }
                 }
             }
-            last_action = Some((level, reason, quota));
+            last_action = Some((level, reason, quota, wanted));
         }
         gpu.wait(Duration::from_secs(1));
     }
@@ -757,5 +791,33 @@ mod tests {
         assert_eq!(poll(21, Throttle), Throttle);
         assert_eq!(poll(30, Run), Throttle);
         assert_eq!(poll(31, Run), Run);
+    }
+    #[test]
+    fn a_hold_does_not_hide_that_the_gpu_is_wanted() {
+        let l = Limits {
+            psi: [Some(40.), None, None],
+            busy: 50.,
+            temperature: None,
+            reserve: None,
+        };
+        let mut s = Sample {
+            psi: [Some(90.), None, None],
+            game: true,
+            ..Default::default()
+        };
+        let decision = decide(&s, &l, "background", Response::default());
+        assert_eq!(decision, Response(Hold, "cpu-pressure"));
+        assert!(wants(&s, "background", false) && !wants(&s, "unlimited", false));
+        s.game = false;
+        assert!(!wants(&s, "background", false) && wants(&s, "unlimited", true));
+        // It lasts as long as a pause of the GPU would.
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        let mut poll = |t, wanted| {
+            let now = start + Duration::from_secs(t);
+            policy.gpu_wanted(now, wanted, Duration::from_secs(10))
+        };
+        assert!(!poll(0, false) && poll(1, true) && poll(10, false));
+        assert!(poll(10, true) && poll(19, false) && !poll(20, false));
     }
 }

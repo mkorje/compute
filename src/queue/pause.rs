@@ -47,8 +47,7 @@ fn manual_pause(root: &Path) -> Option<Vec<u8>> {
 }
 
 /// Whether someone wants the GPU that this drain's job may use, even if another
-/// pause holds the queue or the job as well. While the monitor itself holds all
-/// jobs, it says so only if memory is what is short.
+/// pause holds the queue or the job as well.
 fn gpu_wanted(root: &Path) -> bool {
     env::var("COMPUTE_SLOT").as_deref() != Ok("cpu")
         && (manual_pause(root).as_deref() == Some(b"--gpu") || crate::pressure::wants_gpu())

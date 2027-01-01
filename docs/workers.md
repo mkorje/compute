@@ -486,6 +486,11 @@ work too, while `gpu.maxTempC` checkpoints and pauses everything. These and
 the VRAM reserve stay active in unlimited mode. A CPU job can keep running
 while the GPU job is parked.
 
+A game that starts can slow down the CPU and need VRAM at once. `compute mode`
+then shows the reason to pause every job, and `gpu_wanted=yes` if GPU jobs
+have to leave the device too. A job that is only suspended [frees its
+VRAM](resources.md#gpus) in that case where it can.
+
 `gpuProcesses` matches exact Linux task names outside compute, up to 15
 characters. Even an idle match parks GPU jobs, while CPU jobs may still
 run at a reduced quota. Polling opens the NVIDIA device nodes and can

@@ -312,6 +312,9 @@ impl Default for Monitor {
 pub(super) struct Reading {
     pub summary: String,
     pub response: Response,
+    /// Whether the job should leave the device, even if the response is to
+    /// hold every job.
+    pub wanted: bool,
     /// How other programs use the device, if the monitor looks.
     demand: Option<Demand>,
 }
@@ -578,9 +581,7 @@ impl Monitor {
         };
         let least = limits.reserve.map(|min| min + required);
         let short = least.is_some_and(|least| free.is_none_or(|n| n < least));
-        let response = if high(temp, limits.temp) {
-            Response(Level::Hold, "gpu-temperature")
-        } else if high(power, limits.power) {
+        let response = if high(power, limits.power) {
             Response(Level::Park, "gpu-power")
         } else if short {
             Response(Level::Park, "vram-reserve")
@@ -593,7 +594,13 @@ impl Monitor {
         } else {
             Response::default()
         };
-        if response.0 == Level::Park {
+        let wanted = response.0 == Level::Park;
+        let response = if high(temp, limits.temp) {
+            Response(Level::Hold, "gpu-temperature")
+        } else {
+            response
+        };
+        if wanted {
             if total(&self.own) > total(&self.parked) {
                 self.parked.clone_from(&self.own);
             }
@@ -630,6 +637,7 @@ impl Monitor {
         Reading {
             summary,
             response,
+            wanted,
             demand: Some(demand),
         }
     }
@@ -667,31 +675,25 @@ mod tests {
     fn safeguards_remain_active_in_unlimited_mode() {
         let mut monitor = Monitor::default();
         let mut sample = |csv| {
-            monitor
-                .evaluate(
-                    Device::parse(csv),
-                    None,
-                    true,
-                    "unlimited",
-                    Limits {
-                        temp: Some(80.),
-                        power: Some(175.),
-                        sm: Some(30.),
-                        ..Default::default()
-                    },
-                )
-                .response
+            let limits = Limits {
+                temp: Some(80.),
+                power: Some(175.),
+                sm: Some(30.),
+                ..Default::default()
+            };
+            let reading = monitor.evaluate(Device::parse(csv), None, true, "unlimited", limits);
+            (reading.response, reading.wanted)
         };
-        assert_eq!(sample("4000,99,150,65,0,0").0, Level::Run);
+        assert_eq!(sample("4000,99,150,65,0,0"), (Response::default(), false));
         assert_eq!(
             sample("4000,99,180,65,0,0"),
-            Response(Level::Park, "gpu-power")
+            (Response(Level::Park, "gpu-power"), true)
         );
-        assert_eq!(
-            sample("4000,99,180,85,0,0"),
-            Response(Level::Hold, "gpu-temperature")
-        );
-        assert_eq!(sample("").0, Level::Hold);
+        // A hot device holds every job, and may be wanted besides.
+        let hot = Response(Level::Hold, "gpu-temperature");
+        assert_eq!(sample("4000,99,150,85,0,0"), (hot, false));
+        assert_eq!(sample("4000,99,180,85,0,0"), (hot, true));
+        assert_eq!(sample("").0.0, Level::Hold);
     }
     #[test]
     fn attribution() {
