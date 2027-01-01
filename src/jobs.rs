@@ -756,6 +756,10 @@ pub fn state(dir: &Path, gpu: bool) -> String {
     let state = match phase {
         "assigned" => format!("assigned to {} ({})", host(dir), read(dir, "progress")),
         "waiting" => held(dir),
+        // The scheduler counts it by the first word.
+        "running" | "retrying" if dir.join(crate::rerun::LINGERS).exists() => {
+            format!("{shown} (waiting for its last attempt to end)")
+        }
         "running" | "paused" if !read(dir, queue::GPU_WAIT).is_empty() => {
             format!(
                 "{shown}, GPU state in host memory ({})",

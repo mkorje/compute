@@ -17,10 +17,12 @@ pub const RERUN: &str = "rerun";
 const PLANNED: &str = "stop_planned";
 /// In a job's directory: it was suspended in memory.
 const SUSPENDED: &str = "suspended";
-/// In a job's directory: the cgroup of its last attempt. Its processes can
-/// outlive their drain by the time they take to save their work, and a drain
-/// in another slot must not run the command beside them.
+/// In the directory of any job: the cgroup of its last attempt. Its processes
+/// can outlive their drain by the time they take to save their work, and a
+/// drain in another slot must not start the job again beside them.
 const GROUP: &str = "group";
+/// In a job's directory: it waits for those processes to end.
+pub const LINGERS: &str = "lingers";
 /// How many interruptions in a row end a job that soon meets them.
 const LIMIT: u64 = 3;
 /// How long a job has to run for an interruption not to count, in
@@ -80,10 +82,9 @@ impl Record {
         (self.early >= LIMIT).then(|| format!("{LIMIT} times in a row in its first hour"))
     }
 
-    /// Begin the attempt that this record is for, of the job in DIR, whose
-    /// processes start in the cgroup GROUP. If this fails, the next record is
-    /// the same as this.
-    pub fn begin(&self, dir: &Path, group: Option<&Path>) -> io::Result<()> {
+    /// Begin the attempt that this record is for, of the job in DIR. If this
+    /// fails, the next record is the same as this.
+    pub fn begin(&self, dir: &Path) -> io::Result<()> {
         // What the last attempt left behind says nothing about this one.
         for name in [
             "exit",
@@ -95,8 +96,6 @@ impl Record {
         ] {
             let _ = fs::remove_file(dir.join(name));
         }
-        let group = group.and_then(identity).unwrap_or_default();
-        publish(dir, GROUP, group.as_bytes())?;
         // Tell ExecStop which job this service runs. Without that, a planned
         // stop only counts as any other.
         if let (Some(runtime), Some(id)) = (crate::shutdown::runtime(), dir.file_name())
@@ -136,14 +135,35 @@ fn identity(group: &Path) -> Option<String> {
     Some(format!("{boot} {number} {}", group.display()))
 }
 
-/// Whether processes of the interrupted job in DIR still run.
+/// Note that the processes of the job in DIR start in the cgroup GROUP, if its
+/// worker has one for them.
+pub fn enter(dir: &Path, group: Option<&Path>) -> io::Result<()> {
+    // The last ones may have ended only after the job was said to wait.
+    queue::remove_if_exists(&dir.join(LINGERS))?;
+    let group = group.and_then(identity).unwrap_or_default();
+    publish(dir, GROUP, group.as_bytes())
+}
+
+/// Say whether the job in DIR, which no drain runs, waits for the processes of
+/// its last attempt. systemd kills those within minutes, but one that hangs in
+/// the kernel stays until the machine reboots, and the job with it.
+pub fn follow(dir: &Path) {
+    let said = dir.join(LINGERS);
+    if !alive(dir) {
+        let _ = queue::remove_if_exists(&said);
+    } else if !said.exists() && publish(dir, LINGERS, b"").is_ok() {
+        queue::note(dir, "waiting for the processes of the last attempt to end");
+    }
+}
+
+/// Whether processes of the last attempt of the job in DIR, which no drain
+/// runs, are still there. Nobody can tell on a worker without cgroups.
 pub fn alive(dir: &Path) -> bool {
     let last = crate::jobs::read(dir, GROUP);
     let Some(group) = last.splitn(3, ' ').nth(2).map(Path::new) else {
         return false;
     };
-    dir.join("started").exists()
-        && identity(group).as_ref() == Some(&last)
+    identity(group).as_ref() == Some(&last)
         && fs::read_to_string(group.join("cgroup.events"))
             .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
 }
@@ -237,12 +257,15 @@ mod tests {
         };
         events("1");
         assert!(!alive(&dir));
-        Record::default().begin(&dir, Some(&group)).unwrap();
-        assert!(!alive(&dir));
-        fs::write(dir.join("started"), "").unwrap();
+        enter(&dir, Some(&group)).unwrap();
         assert!(alive(&dir));
+        follow(&dir);
+        assert!(dir.join(LINGERS).exists());
         events("0");
         assert!(!alive(&dir));
+        // The next attempt can begin before anyone follows up on that.
+        enter(&dir, Some(&group)).unwrap();
+        assert!(!dir.join(LINGERS).exists());
         // Another job runs in its place, or this was before a reboot.
         events("1");
         let earlier = crate::jobs::read(&dir, GROUP);
@@ -252,6 +275,12 @@ mod tests {
             fs::write(dir.join(GROUP), other).unwrap();
             assert!(!alive(&dir));
         }
+        // It is gone, or the worker never had one.
+        enter(&dir, Some(&group)).unwrap();
+        fs::remove_dir_all(&group).unwrap();
+        assert!(!alive(&dir));
+        enter(&dir, None).unwrap();
+        assert!(!alive(&dir));
         fs::remove_dir_all(&root).unwrap();
     }
 

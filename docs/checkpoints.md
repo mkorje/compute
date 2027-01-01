@@ -25,6 +25,12 @@ job failed. A job without checkpoints is marked `interrupted` rather than
 run again, so nothing replays without your say. For a program that saves its
 own progress, [`--rerun`](#programs-that-save-their-own-progress) says so.
 
+A job goes on only once all processes of its last attempt have ended, and its
+status and log say so while it waits. After a crash of the worker's service,
+systemd kills them within two and a half minutes, or twenty minutes on a worker
+with `worker.criu.enable`. One that hangs in the kernel, as on a broken disk,
+stays until the worker reboots.
+
 ## What a checkpoint holds
 
 A DMTCP checkpoint holds every process of the job, such as the commands a

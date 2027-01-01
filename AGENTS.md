@@ -212,10 +212,10 @@ there and out of the repository, which should suit any fleet.
   reruns it: never stop one to free memory, since that loses its work since
   its last save. Workers from before refuse the field, so send it only to
   those whose probe reports `reruns`, and keep it out of the command that a
-  worker stores. Its processes can outlive a drain by the time they get to
-  save their work, so another slot's drain first waits until the cgroup of the
-  last attempt is empty. A drain from before an upgrade ends such a job as
-  interrupted.
+  worker stores. A drain from before an upgrade ends such a job as interrupted.
+- The processes of any job can outlive a drain by the time they get to save
+  their work, so another slot's drain first waits until the cgroup of the last
+  attempt is empty, and the job's status says so.
 - Pause and cancel are marker files, so they need no systemd privileges.
   A drain becomes a manual pause under the pending lock once its last job
   leaves. src/supervise.rs makes the drain a child subreaper so that they
