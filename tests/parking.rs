@@ -37,6 +37,9 @@ struct Host {
     dumps_fail: bool,
     /// Dumps do not end before this does.
     dumps_hang: bool,
+    /// Nothing more can be written beside an image, as on a disk that it has
+    /// filled.
+    disk_full: bool,
     /// How many dumps began.
     begun: usize,
     /// Another program takes part of the job's VRAM as soon as the job leaves
@@ -122,6 +125,10 @@ impl Host {
             ["dump", images, keep_running, _] => {
                 assert!(self.parked.len() == 2 && !self.stopped);
                 fs::write(format!("{images}/pages-1.img"), "pages").unwrap();
+                if self.disk_full {
+                    // No file can take this name.
+                    fs::create_dir(format!("{images}/cuda")).unwrap();
+                }
                 self.dumps.push(*keep_running == "1");
                 vec!["done", "0", ""]
             }
@@ -525,6 +532,54 @@ fn a_failed_dump_answers_those_who_asked_while_it_ran() {
     sleep(Duration::from_secs(1));
     assert_eq!(job.host().begun, 1);
     assert!(!job.runtime.join("stop").exists());
+}
+
+#[test]
+fn a_running_job_outlives_an_image_that_cannot_be_kept() {
+    let job = Job::start("parking-full");
+    job.host().disk_full = true;
+    let manual = job.dir.join("checkpoint");
+    fs::write(&manual, "").unwrap();
+    job.wait("the checkpoint to fail", || {
+        job.log()
+            .contains("checkpoint failed: cannot keep the checkpoint")
+    });
+    job.wait_until_back();
+    let task = job.dir.join("compute/jobs/task");
+    assert_eq!(fs::read_dir(task.join("images")).unwrap().count(), 0);
+    job.wait("the fault", || job.runtime.join("fault").exists());
+    job.host().disk_full = false;
+    fs::write(&manual, "").unwrap();
+    job.wait("the next one", || task.join("current").exists());
+    assert!(!job.host().killed);
+}
+
+#[test]
+fn a_job_whose_last_image_cannot_be_kept_resumes_from_the_one_before() {
+    let job = Job::restore("parking-lost", 8192);
+    job.wait_until_back();
+    job.host().disk_full = true;
+    let asked = job.stop_worker().wait_with_output().unwrap();
+    assert!(asked.status.success(), "{asked:?}");
+    assert_eq!(job.host().dumps, [false]);
+    // The supervisor waits to be stopped, rather than end as if the job had.
+    assert!(job.runtime.join("stopped").exists() && !job.host().killed);
+    let task = job.dir.join("compute/jobs/task");
+    let current = fs::read_link(task.join("current")).unwrap();
+    assert_eq!(current.to_str(), Some("images/1"));
+    assert_eq!(fs::read_dir(task.join("images")).unwrap().count(), 1);
+    let log = job.log();
+    assert!(
+        log.contains("so the job resumes from the one before"),
+        "{log}"
+    );
+
+    // Without one, there is nothing to go on from.
+    let mut job = Job::start("parking-lost-first");
+    job.host().disk_full = true;
+    job.ask_to_stop();
+    assert_eq!(job.supervisor.wait().unwrap().code(), Some(1));
+    assert!(!job.runtime.join("stopped").exists());
 }
 
 #[test]

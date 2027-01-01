@@ -959,6 +959,8 @@ enum Saved {
     Yes,
     // The dump failed and the job runs on.
     No(String),
+    // The dump ended the job, but its image could not be kept.
+    Lost(String),
 }
 
 /// Make a directory for the job's next image generation in IMAGES, and return
@@ -986,8 +988,9 @@ fn discard(partial: &Path) {
 /// processes whose GPU state is in host memory. If it names any, a foreground
 /// app may still own the GPU, so leave them parked if the dump fails. State
 /// that only this dump moved returns at once, unless someone else has taken
-/// its VRAM or the driver fails, and then stays in PARKED too. An error means
-/// that the job cannot continue.
+/// its VRAM or the driver fails, and then stays in PARKED too. An image that
+/// cannot be kept is discarded, and the one before stays. An error means that
+/// the job cannot continue.
 fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<Saved> {
     let images = dir.join("images");
     let began = Instant::now();
@@ -1054,32 +1057,65 @@ fn checkpoint(dir: &Path, keep_running: bool, parked: &mut Vec<u32>) -> Result<S
         discard(&partial);
         return Ok(Saved::No(err.to_string()));
     }
-    if paired && !partial.join("work").is_dir() {
-        return Err("CRIU completed without a workspace snapshot".into());
+    if let Err(err) = keep(dir, &partial, number, &suspended, froze) {
+        // The image may have filled the disk.
+        discard(&partial);
+        let why = format!("cannot keep the checkpoint: {err}");
+        return Ok(if keep_running {
+            Saved::No(why)
+        } else {
+            Saved::Lost(why)
+        });
     }
-    let pids: Vec<_> = suspended.iter().map(u32::to_string).collect();
-    queue::publish(&partial, "cuda", pids.join("\n").as_bytes())?;
-    if let Err(err) = crate::compat::record(&partial) {
-        eprintln!("compute: cannot record where the checkpoint was written: {err}");
-    }
-    crate::pace::record(&partial, froze);
-    // Without checksums the generation is still usable, but unverified.
-    if let Err(err) = record_checksums(&partial) {
-        eprintln!("compute: cannot record the checkpoint's checksums: {err}");
-    }
-    sync_generation(&partial)?;
-    let number = crate::rollback::assign(dir, number).unwrap_or_else(|err| {
-        eprintln!("compute: cannot record the checkpoint's number: {err}");
-        number
-    });
-    let complete = images.join(number.to_string());
-    fs::rename(&partial, &complete)?;
-    File::open(&images)?.sync_all()?;
-    point_to(dir, number)?;
     if let Err(err) = retire(dir).and_then(|()| crate::rollback::forget_aside(dir)) {
         eprintln!("compute: could not retire old CRIU checkpoint: {err}");
     }
     Ok(Saved::Yes)
+}
+
+/// Make the finished dump in PARTIAL the last checkpoint of the job in DIR.
+/// NUMBER is its own, SUSPENDED lists the processes whose GPU state it holds,
+/// and the job stood still for as long as FROZE. After an error, the checkpoint
+/// before is still the last one, and the dump is in PARTIAL again.
+fn keep(dir: &Path, partial: &Path, number: u64, suspended: &[u32], froze: Duration) -> Result<()> {
+    if dir.join("paired").exists() && !partial.join("work").is_dir() {
+        return Err("CRIU completed without a workspace snapshot".into());
+    }
+    let pids: Vec<_> = suspended.iter().map(u32::to_string).collect();
+    queue::publish(partial, "cuda", pids.join("\n").as_bytes())?;
+    if let Err(err) = crate::compat::record(partial) {
+        eprintln!("compute: cannot record where the checkpoint was written: {err}");
+    }
+    crate::pace::record(partial, froze);
+    // Without checksums the generation is still usable, but unverified.
+    if let Err(err) = record_checksums(partial) {
+        eprintln!("compute: cannot record the checkpoint's checksums: {err}");
+    }
+    sync_generation(partial)?;
+    let number = crate::rollback::assign(dir, number).unwrap_or_else(|err| {
+        eprintln!("compute: cannot record the checkpoint's number: {err}");
+        number
+    });
+    let images = dir.join("images");
+    let complete = images.join(number.to_string());
+    fs::rename(partial, &complete)?;
+    let pointed = File::open(&images)
+        .and_then(|images| images.sync_all())
+        .and_then(|()| point_to(dir, number));
+    match pointed {
+        // It can fail to sync the pointer once that names the new one. Both
+        // are there for a restore, whichever it finds after a crash.
+        Err(err) if current(dir).is_ok_and(|newest| newest == number) => {
+            eprintln!("compute: cannot sync the last checkpoint's name: {err}");
+        }
+        Err(err) => {
+            // Only under this name may it be removed bit by bit.
+            fs::rename(&complete, partial)?;
+            return Err(err.into());
+        }
+        Ok(()) => {}
+    }
+    Ok(())
 }
 
 fn mark(runtime: Option<&Path>, name: &str, text: &str) {
@@ -1332,6 +1368,15 @@ impl<'a> Supervisor<'a> {
         Ok(())
     }
 
+    /// Answer a request to stop, for which CRIU has killed the job. Whoever
+    /// asked then stops this process.
+    fn stopped(&self) -> ! {
+        mark(self.runtime.as_deref(), "stopped", "");
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     /// Save the job if a checkpoint is due or someone asks for one, and return
     /// whether it was time for that. A stop then ends the job, and this waits
     /// for the end of its own process. An error means that the job cannot
@@ -1378,13 +1423,21 @@ impl<'a> Supervisor<'a> {
         let saved = checkpoint(self.dir, !stop, &mut self.parked);
         self.pace.done(matches!(saved, Ok(Saved::Yes)));
         match saved {
-            Ok(Saved::Yes) if stop => {
-                mark(self.runtime.as_deref(), "stopped", "");
-                // CRIU killed the job. Whoever asked now stops this process.
-                loop {
-                    std::thread::sleep(Duration::from_millis(200));
+            Ok(Saved::Yes) if stop => self.stopped(),
+            // The job goes on from the checkpoint before, like one that
+            // crashed, so give the same answer.
+            Ok(Saved::Lost(err)) if current(self.dir).is_ok() => {
+                let why = format!("{err}, so the job resumes from the one before");
+                eprintln!("compute: {why}");
+                match &self.runtime {
+                    Some(runtime) if shutdown::stopping() => {
+                        crate::faults::leave_at_stop(runtime, &why);
+                    }
+                    _ => crate::faults::leave(&why),
                 }
+                self.stopped();
             }
+            Ok(Saved::Lost(err)) => return Err(err.into()),
             Ok(Saved::Yes) => {
                 if manual {
                     eprintln!("compute: manual checkpoint complete");
@@ -1487,6 +1540,30 @@ mod tests {
         assert_eq!(fs::read(work.join("numbers")).unwrap(), b"1");
         assert_eq!(fs::read(task.join("interrupted/numbers")).unwrap(), b"12");
         fs::remove_dir_all(job).unwrap();
+    }
+
+    #[test]
+    fn a_dump_that_cannot_become_current_is_partial_again() {
+        let task = env::temp_dir().join(format!("compute-criu-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&task);
+        let partial = task.join("images/.2");
+        fs::create_dir_all(task.join("images/1")).unwrap();
+        fs::create_dir(&partial).unwrap();
+        fs::write(partial.join("pages-1.img"), "pages").unwrap();
+        point_to(&task, 1).unwrap();
+        let keep = || keep(&task, &partial, 2, &[7], Duration::ZERO);
+        // In the way of the new pointer.
+        let blocker = task.join(".current.tmp");
+        fs::create_dir(&blocker).unwrap();
+        assert!(keep().is_err());
+        assert_eq!(current(&task).unwrap(), 1);
+        assert_eq!(generations(&task.join("images")).unwrap(), [1]);
+        assert!(partial.exists());
+        fs::remove_dir(&blocker).unwrap();
+        keep().unwrap();
+        assert!(current(&task).unwrap() > 1 && !partial.exists());
+        assert_eq!(read_pids(&task.join("current/cuda")).unwrap(), [7]);
+        fs::remove_dir_all(task).unwrap();
     }
 
     #[test]

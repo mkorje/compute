@@ -527,7 +527,9 @@ there and out of the repository, which should suit any fleet.
   nothing meanwhile.
 - A supervisor completes a dump even if whoever asked for the stop gave up
   meanwhile, and CRIU then ends the job. The drain watches for that answer
-  and starts the job again from the image.
+  and starts the job again from the image. If that cannot be kept, as on a disk
+  that it has filled, the answer is the same and the job resumes from the
+  checkpoint before.
 - If host memory cannot take the state, the supervisor says so in `gpu_held`,
   and the drain kills the job if its image is recent enough, is paired with
   its files and can fit in host memory later. Freeze the supervisor and look
