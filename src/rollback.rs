@@ -315,7 +315,9 @@ pub fn take(dir: &Path) -> io::Result<Option<u64>> {
     let Some(asked) = modified(dir, REQUEST) else {
         return Ok(None);
     };
-    if modified(dir, "started").is_some_and(|started| started > asked) {
+    // A drain that heeds requests took over any that it found. Times alone
+    // cannot tell, since the clock can have been set back.
+    if !heeded(dir) && modified(dir, "started").is_some_and(|started| started > asked) {
         let ignored = pending(dir).map(|request| request.number);
         fs::remove_file(dir.join(REQUEST))?;
         return Ok(ignored);
@@ -509,6 +511,17 @@ mod tests {
         assert!(!heeded(&dir));
         assert_eq!(take(&dir).unwrap(), Some(4));
         assert_eq!((pending(&dir), taken()), (None, None));
+        // The clock was ahead when this version last started the job.
+        heed(&dir).unwrap();
+        for name in ["started", HEEDED] {
+            let ahead = SystemTime::now() + std::time::Duration::from_secs(3600);
+            let file = File::options().write(true).open(dir.join(name)).unwrap();
+            file.set_modified(ahead).unwrap();
+        }
+        assert!(heeded(&dir));
+        fs::write(dir.join(REQUEST), "4 70").unwrap();
+        assert_eq!(take(&dir).unwrap(), None);
+        assert_eq!((pending(&dir), taken()), (None, Some(4)));
         fs::remove_dir_all(dir).unwrap();
     }
 
