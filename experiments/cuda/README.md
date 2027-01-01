@@ -94,6 +94,7 @@ a restore. Grant the capabilities of the `criu` arm, and the two that
 compute-keeper uses to continue the job's clocks:
 
 ```sh
+nix build .#cuda-experiment --out-link result-cuda
 caps="CAP_CHECKPOINT_RESTORE CAP_SYS_PTRACE CAP_SYS_ADMIN CAP_SYS_TIME"
 sudo systemd-run --uid="$USER" --pipe --wait --collect --same-dir \
   -p NoNewPrivileges=yes -p ProtectProc=invisible \
