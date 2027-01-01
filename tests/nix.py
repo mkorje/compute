@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(dir=base, prefix="compute-") as tmp:
         ("--devshell", project, ["bash", "-c", 'compute-greeting "$WORD $(cat input)"'], "ready unstaged"),
     ]:
         named = run(binary, "worker", "submit", kind, ref, "--cpus", "1",
-                    "--memory", "1M", "--input", project, "--checkpoint", "auto", "--", *command)
+                    "--memory", "1M", "--input", project, "--", *command)
         job = root / named
         assert (job / "roots/path").exists()
         run(binary, "queue-drain")

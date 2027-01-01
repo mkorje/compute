@@ -8,7 +8,6 @@ compute submit \
   --devshell . \
   --cpus 8 \
   --memory 16G \
-  --checkpoint auto \
   --input . \
   -- python experiment.py
 ```
