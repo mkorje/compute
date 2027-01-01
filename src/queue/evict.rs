@@ -302,6 +302,17 @@ pub(super) fn let_go(root: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Take back that the running job in DIR was chosen to free memory if the
+/// shortage ended before the job could pause. It would otherwise pause at once
+/// at the next one, even if another is the better choice by then.
+pub(super) fn forget_choice(dir: &Path) {
+    // Look at the mark first, since the next shortage can bring a new one.
+    let mark = dir.join(EVICT);
+    if mark.exists() && crate::pressure::shortfall().is_none() {
+        let _ = fs::remove_file(mark);
+    }
+}
+
 /// Choose jobs to pause if the worker runs short of memory.
 pub(super) fn relieve(root: &Path) {
     if let Some(shortfall) = crate::pressure::shortfall()
