@@ -24,14 +24,7 @@ there and out of the repository, which should suit any fleet.
   build talks to that scheduler and can queue real jobs, so set it to
   something invalid first.
 
-## Goals and design
-
-Run arbitrary long computations on spare home machines, with minimal
-impact on foreground compilations, cameras and AI services. Prefer simple
-Linux tools and a small Rust CLI, transparent checkpointing wherever
-practical and ordinary commands such as `compute status` over SSH. The
-backend is systemd and SSH, after a trial of HTCondor failed on packaging.
-All client jobs go through one scheduler.
+## How the code keeps to the design
 
 ### Client and scheduler
 

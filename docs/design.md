@@ -13,8 +13,11 @@ compute submit \
   -- python experiment.py
 ```
 
-Workers should yield to foreground work and keep a job's progress through
-interruptions. All clients submit through one scheduler.
+compute runs arbitrary long computations on spare home machines. Workers
+should yield to foreground work, such as compilations, cameras and AI
+services, and keep a job's progress through interruptions, with transparent
+checkpoints wherever that is practical. All clients submit through one
+scheduler.
 
 Do not reopen the decisions below without a new reason. The linked issues say
 more about each. [AGENTS.md](../AGENTS.md) records how the code keeps to them,
@@ -82,6 +85,9 @@ services stay responsive:
 
 ## Scope
 
+- **compute is a small Rust CLI over simple Linux tools.** systemd and SSH do
+  the work underneath, after a trial of HTCondor failed on packaging, and
+  ordinary commands such as `compute status` work over SSH.
 - **compute reports what happened and prints figures**, and leaves showing
   them to standard desktop interfaces rather than to one bar or notification
   daemon.
