@@ -2537,6 +2537,18 @@ fn kept_inputs_go_with_what_an_interrupted_removal_left() {
 }
 
 #[test]
+fn a_job_that_made_its_tree_read_only_can_run_again() {
+    let q = Queue::new("closed-tree");
+    let (id, dir) = q.submit(&["--no-checkpoint", "--", "chmod", "a-w", "."]);
+    q.run(&["queue-drain"]);
+    assert_eq!(read(&dir.join("result")), "completed");
+    let again = String::from_utf8(q.run(&["retry", &id]).stdout).unwrap();
+    q.run(&["queue-drain"]);
+    let result = q.0.join(again.trim()).join("result");
+    assert_eq!(read(&result), "completed");
+}
+
+#[test]
 fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
     use std::os::unix::fs::PermissionsExt;
     let q = Queue::new("stubborn");

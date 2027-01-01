@@ -136,11 +136,39 @@ fn open_dir_at(dir: &File, name: &CStr) -> io::Result<File> {
 // Let the user list, change and move DIR, which a job may have forbidden even
 // to its own user.
 fn unseal(dir: &File) -> io::Result<()> {
-    let mode = dir.metadata()?.mode();
-    if mode & 0o700 == 0o700 {
+    grant(dir, 0o700)
+}
+
+// Add BITS to the mode of the open FILE, which can be only a path.
+fn grant(file: &File, bits: u32) -> io::Result<()> {
+    let mode = file.metadata()?.mode();
+    if mode & bits == bits {
         return Ok(());
     }
-    fs::set_permissions(inside(dir), fs::Permissions::from_mode(mode | 0o700))
+    fs::set_permissions(inside(file), fs::Permissions::from_mode(mode | bits))
+}
+
+/// Give the user back the permissions BITS for PATH, which a job may have taken
+/// away even from its own user. Refuses a symlink.
+pub fn permit(path: &Path, bits: u32) -> io::Result<()> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(O_PATH | O_NOFOLLOW)
+        .open(path)?;
+    if file.metadata()?.is_symlink() {
+        return Err(io::Error::other(format!("{} is a symlink", path.display())));
+    }
+    grant(&file, bits)
+}
+
+/// Move the directory SOURCE to TARGET, which is in another directory. That
+/// changes SOURCE too, so it takes permission to write there, which a job may
+/// have given up.
+pub fn move_dir(source: &Path, target: &Path) -> io::Result<()> {
+    let mode = source.symlink_metadata()?.permissions();
+    permit(source, 0o700)?;
+    fs::rename(source, target)?;
+    fs::set_permissions(target, mode)
 }
 
 // Move the directory NAME in DIR up into TOP, whose contents all go. MOVED
