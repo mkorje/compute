@@ -86,7 +86,18 @@ pub const INTERRUPTED: &str = "interrupted";
 pub fn restore_work(dir: &Path, work: &Path) -> io::Result<()> {
     let current = dir.join("current");
     let restored = dir.join("restored");
-    clone_tree(&current.join("work"), &restored, false)?;
+    let previous = dir.join(INTERRUPTED);
+    // The copy may need its room. Without a working tree, an earlier restore
+    // ended halfway, and that is the tree it replaced.
+    let replaces = work.try_exists()?;
+    if replaces && previous.try_exists()? {
+        crate::btrfs::remove(&previous)?;
+    }
+    if let Err(error) = clone_tree(&current.join("work"), &restored, false) {
+        // A part of it must not fill the disk until the next attempt.
+        let _ = crate::btrfs::remove(&restored);
+        return Err(error);
+    }
     // The job can replace the tree in its checkpoint with a symlink, which
     // the copy keeps. Its sandbox would then allow writes where that leads.
     if !restored.symlink_metadata()?.is_dir() {
@@ -94,11 +105,7 @@ pub fn restore_work(dir: &Path, work: &Path) -> io::Result<()> {
             "the working tree in the checkpoint is not a directory",
         ));
     }
-    let previous = dir.join(INTERRUPTED);
-    if work.try_exists()? {
-        if previous.try_exists()? {
-            crate::btrfs::remove(&previous)?;
-        }
+    if replaces {
         crate::btrfs::move_dir(work, &previous)?;
     }
     crate::btrfs::move_dir(&restored, work)?;
@@ -1305,6 +1312,23 @@ mod tests {
         crate::btrfs::remove(&root).unwrap();
         assert_eq!(restored, [Ok(()), Ok(())]);
         assert_eq!(found, ("saved".into(), 0o555));
+    }
+
+    #[test]
+    fn a_copy_of_the_working_tree_can_have_the_room_of_the_one_replaced_before() {
+        let root = std::env::temp_dir().join(format!("compute-replaced-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (dir, work) = (root.join("task"), root.join("work"));
+        fs::create_dir_all(dir.join("interrupted")).unwrap();
+        fs::write(dir.join("interrupted/mine"), "").unwrap();
+        // An earlier restore ended before the new tree was in place, so this
+        // is still what the job had. Nothing can be copied here.
+        assert!(restore_work(&dir, &work).is_err());
+        assert!(dir.join("interrupted/mine").exists());
+        fs::create_dir(&work).unwrap();
+        assert!(restore_work(&dir, &work).is_err());
+        assert!(!dir.join("interrupted").exists() && work.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
