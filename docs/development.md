@@ -165,7 +165,7 @@ codeql database analyze /tmp/compute-db --rerun \
 | `.github/codeql/extensions/` | Which input CodeQL distrusts, and what makes it safe |
 | `extensions/` | Programs for one kind of job, which only use what every job can |
 | `nix/nixos.nix`, `nix/scheduler.nix`, `nix/home-manager.nix` | Modules |
-| `nix/dmtcp-fork.patch` | A fix to DMTCP for jobs that start many processes |
+| `nix/dmtcp-fork.patch`, `nix/dmtcp-exec.patch` | Fixes to DMTCP for jobs that start many programs |
 | `nix/*-test.nix`, `nix/check.nix` | NixOS virtual machine tests and the module check |
 | `tests/control.rs`, `tests/queue.rs`, `tests/keeper.rs`, `tests/parking.rs`, `tests/cuda.rs`, `tests/events.rs`, `tests/counts.rs`, `tests/top.rs` | Local scheduling, queue, keeper, GPU parking, CUDA helper, event, count and live view tests |
 
@@ -199,17 +199,16 @@ monitor holds them.
   local DMTCP sockets and unprivileged user namespaces. In isolated queues,
   it interrupts jobs repeatedly, restores one after a simulated reboot with
   its clocks continued, and checks a job with a child process, one that
-  keeps starting programs, a failed image, a child's lost image, an image
-  that takes long, a job without paired files, a checkpoint that cannot be
-  restored, going back to a chosen one, restores that hang while loading an
-  image and after it, a restored job that cannot report itself, a pause of
-  the GPU that becomes a full one and a memory hold that checkpoints only
-  the chosen job.
+  keeps starting programs, one that replaces its program, a failed image, a
+  child's lost image, an image that takes long, a job without paired files,
+  a checkpoint that cannot be restored, going back to a chosen one, restores
+  that hang while loading an image and after it, a restored job that cannot
+  report itself, a pause of the GPU that becomes a full one and a memory
+  hold that checkpoints only the chosen job.
   `--only test_clocks` runs just that part. `nix develop` turns off address
-  randomization, which crashes programs that a DMTCP job runs, so the test
-  turns it back on. Given an earlier build as a second argument, it
-  interrupts a job under that build and restores it under the first. Only a
-  live run can do that.
+  randomization, which workers keep, so the test turns it back on. Given an
+  earlier build as a second argument, it interrupts a job under that build
+  and restores it under the first. Only a live run can do that.
 
 ## Virtual machine tests
 

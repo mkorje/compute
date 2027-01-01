@@ -1,0 +1,23 @@
+Do not unmap memory of a program that was just started.
+
+DMTCP reserves 90 MiB of each process's address space for a later restore. When
+a process ran another program, it passed on where that was, and the new program
+then unmapped the same addresses in its own memory. The kernel places a program's
+libraries at random, so about one program in ten thousand lost some of them, or
+other memory, and crashed.
+
+diff --git a/src/processinfo.cpp b/src/processinfo.cpp
+index 8506ca1..51c87b3 100644
+--- a/src/processinfo.cpp
++++ b/src/processinfo.cpp
+@@ -439,6 +439,10 @@ ProcessInfo::updateCkptDirFileSubdir(string newCkptDir)
+ void
+ ProcessInfo::postExec()
+ {
++  // This was reserved in the address space of the program before exec. init()
++  // would unmap whatever the new program has there.
++  restoreBuf = {0, 0};
++
+   string procSelfExeStr = jalib::Filesystem::ResolveSymlink("/proc/self/exe");
+   strncpy(procSelfExe, procSelfExeStr.c_str(), sizeof(procSelfExe) - 1);
+ 
