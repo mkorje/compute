@@ -309,6 +309,13 @@ explains how they are confined. CRIU has limits of its own:
   thus see children that it did not start, and those that it never waits for
   stay as zombies once they exit. If it turns this off, it gets no checkpoints
   while such a process runs, and its log says so.
+- CRIU cannot bring back every arrangement of sessions. It always can if each
+  process leads its own session or is in that of its parent. It also can for
+  any child of the job's first process, such as a daemon, even if the leader
+  of its session has exited. Any other process needs the leader of its session
+  among its ancestors, and none of them may be a daemon whose session has lost
+  its leader. A job gets no checkpoints while it has a process whose session
+  CRIU could not restore, and its log names one.
 - A restore needs the job's original process IDs. compute starts CRIU
   jobs at a random ID in the upper half of `kernel.pid_max`, so a clash
   after a reboot is unlikely. If one happens, the restore fails, and so

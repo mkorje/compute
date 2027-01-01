@@ -548,6 +548,10 @@ there and out of the repository, which should suit any fleet.
   by the CRIU that flake.nix patches. The program can turn this off until the
   next restore, and orphans then come to the warden. It parks and signals them
   with the job, but refuses to dump the job while there are any.
+- CRIU dumps any arrangement of sessions, but restores only some of them. So
+  before a dump, src/sessions.rs goes through the job's processes as CRIU
+  does at a restore, and the warden refuses what would fail then. Compare it
+  with prepare_pstree_ids when CRIU changes.
 - The drain notes what each process of a GPU job holds on the device, beside
   the sum, so that a job waits for no VRAM of a process that has exited. So
   does the monitor, whose pause would otherwise wait for it too.
