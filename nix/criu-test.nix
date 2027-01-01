@@ -105,6 +105,27 @@ let
         orphan("left", True, left)
     count("numbers")
   '';
+  # Counts until its working directory holds a file named stop, and never waits
+  # for its children. Each has started a process in a session of its own, and
+  # both have exited.
+  zombies = pkgs.writeText "zombies.py" ''
+    import os, time
+    # CRIU's helpers take the first free IDs after this process. Leave some
+    # that nothing else can take meanwhile.
+    for _ in range(8):
+        os.waitpid(os.fork() or os._exit(0), 0)
+    for _ in range(4):
+        if os.fork() == 0:
+            os.setsid()
+            os.fork()
+            os._exit(0)
+    i = 0
+    while not os.path.exists("stop"):
+        with open("numbers", "a") as output:
+            print(i, file=output)
+        i += 1
+        time.sleep(0.1)
+  '';
   # Marks a stored submission as a CRIU job, as the job itself could.
   flip = pkgs.writeText "flip.py" ''
     import sys
@@ -125,6 +146,7 @@ pkgs.testers.runNixOSTest {
         flip
         growing
         orphans
+        zombies
       ];
       memorySize = 2048;
       cores = 2;
@@ -700,6 +722,31 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"touch {queue}/{lost}/work/stop")
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{lost}/result", timeout=60)
         counted = [int(n) for n in worker.succeed(f"cat {queue}/{lost}/work/numbers").split()]
+        t.assertEqual(counted, list(range(len(counted))))
+        only_keepers_hold_capabilities()
+
+    with subtest("CRIU restores zombies whose session leaders are zombies too"):
+        idle = as_tester("compute worker submit --criu -- ${python} ${zombies}").strip()
+        job, task = f"{queue}/{idle}", f"{queue}/{idle}/compute/jobs/task"
+        output = f"{job}/work/numbers"
+        wait(f"test -s {output}")
+        pid = worker.succeed(f"cat {task}/pid").strip()
+        processes = f"ps -o state=,pid=,sid= --ppid {pid} | sort"
+        wait(f"test $({processes} | grep -c ^Z) = 8")
+        before = worker.succeed(processes)
+        # Without the patch in flake.nix, nearly every such restore hangs.
+        for turn in (1, 2):
+            as_tester(f"compute worker pause {idle}")
+            wait(f"test $(grep -c 'paused after a checkpoint' {job}/log) = {turn}", timeout=90)
+            saved = len(numbers())
+            as_tester(f"compute worker resume {idle}")
+            wait(f"test $(grep -c 'restored the job from its last CRIU checkpoint' {job}/log) = {turn}")
+            wait_for_numbers(saved + 10)
+            t.assertEqual(worker.succeed(processes), before)
+        t.assertNotIn("stopped making progress", worker.succeed(f"cat {job}/log"))
+        worker.succeed(f"touch {job}/work/stop")
+        wait(f"grep -qx completed {job}/result")
+        counted = numbers()
         t.assertEqual(counted, list(range(len(counted))))
         only_keepers_hold_capabilities()
 
