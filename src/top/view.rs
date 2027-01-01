@@ -235,10 +235,13 @@ impl Log {
                 self.lines.push_back(line);
                 self.count += 1;
             } else {
-                if self.partial.len() >= LINE && byte == b'\r' {
+                // A return starts a long line over once something follows it,
+                // since it can also belong to the end of the line.
+                let returned = self.partial.last() == Some(&b'\r');
+                if self.partial.len() >= LINE && returned && byte != b'\r' {
                     self.partial.clear();
                 }
-                if self.partial.len() < LINE {
+                if self.partial.len() < LINE || (byte == b'\r' && !returned) {
                     self.partial.push(byte);
                 }
             }
@@ -1055,6 +1058,10 @@ mod tests {
         assert_eq!(log.partial.len(), LINE);
         log.add(b"\rnew\n");
         assert_eq!(log.lines, ["new"]);
+        log.add("x".repeat(3 * LINE).as_bytes());
+        log.add(b"\r");
+        log.add(b"\n");
+        assert_eq!(log.lines, ["new", &"x".repeat(LINE)]);
         log.add("y\n".repeat(LINES + 5).as_bytes());
         assert_eq!(log.lines.len(), LINES);
     }
