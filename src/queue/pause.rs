@@ -30,11 +30,21 @@ const REFUSED: &[u8] = b"refused ";
 const LONGEST_FREEZE: Duration = Duration::from_secs(600);
 
 pub(super) fn automatic_pause() -> Option<Vec<u8>> {
+    for_slot(crate::pressure::pause)
+}
+
+/// The same for a job that already runs, for its drain and its supervisor. A
+/// worker that wakes from sleep must not stop its jobs before its monitor can
+/// report again.
+fn running_pause() -> Option<Vec<u8>> {
+    for_slot(crate::pressure::running_pause)
+}
+
+fn for_slot(pause: fn() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
     if scheduling() {
         return None;
     }
-    crate::pressure::pause()
-        .filter(|pause| pause != b"--gpu" || env::var("COMPUTE_SLOT").as_deref() == Ok("gpu"))
+    pause().filter(|pause| pause != b"--gpu" || env::var("COMPUTE_SLOT").as_deref() == Ok("gpu"))
 }
 
 /// The queue-wide manual pause: `--gpu` for GPU jobs only, or anything else
@@ -53,9 +63,10 @@ fn gpu_wanted(root: &Path) -> bool {
         && (manual_pause(root).as_deref() == Some(b"--gpu") || crate::pressure::wants_gpu())
 }
 
-/// Whether the monitor or the queue-wide MANUAL pause parks GPU jobs only.
+/// Whether the monitor or the queue-wide MANUAL pause parks only the GPU state of
+/// a running job.
 pub fn gpu_paused(manual: Option<Vec<u8>>) -> bool {
-    gpu_only(manual.as_deref(), automatic_pause().as_deref())
+    gpu_only(manual.as_deref(), running_pause().as_deref())
 }
 
 // A full pause wins if both a user and the monitor have requested one.
@@ -119,9 +130,12 @@ pub fn describe_pause(cause: &str) -> String {
 }
 
 /// Whether a pause holds the job in DIR. One for memory alone holds jobs
-/// that have not started and those that the worker chose to free it.
+/// that have not started and those that the worker chose to free it. Whoever
+/// asks looks only once, so a monitor that seems gone counts as such at once.
 pub fn pause_holds(root: &Path, dir: &Path) -> bool {
-    pause_wanted(root, dir) || (!dir.join("started").exists() && paused(root))
+    let (manual, automatic) = (manual_pause(root), automatic_pause());
+    Pause::under(dir, manual.as_deref(), automatic.as_deref()).is_some()
+        || (!dir.join("started").exists() && paused(root))
 }
 
 /// Whether a running job should pause.
@@ -143,16 +157,17 @@ impl Pause {
     /// reading that misses it would make a GPU pause look like a full one,
     /// which checkpoints and stops the job.
     pub(super) fn read(root: &Path, dir: &Path) -> Option<Self> {
-        Self::under(dir, manual_pause(root).as_deref())
+        let (manual, automatic) = (manual_pause(root), running_pause());
+        Self::under(dir, manual.as_deref(), automatic.as_deref())
     }
 
-    /// The same under the queue-wide MANUAL pause, for a process that cannot
-    /// read the queue.
-    fn under(dir: &Path, manual: Option<&[u8]>) -> Option<Self> {
+    /// The same under the queue-wide MANUAL pause and the monitor's AUTOMATIC
+    /// one.
+    fn under(dir: &Path, manual: Option<&[u8]>, automatic: Option<&[u8]>) -> Option<Self> {
         Self::decide(
             dir.join("paused").exists() || outgrown(dir),
             manual,
-            automatic_pause().as_deref(),
+            automatic,
             || dir.join(EVICT).exists(),
         )
     }
@@ -182,7 +197,7 @@ impl Pause {
 /// Why the job in DIR should not take the GPU now, under the MANUAL pause that
 /// its drain mirrors.
 pub fn hold(dir: &Path, manual: Option<Vec<u8>>) -> Option<String> {
-    Pause::under(dir, manual.as_deref())
+    Pause::under(dir, manual.as_deref(), running_pause().as_deref())
         .map(|pause| if pause.gpu { "GPU paused" } else { "paused" }.to_owned())
 }
 
