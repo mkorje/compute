@@ -56,7 +56,9 @@ own records and limits, or the `/proc` settings of processes outside its
 Landlock domain. Since Linux 6.12 it also cannot signal processes
 outside that domain, such as the queue's supervisor. Landlock blocks
 reading, executing and listing other jobs' files, though file metadata
-may still be visible.
+may still be visible. It does not keep a job from connecting to a Unix
+socket by its path, so the one where a DMTCP job asks for a copy of its
+files answers only that job's own processes.
 
 A job may write `/proc` entries inside its own domain only because the
 worker hides every other process there. The NVIDIA driver needs that to

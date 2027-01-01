@@ -400,6 +400,10 @@ All client jobs go through one scheduler.
   can repeat. The pair before the current one is kept as previous, but a
   stop can end the supervisor before it renames that pair, so a restore
   first adopts a free slot marked whole.
+- Landlock does not keep a job from connecting to another's Unix socket that
+  has a name, and /proc/net/unix lists those in its network namespace. So
+  the supervisor answers only processes below its drain, and takes only so
+  many connections at a time. Treat any other named socket the same way.
 - A checkpoint that its engine cannot restore is rejected, and the drain
   starts a new attempt from the one before. DMTCP's process becomes the
   job, so its exit status cannot say which of them failed. The hook

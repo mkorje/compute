@@ -3,7 +3,7 @@ use crate::stall::{Stall, bytes_read};
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant, SystemTime};
@@ -897,6 +897,31 @@ impl Snapshots {
         })
     }
 
+    /// Hooks that have begun to wait for their checkpoint's pair, in
+    /// processes below JOB. Landlock does not keep other jobs from a socket
+    /// that has a name, so hang up on everyone else. Take only so many at a
+    /// time, so that they can neither use up this process's descriptors nor
+    /// keep it here.
+    fn asked(&self, job: u32) -> io::Result<Vec<UnixStream>> {
+        const MOST: usize = 256;
+        let mut asking = Vec::new();
+        while asking.len() < MOST {
+            match self.listener.accept() {
+                Ok((stream, _)) => asking.push(stream),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+        if !asking.is_empty() {
+            // Without a list, a pair is lost, but not the job.
+            let processes = crate::supervise::tree(job).unwrap_or_default();
+            asking.retain(|stream| {
+                crate::sys::peer(stream).is_ok_and(|peer| processes.contains(&peer))
+            });
+        }
+        Ok(asking)
+    }
+
     /// Pair the newest checkpoint with a copy of the working tree, and say
     /// whether the hook may continue, or None while another process of the
     /// job is still renaming its image. Every process asks while all of them
@@ -1101,15 +1126,13 @@ pub fn run(
         }
         several = several || several_processes(dir);
         if let Some(snapshots) = snapshots {
-            loop {
-                match snapshots.listener.accept() {
-                    Ok((stream, _)) => asking.push(stream),
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(err) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(err);
-                    }
+            // The drain adopts processes of the job that lose their parent.
+            match snapshots.asked(std::os::unix::process::parent_id()) {
+                Ok(more) => asking.extend(more),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
                 }
             }
             // A hook connects once its own process has renamed its image.
@@ -1683,6 +1706,31 @@ mod tests {
         let saved = fs::read_to_string(dir.join("saved").join(&bottom)).unwrap();
         crate::btrfs::remove(&dir).unwrap();
         assert_eq!(saved, "kept");
+    }
+
+    #[test]
+    fn only_the_job_itself_can_ask_for_a_pair() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("compute-asked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let snapshots = Snapshots::open(&dir, dir.join("work")).unwrap();
+        let connect = || UnixStream::connect(dir.join("snapshot.sock")).unwrap();
+        let mut job = Command::new("sleep").arg("60").spawn().unwrap();
+        // This process is not below that job, but below itself.
+        let mut stranger = connect();
+        let strangers = snapshots.asked(job.id()).unwrap().len();
+        let answer = stranger.read(&mut [0]);
+        let hooks = [connect(), connect()];
+        let asked = snapshots.asked(std::process::id()).unwrap().len();
+        job.kill().unwrap();
+        job.wait().unwrap();
+        drop((hooks, snapshots));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(strangers, 0);
+        // It learns at once that nobody will answer.
+        assert_eq!(answer.unwrap(), 0);
+        assert_eq!(asked, 2);
     }
 
     #[test]
