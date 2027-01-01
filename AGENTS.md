@@ -14,6 +14,10 @@ there and out of the repository, which should suit any fleet.
 - Give an issue that you open a type and an area label, as
   [docs/development.md](docs/development.md#issues) describes.
 - Keep CLAUDE.md a relative symlink to AGENTS.md.
+- GitHub Actions runs the checks on each pull request, so read the result
+  there rather than run them yourself. If you do run one, read
+  [docs/development.md](docs/development.md#checks) first. Some take long, and
+  some mislead with a shared build directory or an edited tree.
 - Ask before suspending, rebooting or deploying to a real machine, and
   before commands that reach a whole fleet, such as `compute pause`
   without --host. If COMPUTE_SCHEDULER is set in your shell, a development
@@ -655,67 +659,3 @@ All client jobs go through one scheduler.
   escape the job's limits. Jobs see no other users' processes. sshd reads
   only the module's keys for the dedicated accounts.
 - Avoid directives that add a seccomp filter, which CRIU cannot dump.
-
-## Development and verification
-
-Use `nix develop` or the existing direnv setup. Keep nixos-unstable locked.
-There is no need to run the checks yourself. GitHub Actions runs them on
-each pull request, so read the result there. To run them locally:
-
-```sh
-cargo fmt --check
-cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline
-nixfmt --check flake.nix nix/*.nix tests/*.nix
-nix flake check
-```
-
-The flake check builds generated units and the package, whose build runs
-the cargo tests, then boots each nix/*-test.nix with KVM.
-[docs/development.md](docs/development.md#virtual-machine-tests) says what
-each covers and how to run one alone. Nix may warn about the custom
-homeModules output. The notify check evaluates the Home Manager module with
-stub options only, so also evaluate it in a configuration that imports it.
-
-Every test must run in the flake check. A test that needs a live host is
-an optional extra, and a VM test covers the same behaviour. That includes
-GPU hardware checks and tests/recovery.py's upgrade test, which interrupts
-a job under an earlier build and restores it under the new one.
-
-- Give each clone or worktree its own CARGO_TARGET_DIR. With a shared one,
-  cargo takes another tree's tests/*.rs binaries for fresh and runs those.
-- Nix reads the tree when a check starts, and sees a new file only after
-  `git add`. Commit first and pin a long check to the commit, so that later
-  edits cannot change what it tests:
-  `nix build --no-link -L "git+file://$PWD?rev=$(git rev-parse HEAD)#checks.x86_64-linux.vm"`.
-- A failed VM check can leave its output directory in the store. Ask
-  `nix path-info` whether a check has passed, not whether the path exists.
-- The ssh check takes about 15 minutes, power 7, vm 4 and the others about
-  3 each. Everything at once is
-  `nix flake check --max-jobs 3 --keep-going -L`. A change to docs or Nix
-  modules leaves the package, and any check that does not use the module,
-  cached.
-- To repeat one SSH subtest in about a minute, copy the clone, cut
-  nix/ssh-test.nix down to its first subtest and the one you want, then
-  `git add -A` and build the check there. The driver lints the script and
-  rejects unused imports and a variable named log. Building
-  `checks.x86_64-linux.ssh.driver` runs only the lint.
-- `compute pause` from the SSH test's client pauses the workers too. To
-  hold only dispatch, create `paused` in the scheduler's directory.
-- On a host that is itself a deployed worker, tests that drain a queue set
-  COMPUTE_CAPACITY to an empty policy, or the host's monitor holds them.
-- tests/recovery.py needs a short reflink-capable path outside /tmp, by
-  default ~/.cache or COMPUTE_TEST_DIR, a compatible Python runtime, local
-  DMTCP sockets and unprivileged user namespaces. nix develop turns off
-  address randomization, which crashes programs that a DMTCP job runs, so
-  the test turns it back on.
-
-## Real hardware
-
-- `nix run .#cuda-experiment` runs the CUDA and CRIU experiments on a GPU
-  host. Their arms run in a transient unit with ProtectProc=invisible
-  within one boot, not the worker service, as experiments/cuda describes.
-- nix/gpu-test.nix exercises the real queue service across a guest reboot.
-  The flake check injects a test driver, while
-  `nix run .#gpu-vm -- PCI_ADDRESS` needs a spare NVIDIA GPU already bound
-  to vfio-pci.

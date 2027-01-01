@@ -47,8 +47,12 @@ nixfmt --check flake.nix nix/*.nix tests/*.nix
 nix flake check
 ```
 
-The flake check covers every test. Tests on a live host or real GPU are
-optional extras.
+The flake check covers every test, except for those on a live host or a real
+GPU. Nix may warn about the custom `homeModules` output. Keep the flake
+on nixos-unstable, locked in flake.lock.
+
+Give each clone or worktree its own `CARGO_TARGET_DIR`. With a shared one,
+cargo takes another tree's `tests/*.rs` binaries for fresh and runs those.
 
 GitHub Actions runs all of these on pull requests and pushes to main, as
 `.github/workflows/ci.yaml` describes. One job runs the formatters and
@@ -190,20 +194,20 @@ monitor holds them.
 
 - `tests/nix.py` runs a checkpointed job in each of the three Nix modes,
   building the project in `tests/nix-project.nix`.
-- `tests/recovery.py` needs a short, reflink-capable path outside `/tmp` and
-  unprivileged user namespaces. In isolated queues, it interrupts jobs
-  repeatedly, restores one after a simulated reboot with its clocks
-  continued, and checks a job with a child process, a failed image, a child's
-  lost image, an image that takes long, a job without paired files, a
-  checkpoint that cannot be restored, going back to a chosen one, restores
-  that hang while loading an image and after it, a restored job that cannot
-  report itself, a pause of the GPU that becomes a full one and a memory
-  hold that checkpoints only the chosen job.
-  `--only test_clocks` runs just that part. `nix develop` turns off
-  address randomization, which crashes programs that a DMTCP job runs, so
-  the test turns it back on. Given an earlier build as a second argument,
-  it interrupts a job under that build and restores it under the first.
-  Only a live run can do that.
+- `tests/recovery.py` needs a short, reflink-capable path outside `/tmp`,
+  local DMTCP sockets and unprivileged user namespaces. In isolated queues,
+  it interrupts jobs repeatedly, restores one after a simulated reboot with
+  its clocks continued, and checks a job with a child process, a failed
+  image, a child's lost image, an image that takes long, a job without
+  paired files, a checkpoint that cannot be restored, going back to a chosen
+  one, restores that hang while loading an image and after it, a restored
+  job that cannot report itself, a pause of the GPU that becomes a full one
+  and a memory hold that checkpoints only the chosen job.
+  `--only test_clocks` runs just that part. `nix develop` turns off address
+  randomization, which crashes programs that a DMTCP job runs, so the test
+  turns it back on. Given an earlier build as a second argument, it
+  interrupts a job under that build and restores it under the first. Only a
+  live run can do that.
 
 ## Virtual machine tests
 
@@ -227,22 +231,44 @@ NixOS virtual machines with KVM. Run one alone with
 | `module` | Module evaluation and generated configuration |
 
 `nix flake check --max-jobs 3 --keep-going -L` runs several at once and
-prints their logs. The `ssh` check takes about a quarter of an hour, and
-the others a few minutes each. [AGENTS.md](../AGENTS.md) has tips for
-repeating part of one.
+prints their logs. The `ssh` check takes about 15 minutes, `power` 7, `vm` 4
+and the others about 3 each. A change to the docs or Nix modules leaves the
+package cached, and any check that does not use the module.
+
+- Nix reads the tree when a check starts, and sees a new file only after
+  `git add`. Commit first and pin a long check to the commit, so that later
+  edits cannot change what it tests:
+
+  ```sh
+  nix build --no-link -L "git+file://$PWD?rev=$(git rev-parse HEAD)#checks.x86_64-linux.vm"
+  ```
+
+- A failed check can leave its output directory in the store. Ask
+  `nix path-info` whether a check has passed, not whether the path exists.
+- To repeat one part of the `ssh` check in about a minute, copy the clone, cut
+  `nix/ssh-test.nix` down to its first subtest and the one you want, then
+  `git add -A` and build the check there. The driver lints the script and
+  rejects unused imports and a variable named `log`. Building
+  `checks.x86_64-linux.ssh.driver` runs only the lint.
+- `compute pause` from the `ssh` check's client pauses the workers too. To
+  hold only dispatch, create `paused` in the scheduler's directory.
+- The `notify` check evaluates the Home Manager module with stub options only,
+  so also evaluate it in a configuration that imports it.
 
 ## GPU hardware
 
 The flake checks never touch a real GPU.
 
-- `nix run .#cuda-experiment` runs the CUDA experiments in
+- `nix run .#cuda-experiment` runs the CUDA and CRIU experiments in
   [experiments/cuda](../experiments/cuda/README.md) on a host with an
-  NVIDIA GPU. Its `pause` arm needs no capabilities, but runs only where
-  `/proc` hides other processes, so run it in a transient unit with
-  `ProtectProc=invisible` as that page shows.
-- `nix run .#gpu-vm -- 0000:03:00.0` runs the `gpu` test with the real
-  CUDA counter and NVIDIA driver. Substitute the PCI address of a spare,
-  non-boot NVIDIA GPU already bound to `vfio-pci`. The runner checks the
-  binding and never detaches devices. The host needs KVM, a viable VFIO
-  group and enough locked memory for an 8 GiB guest. The GPU must support
-  the open NVIDIA driver, CUDA checkpoints and device reset.
+  NVIDIA GPU, within one boot and outside the worker service. Its `pause`
+  arm needs no capabilities, but runs only where `/proc` hides other
+  processes, so run it in a transient unit with `ProtectProc=invisible` as
+  that page shows.
+- `nix run .#gpu-vm -- 0000:03:00.0` runs the `gpu` test, which takes the
+  queue service through a reboot of the guest, with the real CUDA counter and
+  NVIDIA driver. Substitute the PCI address of a spare, non-boot NVIDIA GPU
+  already bound to `vfio-pci`. The runner checks the binding and never
+  detaches devices. The host needs KVM, a viable VFIO group and enough locked
+  memory for an 8 GiB guest. The GPU must support the open NVIDIA driver, CUDA
+  checkpoints and device reset.
