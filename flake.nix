@@ -35,6 +35,7 @@
       # restored job keeps this path in its memory, so should a new version
       # have replaced it, fall back to gzip.
       dmtcp = pkgs.dmtcp.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./nix/dmtcp-fork.patch ];
         postPatch = (old.postPatch or "") + ''
           substituteInPlace src/ckptserializer.cpp --replace-fail \
             'if (Util::findExecutable(command, getenv("PATH"), path) == NULL) {' \

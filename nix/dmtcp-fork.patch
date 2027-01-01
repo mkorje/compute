@@ -1,0 +1,149 @@
+Let jobs that start many processes be checkpointed.
+
+Five races in DMTCP 4.1.1 let a checkpoint hang, or end a process of the job, if
+one forks or runs another program at the wrong moment:
+
+- As a checkpoint ends, processes run on while the coordinator still reads the
+  last messages of others. It asked a new process to join the checkpoint that
+  was over, in which that process waited alone, or refused it, which ended the
+  process that forked.
+- If a request for a checkpoint arrived just as a process was about to fork,
+  the coordinator neither accepted the new process nor said so, and the one
+  that forked waited for an answer.
+- A thread that waits for the lock to fork or exec can be suspended. The lock
+  was passed on to it all the same, and the checkpoint thread then waited for
+  that thread.
+- A program that a process ran between the request and its suspension started
+  without DMTCP. The checkpoint waited until it ended.
+- A process that ran one program after another in that time got the request
+  again for each, took the third one for a mistake and ended.
+
+diff --git a/src/coordinatorapi.cpp b/src/coordinatorapi.cpp
+index ffdcf88..46c4a7e 100644
+--- a/src/coordinatorapi.cpp
++++ b/src/coordinatorapi.cpp
+@@ -448,8 +448,9 @@ bool waitForBarrier(const string& barrier,
+   }
+ 
+   // Coordinator sends a duplicate DMTCP_DO_CHECKPOINT msg if we reconnected
+-  // after exec. It's safe to ignore. We'll wait again for the Barrier msg.
+-  if (msg.type == DMT_DO_CHECKPOINT) {
++  // after exec, one for each. It's safe to ignore. We'll wait again for the
++  // Barrier msg.
++  while (msg.type == DMT_DO_CHECKPOINT) {
+     recvMsgFromCoordinator(&msg, (void**)&extraData);
+ 
+     // Before validating message; make sure we are not exiting.
+diff --git a/src/dmtcp_coordinator.cpp b/src/dmtcp_coordinator.cpp
+index dcd0e23..3a04bef 100644
+--- a/src/dmtcp_coordinator.cpp
++++ b/src/dmtcp_coordinator.cpp
+@@ -180,6 +180,13 @@ static DmtcpCoordinator theCoordinator;
+ */
+ static bool workersRunningAndSuspendMsgSent = false;
+ 
++/* Whether the last barrier of a checkpoint or restart was released. From then
++ * on, workers return to their programs, in any order, while the coordinator
++ * may still have messages of theirs to read. New processes must neither join
++ * that checkpoint nor be refused.
++ */
++static bool workersResuming = false;
++
+ static bool killInProgress = false;
+ static bool uniqueCkptFilenames = false;
+ 
+@@ -521,6 +528,10 @@ DmtcpCoordinator::releaseBarrier(const string &barrier)
+     workersAtCurrentBarrier = 0;
+ 
+     _numCkptWorkers = status.numPeers;
++    if (prevBarrier == "DMT:WriteCkpt" || prevBarrier == "DMT:Restart") {
++      workersRunningAndSuspendMsgSent = false;
++      workersResuming = true;
++    }
+     broadcastMessage(DMT_BARRIER_RELEASED,
+                      prevBarrier.length() + 1,
+                      prevBarrier.c_str());
+@@ -838,6 +849,7 @@ DmtcpCoordinator::initializeComputation()
+ 
+   // this is the first connection, do some initializations
+   workersRunningAndSuspendMsgSent = false;
++  workersResuming = false;
+   killInProgress = false;
+ 
+   // _nextVirtualPid = INITIAL_VIRTUAL_PID;
+@@ -1106,8 +1118,12 @@ DmtcpCoordinator::validateNewWorkerProcess(
+   const struct sockaddr_storage *remoteAddr,
+   socklen_t remoteLen)
+ {
+-  // Coming from dmtcp_launch or fork(), ssh(), etc.
++  // Coming from dmtcp_launch or fork(), ssh(), etc. A process connects for its
++  // child before it forks. If a checkpoint request has just arrived there, its
++  // state is PRESUSPEND. The child then joins that checkpoint below.
+   if (hello_remote.state != WorkerState::RUNNING &&
++      !(hello_remote.state == WorkerState::PRESUSPEND &&
++        workersRunningAndSuspendMsgSent) &&
+       hello_remote.state != WorkerState::UNKNOWN) {
+     JWARNING(false) (hello_remote.state)
+     .Text("state is not RUNNING or UNKNOWN; rejecting new connection");
+@@ -1135,7 +1151,8 @@ DmtcpCoordinator::validateNewWorkerProcess(
+     remote << hello_local;
+ 
+     ResendDoCheckpointMsgToWorker(client);
+-  } else if (s.numPeers > 0 && s.minimumState != WorkerState::RUNNING &&
++  } else if (!workersResuming && s.numPeers > 0 &&
++             s.minimumState != WorkerState::RUNNING &&
+              s.minimumState != WorkerState::UNKNOWN) {
+     // If some of the processes are not in RUNNING state
+     JNOTE("Current computation not in RUNNING state."
+@@ -1217,6 +1234,7 @@ DmtcpCoordinator::startCheckpoint()
+     // state.  If the coordinator receives another checkpoint request from user
+     // at this point, it should fail.
+     workersRunningAndSuspendMsgSent = true;
++    workersResuming = false;
+     return true;
+   } else {
+     if (s.numPeers > 0) {
+diff --git a/src/execwrappers.cpp b/src/execwrappers.cpp
+index a84b5a5..87c81c5 100644
+--- a/src/execwrappers.cpp
++++ b/src/execwrappers.cpp
+@@ -71,11 +71,15 @@ dmtcp_execvpe(const char *filename, char *const argv[], char *const envp[]);
+ static bool
+ isPerformingCkptRestart()
+ {
+-  if (WorkerState::currentState() != WorkerState::UNKNOWN &&
+-      WorkerState::currentState() != WorkerState::RUNNING) {
+-    return true;
++  // Read this once, since the ckpt thread can change it.
++  WorkerState::eWorkerState state = WorkerState::currentState();
++
++  // User threads run on after the request for a checkpoint. What they start
++  // takes part in it.
++  if (state == WorkerState::PRESUSPEND && !dmtcp_is_ckpt_thread()) {
++    return false;
+   }
+-  return false;
++  return state != WorkerState::UNKNOWN && state != WorkerState::RUNNING;
+ }
+ 
+ LIB_PRIVATE void
+diff --git a/src/threadsync.cpp b/src/threadsync.cpp
+index 83ccb3b..6c69f0c 100644
+--- a/src/threadsync.cpp
++++ b/src/threadsync.cpp
+@@ -169,8 +169,13 @@ ThreadSync::wrapperExecutionLockLock()
+   Thread *thread = dmtcp_get_current_thread();
+ 
+   if (thread->wrapperLockCount == 0) {
+-    // If we don't have a lock, acquire it now.
+-    if (DmtcpRWLockRdLock(&_wrapperExecutionLock) != 0) {
++    // If we don't have a lock, acquire it now. While user threads are suspended,
++    // one that waits to fork or exec may be next to get the lock, so the ckpt
++    // thread must not wait for it.
++    bool suspended = dmtcp_is_ckpt_thread() &&
++                     WorkerState::currentState() >= WorkerState::SUSPENDED;
++    if ((suspended ? DmtcpRWLockRdLockIgnoreQueuedWriter(&_wrapperExecutionLock)
++                   : DmtcpRWLockRdLock(&_wrapperExecutionLock)) != 0) {
+       fprintf(stderr, "ERROR %d at %s:%d %s: Failed to acquire lock\n",
+               errno, __FILE__, __LINE__, __PRETTY_FUNCTION__);
+       _exit(DMTCP_FAIL_RC);
