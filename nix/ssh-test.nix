@@ -1024,6 +1024,10 @@ pkgs.testers.runNixOSTest {
             t.assertEqual((record["free_cpus"], record["free_memory_bytes"]), (0, 0))
             finish(other)
             worker2.wait_until_succeeds(f"test -e {queue}/{large}/work/grown", timeout=90)
+            # The worker samples what the job holds once a second.
+            worker2.wait_until_succeeds(
+                f"test $(cat {queue}/{large}/peak_held_bytes) -gt {600 << 20}", timeout=30
+            )
             finish(large)
             alice(f"compute wait {other} {large}")
             worker1.succeed(f"test $(grep -c ran {central}/{large}/work/ran) -eq 1")
