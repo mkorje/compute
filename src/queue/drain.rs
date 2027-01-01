@@ -22,8 +22,8 @@ use super::pause::{
 use super::sandbox::{Confined, confine};
 use super::{
     CRIU, ENGINE, GPU_HELD, GPU_PARKED, GPU_WAIT, NO_ENGINE, PROGRESS, Result, Submission, begun,
-    decode, end_drain, engine_reason, finish, ids, load, nanos, note, now, open_job_file, parking,
-    publish, read_job_file, read_job_text, remove_if_exists, root, timestamp,
+    decode, end_drain, engine_reason, finish, ids, load, nanos, note, now, open_job, open_job_file,
+    parking, publish, read_job_file, read_job_text, remove_if_exists, root, take_back, timestamp,
 };
 
 pub(super) enum Outcome {
@@ -690,6 +690,7 @@ fn watch(
             mirror_pause(root, &mut mirrored)?;
         }
         if let Some(status) = child.try_wait()? {
+            take_back(dir);
             // The supervisor settled on a checkpoint with other clocks, and
             // put those in place.
             if checkpointed
@@ -770,6 +771,7 @@ fn watch(
             supervise::reap_orphans(&[child.id(), spared.unwrap_or(0)])?;
             relieve(root);
             forget_choice(dir);
+            take_back(dir);
             explain_vram(dir, &mut usage.explained);
             if usage.contained
                 && let Some(group) = usage.group()
@@ -1196,7 +1198,7 @@ fn claim(root: &Path, slot: Option<&str>) -> Result<Option<Claim>> {
             continue;
         }
         let dir = root.join(&id);
-        let lock = File::open(&dir)?;
+        let lock = open_job(&dir)?;
         lock.lock()?;
         publish(root, LAST_START, now.to_string().as_bytes())?;
         cores.truncate(r.cores());
@@ -1240,7 +1242,10 @@ pub fn drain() -> Result<()> {
         };
         idle = Duration::from_millis(250);
         let dir = root.join(&claim.id);
-        let result = match execute(&root, &dir, &claim.cores) {
+        let outcome = execute(&root, &dir, &claim.cores);
+        // Now that no process of the job is left.
+        take_back(&dir);
+        let result = match outcome {
             Ok(Outcome::Paused) => continue,
             Ok(Outcome::NotStarted(error)) => {
                 start_failed(&root, &claim.id, &error)?;

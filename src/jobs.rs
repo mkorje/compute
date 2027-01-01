@@ -1046,7 +1046,7 @@ pub fn clean(age: &str) -> Result<()> {
             && (!d.join("delivery").exists() || d.join("collected").exists())
             && !d.is_symlink()
         {
-            let lock = match File::open(&d) {
+            let lock = match queue::open_job(&d) {
                 Ok(lock) => lock,
                 Err(err) => {
                     eprintln!("compute: cannot open {id}: {err}");
@@ -1081,7 +1081,7 @@ pub fn finished(d: &Path) -> Result<File> {
     if !d.join("result").is_file() {
         return Err("job has not finished".into());
     }
-    let lock = File::open(d)?;
+    let lock = queue::open_job(d)?;
     lock.lock()?;
     Ok(lock)
 }

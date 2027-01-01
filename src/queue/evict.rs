@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::admit::{Queued, expected, queued, rank, survey};
-use super::{GPU_PARKED, Result, ids, load, note, parking, publish, read_job_file};
+use super::{GPU_PARKED, Result, ids, load, note, open_job, parking, publish, read_job_file};
 
 /// Marks a running job chosen to free memory. It reads "suspended" once
 /// the job waits in memory, which frees nothing.
@@ -140,7 +140,7 @@ fn choose_victims(root: &Path, shortfall: u64) -> Result<()> {
     let mut jobs = Vec::new();
     for id in ids(&root.join("pending"))? {
         let dir = root.join(&id);
-        match File::open(&dir)?.try_lock() {
+        match open_job(&dir)?.try_lock() {
             Err(std::fs::TryLockError::WouldBlock) => {}
             Ok(()) => continue,
             Err(e) => return Err(e.into()),

@@ -125,6 +125,29 @@ pub fn open_job_file(path: &Path, options: &mut OpenOptions) -> io::Result<File>
     Ok(file)
 }
 
+/// Give the worker's user back what the job in DIR may have taken from it with
+/// chmod, since both are the same user: to use that directory, and to read and
+/// write the files there. What fails for lack of it otherwise says so by itself.
+pub fn take_back(dir: &Path) {
+    let _ = crate::btrfs::permit(dir, 0o700);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = crate::btrfs::permit(&entry.path(), 0o600);
+        }
+    }
+}
+
+/// Open the directory of a job to lock it. If the job has run, first take back
+/// what it may have closed, which its drain cannot do if that has died.
+pub fn open_job(dir: &Path) -> io::Result<File> {
+    // If this fails, opening it says why.
+    let _ = crate::btrfs::permit(dir, 0o700);
+    if begun(dir) {
+        take_back(dir);
+    }
+    File::open(dir)
+}
+
 pub fn read_job_file(path: &Path) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     open_job_file(path, OpenOptions::new().read(true))?.read_to_end(&mut data)?;
@@ -592,7 +615,7 @@ pub fn store(
     if delivery.is_some()
         && crate::jobs::read(&dir, "result") == WITHDRAWN
         && !pending.join(&id).exists()
-        && let Ok(old) = File::open(&dir)
+        && let Ok(old) = open_job(&dir)
     {
         old.lock()?;
         if dir.exists() {
@@ -799,7 +822,7 @@ pub fn withdraw(id: &str, requested: bool) -> Result<bool> {
         return Ok(false);
     }
     // A drain holds this lock from claiming a job until it finishes.
-    let job = File::open(&dir)?;
+    let job = open_job(&dir)?;
     if job.try_lock().is_err() {
         return Ok(false);
     }
@@ -859,7 +882,7 @@ pub fn cancel(id: &str) -> Result<()> {
         return Err("job already finished".into());
     }
     if dir.join("route").exists() {
-        let lock = File::open(&dir)?;
+        let lock = open_job(&dir)?;
         lock.try_lock()
             .map_err(|_| "dispatch in progress, check status before cancelling")?;
         if dir.join("assigned").exists() {
@@ -877,7 +900,7 @@ pub fn cancel(id: &str) -> Result<()> {
     {
         let pending = File::open(root.join("pending"))?;
         pending.lock()?;
-        let worker = File::open(&dir)?;
+        let worker = open_job(&dir)?;
         // An unstarted job, or any job without a running worker, ends here.
         if worker.try_lock().is_ok() {
             finish(&root, id, "cancelled")?;

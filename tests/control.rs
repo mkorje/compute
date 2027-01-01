@@ -2537,6 +2537,55 @@ fn kept_inputs_go_with_what_an_interrupted_removal_left() {
 }
 
 #[test]
+fn a_job_cannot_close_its_directory_to_its_worker() {
+    // Root may do everything here, so only other users see a difference.
+    let q = Queue::new("closed");
+    let close = "chmod 0 ../log ../report ../command && chmod 0 ..";
+    let (ended, done) = q.submit(&["--no-checkpoint", "--", "sh", "-c", close]);
+    let stay = format!("{close} && exec sleep 600");
+    let (running, held) = q.submit(&["--no-checkpoint", "--", "sh", "-c", &stay]);
+    let drain = q.drain();
+    wait_for("the first result", || {
+        read(&done.join("result")) == "completed"
+    });
+    assert!(fs::read(done.join("log")).is_ok() && fs::read(done.join("report")).is_ok());
+    q.run(&["clean", &ended]);
+    assert!(!done.exists());
+    // The other can still be stopped.
+    wait_for("the second job", || held.join("started").exists());
+    sleep(Duration::from_millis(500));
+    wait_for("its directory", || {
+        fs::read(held.join("command")).is_ok() && fs::read(held.join("log")).is_ok()
+    });
+    q.run(&["cancel", &running]);
+    exits(drain);
+    assert_eq!(read(&held.join("result")), "cancelled");
+}
+
+#[test]
+fn a_job_that_closed_its_directory_keeps_no_other_from_starting() {
+    use std::os::unix::fs::PermissionsExt;
+    let close = |path: PathBuf, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let q = Queue::new("closed-start");
+    // The drain that ran them died before it could take anything back.
+    let jobs = [(); 3].map(|()| q.submit(&["--no-checkpoint", "--", "true"]).1);
+    for dir in &jobs {
+        fs::write(dir.join("started"), "").unwrap();
+    }
+    close(jobs[0].join("command"), 0);
+    close(jobs[1].clone(), 0o600);
+    close(jobs[2].clone(), 0);
+    let (_, other) = q.submit(&["--no-checkpoint", "--", "true"]);
+    q.run(&["queue-drain"]);
+    for dir in jobs.iter().chain([&other]) {
+        assert!(dir.join("result").exists(), "{}", dir.display());
+    }
+    assert_eq!(read(&other.join("result")), "completed");
+}
+
+#[test]
 fn a_job_that_made_its_tree_read_only_can_run_again() {
     let q = Queue::new("closed-tree");
     let (id, dir) = q.submit(&["--no-checkpoint", "--", "chmod", "a-w", "."]);
@@ -2552,13 +2601,9 @@ fn a_job_that_made_its_tree_read_only_can_run_again() {
 fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
     use std::os::unix::fs::PermissionsExt;
     let q = Queue::new("stubborn");
-    let [
-        (closed_id, closed),
-        (first, stubborn),
-        (_, other),
-        (_, last),
-    ] = [(); 4].map(|()| q.submit(&["--no-checkpoint", "--", "true"]));
-    for dir in [&closed, &stubborn, &other, &last] {
+    let [(first, stubborn), (_, other), (_, last)] =
+        [(); 3].map(|()| q.submit(&["--no-checkpoint", "--", "true"]));
+    for dir in [&stubborn, &other, &last] {
         let id = dir.file_name().unwrap();
         fs::write(dir.join("result"), "completed").unwrap();
         fs::remove_file(q.0.join("pending").join(id)).unwrap();
@@ -2567,10 +2612,8 @@ fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
         fs::write(dir.join("delivery"), "").unwrap();
         fs::write(dir.join("collected"), "").unwrap();
     }
-    // Nobody but root can open the first to lock it.
-    let mode = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
-    mode(0o300);
-    let root = fs::read_dir(&closed).is_ok();
+    // Nobody but root could open the last to lock it.
+    fs::set_permissions(&last, fs::Permissions::from_mode(0o300)).unwrap();
     // Removal opens a few directories at once, here more than it may.
     let deep = stubborn.join("work").join("d/".repeat(50));
     fs::create_dir_all(&deep).unwrap();
@@ -2582,7 +2625,6 @@ fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
     assert!(!output.status.success());
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(said.contains(&format!("{first}/work")), "{said}");
-    assert!(root || said.contains(&closed_id), "{said}");
     assert!(deep.exists() && !other.join("work").exists());
     sleep(Duration::from_secs(1));
     let output = q
@@ -2595,13 +2637,6 @@ fn a_tree_that_cannot_be_removed_keeps_no_other_from_it() {
         said.contains(&format!("files of {first} are left")),
         "{said}"
     );
-    assert!(
-        root || said.contains(&format!("cannot open {closed_id}")),
-        "{said}"
-    );
-    if !root {
-        mode(0o755);
-    }
     // The others are gone, and what is left of the first goes later.
     assert!([&stubborn, &other, &last].iter().all(|dir| !dir.exists()));
     let left = || {

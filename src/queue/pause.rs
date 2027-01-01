@@ -15,8 +15,8 @@ use super::admit::expected;
 use super::drain::{Outcome, cancel_running, finished, save};
 use super::evict::{EVICT, EVICTED, let_go, outgrown};
 use super::{
-    GPU_HELD, GPU_PARKED, GPU_WAIT, Result, VRAM_BYTES, exited_vram, load, note, open_job_file,
-    parking, publish, read_job_file, remove_if_exists, scheduling,
+    GPU_HELD, GPU_PARKED, GPU_WAIT, Result, VRAM_BYTES, exited_vram, load, note, open_job,
+    open_job_file, parking, publish, read_job_file, remove_if_exists, scheduling,
 };
 
 /// A copy of a running job's tree asks the job's drain to freeze it by
@@ -269,7 +269,7 @@ pub enum Still {
 
 /// Keep the job in DIR from changing its tree until the result is released.
 pub fn hold_still(dir: &Path) -> Result<Still> {
-    let lock = File::open(dir)?;
+    let lock = open_job(dir)?;
     if lock.try_lock().is_ok() {
         return Ok(Still::Idle { _lock: lock });
     }
