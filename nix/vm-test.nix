@@ -667,9 +667,11 @@ pkgs.testers.runNixOSTest {
         free = next(int(field.split("=")[1]) for field in report if field.startswith("free_memory="))
         t.assertGreater(free, limit - (30 << 20))
         as_tester(f"compute worker clean {holding}")
-        # Six neighbours leave it less than half of a CPU.
+        # Six neighbours leave it a small part of a CPU. The kernel hardly
+        # balances the load of an idle slice, so spread them by hand, or the
+        # job can get a CPU almost to itself.
         for n in range(6):
-            worker.succeed(f"systemd-run --unit hog{n} --slice compute.slice -- sh -c 'while :; do :; done & while :; do :; done'")
+            worker.succeed(f"systemd-run --unit hog{n} --slice compute.slice -p CPUAffinity={n % 2} -- sh -c 'while :; do :; done & while :; do :; done'")
         crowded = as_tester("compute worker submit --memory 256M --no-checkpoint -- ${python} ${holder}").strip()
         worker.wait_until_succeeds(f"grep -qx completed {queue}/{crowded}/result", timeout=120)
         worker.succeed("systemctl stop 'hog*'")
