@@ -1109,10 +1109,13 @@ pkgs.testers.runNixOSTest {
                 waiter = alice(f"{remote} > /dev/null 2>&1 & echo $!").strip()
                 pattern = shlex.quote(f"[s]cheduler {verb} {job}")
                 worker1.wait_until_succeeds(f"pgrep -f {pattern}", timeout=30)
+                # A follower on the scheduler also follows on the worker.
+                following = f"pgrep -f '[w]orker-control {job}'"
+                if verb == "follow":
+                    worker2.wait_until_succeeds(following, timeout=45)
                 client.succeed(f"kill {waiter}")
                 worker1.wait_until_fails(f"pgrep -f {pattern}", timeout=15)
-                # A follower on the scheduler also follows on the worker.
-                worker2.wait_until_fails(f"pgrep -f '[w]orker-control {job}'", timeout=15)
+                worker2.wait_until_fails(following, timeout=15)
         alice(f"ssh {mux} -O exit worker1")
         # The client's own follower prints the log until the job ends.
         follower = alice(
