@@ -478,6 +478,11 @@ pub fn restoring(dir: &Path) -> bool {
     dir.join(RESTORING).symlink_metadata().is_ok()
 }
 
+/// The same while DMTCP has not brought back a single process.
+pub fn nothing_restored(dir: &Path) -> bool {
+    restoring(dir) && reports(dir) == Some(0)
+}
+
 /// Record that the job in DIR is back, if it was being restored.
 pub fn restored(dir: &Path) {
     if let Err(error) = crate::queue::remove_if_exists(&dir.join(RESTORING)) {
@@ -1392,12 +1397,17 @@ mod tests {
         expect_reports(&dir).unwrap();
         fs::write(dir.join(RESUMED), "11").unwrap();
         await_reports(&dir).unwrap();
-        assert!(restoring(&dir));
+        assert!(restoring(&dir) && nothing_restored(&dir));
         let mut command = Command::new("sh");
         // The first restore ends after one report, and the second goes on.
         command.args(["-c", "printf 1 >> resumed; sleep 0.3"]);
         run(&dir, None, Some(&images), command.current_dir(&dir)).unwrap();
-        assert!(restoring(&dir));
+        // One process is back and can have work to lose, as can any whose
+        // report is missing.
+        assert!(restoring(&dir) && !nothing_restored(&dir));
+        fs::rename(dir.join(RESUMED), dir.join("aside")).unwrap();
+        assert!(restoring(&dir) && !nothing_restored(&dir));
+        fs::rename(dir.join("aside"), dir.join(RESUMED)).unwrap();
         run(&dir, None, Some(&images), &mut command).unwrap();
         assert!(!restoring(&dir));
         // Without a report that a process could not make, the job counts as

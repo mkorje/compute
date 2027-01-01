@@ -221,6 +221,127 @@ fn pause_suspends_a_job_without_checkpoints_until_resumed() {
     assert!(read(&dir.join("log")).ends_with("compute: resumed\n"));
 }
 
+/// Commands that stand in for DMTCP. Its coordinator starts only once the job's
+/// directory has a file named go. That of a restore starts at once, but brings
+/// the job back only then. Images hold nothing, so a restored job starts over.
+fn fake_dmtcp(bin: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir(bin).unwrap();
+    let wait = r#"until [ -e "$HOME/../go" ]; do sleep 0.05; done; "#;
+    let start = r#"
+        while :; do case $1 in
+            --port-file) port=$2; shift 2;;
+            --ckptdir) dir=$2; shift 2;;
+            --coord-port | --with-plugin | --interval) shift 2;;
+            --new-coordinator) shift;;
+            *) break;;
+        esac; done
+        echo 7779 > "$port"; "#;
+    for (name, text) in [
+        (
+            "dmtcp_launch",
+            format!("#!/bin/sh\n{wait}{start}exec \"$@\""),
+        ),
+        (
+            "dmtcp_restart",
+            format!(
+                "#!/bin/sh\n{start}{wait}{}",
+                r#"printf x >> "$dir/resumed"; echo >> restored
+                while ! test -f finish; do sleep 0.05; done"#
+            ),
+        ),
+        (
+            "dmtcp_command",
+            r#"#!/bin/sh
+            echo image > "$COMPUTE_RUNTIME/images/ckpt_sh_1.dmtcp""#
+                .into(),
+        ),
+    ] {
+        fs::write(bin.join(name), text).unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn a_full_pause_saves_a_job_that_has_just_started_or_leaves_its_checkpoint() {
+    let q = Queue::new("starting");
+    let (bin, runtime) = (q.0.join("bin"), q.0.join("runtime"));
+    let monitor = q.0.with_extension("monitor");
+    fake_dmtcp(&bin);
+    fs::create_dir(&runtime).unwrap();
+    fs::create_dir_all(&monitor).unwrap();
+    let state = |line: &str| fs::write(monitor.join("state"), line).unwrap();
+    state("action=run reason=clear cpu_pct=100");
+    let _fresh = keep_fresh(monitor.join("state"));
+    let gate = "touch started; while ! test -f finish; do sleep 0.05; done";
+    let (_, dir) = q.submit(&["--", "sh", "-c", gate]);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let drain = q
+        .compute(&["queue-drain"])
+        .env("COMPUTE_RUNTIME", &runtime)
+        .env("COMPUTE_CAPACITY", "automatic=1")
+        .env("COMPUTE_PRESSURE_DIR", &monitor)
+        .env("COMPUTE_DMTCP_PLUGIN", "/dev/null")
+        .env("COMPUTE_READABLE", &bin)
+        .env("PATH", path)
+        .spawn()
+        .unwrap();
+    let logged = |text: &str| wait_for(text, || read(&dir.join("log")).contains(text));
+    let image = dir.join("compute/jobs/task/ckpt_sh_1.dmtcp");
+    wait_for("the job", || dir.join("compute/jobs/task").exists());
+    q.run(&["pause"]);
+    logged("pausing as soon as its checkpoint engine has started");
+    assert!(!image.exists());
+    fs::write(dir.join("go"), "").unwrap();
+    logged("paused after a checkpoint");
+    assert!(image.exists());
+
+    // While it is being restored, there is nothing to save.
+    fs::remove_file(dir.join("go")).unwrap();
+    let written = || fs::metadata(&image).unwrap().modified().unwrap();
+    let before = written();
+    q.run(&["resume"]);
+    let marks = [
+        dir.join("compute/jobs/task/restoring"),
+        runtime.join("port"),
+    ];
+    let restoring = || marks.iter().all(|mark| mark.exists());
+    wait_for("the restore", restoring);
+    q.run(&["pause"]);
+    logged("paused while it was being restored");
+    assert_eq!(written(), before);
+    fs::write(dir.join("go"), "").unwrap();
+    sleep(Duration::from_secs(1));
+    assert!(!dir.join("work/restored").exists());
+    assert!(!read(&dir.join("log")).contains("suspended in memory"));
+    fs::remove_file(dir.join("go")).unwrap();
+
+    // A short pause does not have it start over, but a longer one after that
+    // does.
+    let ended = || {
+        let log = read(&dir.join("log"));
+        log.matches("paused while it was being restored").count()
+    };
+    fs::remove_file(&marks[0]).unwrap();
+    q.run(&["resume"]);
+    wait_for("the next restore", restoring);
+    state("action=hold reason=io-pressure cpu_pct=100");
+    logged("suspended in memory");
+    assert_eq!(ended(), 1);
+    q.run(&["pause"]);
+    wait_for("the end of that", || ended() == 2);
+    state("action=run");
+    assert_eq!(written(), before);
+    fs::write(dir.join("go"), "").unwrap();
+    q.run(&["resume"]);
+    wait_for("the restored job", || dir.join("work/restored").exists());
+    finish(&dir);
+    exits(drain);
+    let log = read(&dir.join("log"));
+    fs::remove_dir_all(&monitor).unwrap();
+    assert_eq!(read(&dir.join("result")), "completed", "{log}");
+}
+
 #[test]
 fn resource_requests() {
     let q = Queue::new("resources");

@@ -266,6 +266,13 @@ there and out of the repository, which should suit any fleet.
 - A pause for the GPU alone can become a full one and the other way round. A
   suspended job with checkpoints then goes back to the watch loop, which
   decides anew, since only a full pause saves and stops it.
+- If a full pause finds a checkpointed job whose engine has not started, let
+  the job run until it has, but for a minute at most. Suspended before that, the
+  engine could never start, and the job would hold its memory for as long as
+  the pause lasts. A job that is being restored has nothing new to save until
+  it runs, so end it and keep its checkpoint. Most pauses of the monitor are
+  short, though, and a large restore might never get to its end if each had it
+  start over. So they suspend it, and end it only after some minutes.
 - What a job without --cpus or --memory is expected to use only decides
   what runs beside it. It never limits the job as a request does, since a
   guess must not kill one, so an idle worker takes it in any case. A job

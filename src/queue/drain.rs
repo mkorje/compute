@@ -18,6 +18,7 @@ use super::admit::{Idle, Starts, Survey, rank, ready, survey};
 use super::evict::{EVICT, OUTGROWN, contain, forget_choice, outgrown, relieve};
 use super::pause::{
     FROZEN, Freezer, Pause, explain_vram, give_up_gpu, halt, mirror_pause, pause_running, paused,
+    starting,
 };
 use super::sandbox::{Confined, confine};
 use super::{
@@ -671,6 +672,8 @@ fn watch(
     // This would seem to say that the next pause cannot free any VRAM.
     let _ = fs::remove_file(dir.join(GPU_HELD));
     let mut freezer = Freezer::default();
+    // Since when a full pause waits for the job's engine to start.
+    let mut awaited: Option<Instant> = None;
     // The answer to whoever stopped the job before stays too.
     let runtime = crate::shutdown::runtime().filter(|_| criu);
     let stopped = runtime.map(|runtime| runtime.join("stopped"));
@@ -863,16 +866,32 @@ fn watch(
             // CRIU must serialize the GPU transition with its own periodic dumps.
             && !(criu && pause.gpu)
         {
-            // If the job cannot be saved, its supervisor must know of the
-            // pause, or it would return parked state to the GPU.
-            if criu {
-                mirror_pause(root, &mut mirrored)?;
+            // Suspended now, its engine would never start, and the job would
+            // hold its memory until the pause ends. So let it run until it can
+            // be saved.
+            let early = checkpointed && !pause.gpu && starting(dir, criu);
+            if early && awaited.is_none() {
+                awaited = Some(Instant::now());
+                note(dir, "pausing as soon as its checkpoint engine has started");
             }
-            if let Some(outcome) =
-                pause_running(root, dir, child, checkpointed, criu, pause, usage)?
-            {
-                return Ok(outcome);
+            if !early || awaited.is_some_and(|since| since.elapsed() >= PREFLIGHT_RETRY) {
+                if early {
+                    note(dir, "its checkpoint engine has not started in time");
+                }
+                awaited = None;
+                // If the job cannot be saved, its supervisor must know of the
+                // pause, or it would return parked state to the GPU.
+                if criu {
+                    mirror_pause(root, &mut mirrored)?;
+                }
+                if let Some(outcome) =
+                    pause_running(root, dir, child, checkpointed, criu, pause, usage)?
+                {
+                    return Ok(outcome);
+                }
             }
+        } else {
+            awaited = None;
         }
         std::thread::sleep(Duration::from_millis(200));
     }

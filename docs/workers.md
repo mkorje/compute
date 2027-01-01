@@ -19,10 +19,14 @@ them once those workers return.
 
 A paused worker asks each running checkpointed job for a fresh
 checkpoint, then stops it, which frees its memory. Other jobs, and any
-whose checkpoint fails, stay suspended in memory. The pause survives
-reboots, and no queued job starts until you resume. Stopping
-`compute-queue.service` is not a pause: while jobs are pending, its path
-unit starts it again.
+whose checkpoint fails, stay suspended in memory. One that has only just
+started runs on until DMTCP or CRIU can save it. If that takes more than a
+minute, it is suspended too. One that is still being restored stops at once
+and keeps the checkpoint that it comes from. If the worker's monitor pauses it
+for something that may soon end, such as I/O pressure, it only stops after five
+minutes. The pause survives reboots, and no queued job starts until you
+resume. Stopping `compute-queue.service` is not a pause: while jobs are
+pending, its path unit starts it again.
 
 `compute pause --gpu` instead keeps jobs in RAM and moves supported CUDA
 state off the GPU, without a disk checkpoint. The request is

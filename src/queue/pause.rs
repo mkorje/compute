@@ -129,6 +129,11 @@ fn pause_wanted(root: &Path, dir: &Path) -> bool {
     Pause::read(root, dir).is_some()
 }
 
+/// How long a pause only suspends a restore. Restoring a large job takes a
+/// while, and would never end if each short pause had it start over, but one
+/// that waits holds memory for nothing.
+const LONGEST_HELD_RESTORE: Duration = Duration::from_secs(5 * 60);
+
 /// How a running job should pause.
 #[derive(Debug, PartialEq)]
 pub(super) struct Pause {
@@ -136,6 +141,9 @@ pub(super) struct Pause {
     pub(super) gpu: bool,
     /// The worker chose it to free memory.
     evicting: bool,
+    /// It should free the job's memory or can take long, unlike most pauses of
+    /// the monitor, which soon end.
+    lasts: bool,
 }
 
 impl Pause {
@@ -154,17 +162,19 @@ impl Pause {
             manual,
             automatic_pause().as_deref(),
             || dir.join(EVICT).exists(),
+            crate::pressure::off_duty,
         )
     }
 
     /// Combine a pause of this JOB alone, the queue-wide MANUAL pause and the
-    /// monitor's AUTOMATIC one. A pause for memory alone stops only the jobs
-    /// the worker chose to free it.
+    /// monitor's AUTOMATIC one, which can be for being OFF_DUTY. A pause for
+    /// memory alone stops only the jobs the worker chose to free it.
     fn decide(
         job: bool,
         manual: Option<&[u8]>,
         automatic: Option<&[u8]>,
         chosen: impl FnOnce() -> bool,
+        off_duty: impl FnOnce() -> bool,
     ) -> Option<Self> {
         let evicting = !job && manual.is_none() && automatic == Some(crate::pressure::MEMORY);
         let wanted = if evicting {
@@ -175,6 +185,7 @@ impl Pause {
         wanted.then(|| Self {
             gpu: !job && gpu_only(manual, automatic),
             evicting,
+            lasts: job || manual.is_some() || evicting || off_duty(),
         })
     }
 }
@@ -436,6 +447,56 @@ pub(super) fn halt(group: Option<&crate::resources::Budget>, stop: bool) -> Resu
     Ok(())
 }
 
+/// Whether the checkpointed job in DIR is being restored and has yet to run. It
+/// then loses nothing if it stops, and its engine could not save it.
+fn unrestored(dir: &Path, criu: bool) -> bool {
+    let task = dir.join("compute/jobs/task");
+    if criu {
+        // Its supervisor registers once CRIU is done.
+        crate::snapshot::restoring(&task)
+            && crate::shutdown::runtime().is_some_and(|dir| !crate::shutdown::registered(&dir))
+    } else {
+        crate::snapshot::nothing_restored(&task)
+    }
+}
+
+/// Whether the engine of the checkpointed job in DIR has yet to start, so that
+/// a full pause could only suspend the job.
+pub(super) fn starting(dir: &Path, criu: bool) -> bool {
+    crate::shutdown::runtime().is_some_and(|dir| !crate::shutdown::registered(&dir))
+        && !unrestored(dir, criu)
+}
+
+/// Record that the job in DIR, if EVICTING, has made way for others.
+fn made_way(root: &Path, dir: &Path, evicting: bool) -> Result<()> {
+    if evicting {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        publish(root, EVICTED, now.to_string().as_bytes())?;
+    }
+    let _ = fs::remove_file(dir.join(EVICT));
+    Ok(())
+}
+
+/// End the restore of the job in DIR, which has nothing new to save.
+fn end_restore(
+    root: &Path,
+    dir: &Path,
+    child: &mut Child,
+    evicting: bool,
+) -> Result<Option<Outcome>> {
+    let status = supervise::kill_all(child)?;
+    // The watch loop handles a restore that had just failed.
+    if status.signal() != Some(supervise::SIGKILL) {
+        return Ok(None);
+    }
+    made_way(root, dir, evicting)?;
+    note(
+        dir,
+        "paused while it was being restored, so it resumes from the same checkpoint",
+    );
+    Ok(Some(Outcome::Paused))
+}
+
 // Checkpoint and stop a job to free its memory, or else suspend it in place.
 pub(super) fn pause_running(
     root: &Path,
@@ -443,25 +504,40 @@ pub(super) fn pause_running(
     child: &mut Child,
     checkpointed: bool,
     criu: bool,
-    Pause { gpu, evicting }: Pause,
+    pause: Pause,
     usage: &mut crate::jobs::Usage<'_>,
 ) -> Result<Option<Outcome>> {
+    let Pause {
+        gpu,
+        evicting,
+        lasts,
+    } = pause;
     if evicting {
         note(dir, "chosen to free memory");
     }
+    let group = usage.group().filter(|_| criu);
+    let restoring = checkpointed && !gpu && unrestored(dir, criu);
+    if restoring {
+        halt(group, true)?;
+        // It may have come back just before that.
+        if !unrestored(dir, criu) {
+            halt(group, false)?;
+            return Ok(None);
+        }
+        if lasts {
+            return end_restore(root, dir, child, evicting);
+        }
+    }
     if checkpointed
         && !gpu
+        && !restoring
         && let Some(runtime) = crate::shutdown::runtime()
         && crate::shutdown::registered(&runtime)
     {
         match save(root, dir, &runtime, usage) {
             Ok(true) => {
                 let status = supervise::kill_all(child)?;
-                if evicting {
-                    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-                    publish(root, EVICTED, now.to_string().as_bytes())?;
-                }
-                let _ = fs::remove_file(dir.join(EVICT));
+                made_way(root, dir, evicting)?;
                 if status.signal() != Some(supervise::SIGKILL) {
                     return Ok(Some(finished(status)));
                 }
@@ -483,7 +559,6 @@ pub(super) fn pause_running(
     // A job without checkpoints makes way on the GPU for whoever wants it,
     // whatever else holds the job.
     let wanted = || !checkpointed && gpu_wanted(root);
-    let group = usage.group().filter(|_| criu);
     let pid = child.id();
     // Parking moves the job's VRAM into host memory. Without room for it,
     // the state stays on the device until memory frees up.
@@ -529,7 +604,8 @@ pub(super) fn pause_running(
             spared.set(spared.get() + (now - since));
         }
     };
-    let mut retry = Instant::now() + Duration::from_secs(5);
+    let since = Instant::now();
+    let mut retry = since + Duration::from_secs(5);
     // ExecStop needs a running job to checkpoint it.
     while let Some(pause) = Pause::read(root, dir)
         && !crate::shutdown::stopping()
@@ -546,6 +622,10 @@ pub(super) fn pause_running(
             }
             halt(group, false)?;
             return Ok(None);
+        }
+        if restoring && (pause.lasts || since.elapsed() >= LONGEST_HELD_RESTORE) {
+            usage.waited(spared.get());
+            return end_restore(root, dir, child, pause.evicting);
         }
         explain_vram(dir, &mut usage.explained);
         // Suspension frees nothing, so the worker chooses other jobs too. It
@@ -635,21 +715,35 @@ mod tests {
         let gpu = Some(Pause {
             gpu: true,
             evicting: false,
+            lasts: false,
+        });
+        let asked = Some(Pause {
+            gpu: true,
+            evicting: false,
+            lasts: true,
+        });
+        let short = Some(Pause {
+            gpu: false,
+            evicting: false,
+            lasts: false,
         });
         let full = Some(Pause {
             gpu: false,
             evicting: false,
+            lasts: true,
         });
         let evict = Some(Pause {
             gpu: false,
             evicting: true,
+            lasts: true,
         });
         for (job, manual, automatic, chosen, expected) in [
             // A pause that has lifted is none at all, never a full one.
             (false, None, None, true, &None),
             (false, None, Some("--gpu"), false, &gpu),
-            (false, Some("--gpu"), None, false, &gpu),
-            (false, Some("--gpu"), Some("--gpu"), false, &gpu),
+            (false, None, Some("pressure"), false, &short),
+            (false, Some("--gpu"), None, false, &asked),
+            (false, Some("--gpu"), Some("--gpu"), false, &asked),
             (false, Some(""), Some("--gpu"), false, &full),
             (false, Some("--gpu"), Some("pressure"), false, &full),
             (true, Some("--gpu"), Some("--gpu"), false, &full),
@@ -660,9 +754,12 @@ mod tests {
         ] {
             let manual = manual.map(str::as_bytes);
             let automatic = automatic.map(str::as_bytes);
-            let pause = Pause::decide(job, manual, automatic, || chosen);
+            let pause = Pause::decide(job, manual, automatic, || chosen, || false);
             assert_eq!(&pause, expected, "{job} {manual:?} {automatic:?} {chosen}");
         }
+        // Outside the worker's hours, or on battery.
+        let pause = Pause::decide(false, None, Some(b"pressure"), || false, || true);
+        assert_eq!(pause, full);
     }
 
     #[test]
@@ -683,6 +780,7 @@ mod tests {
         let full = Pause {
             gpu: false,
             evicting: false,
+            lasts: true,
         };
         assert_eq!(pause, Some(full));
         assert!(!parks);

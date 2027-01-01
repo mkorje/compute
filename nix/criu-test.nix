@@ -644,6 +644,13 @@ pkgs.testers.runNixOSTest {
         as_tester(f"mkfifo {htask}/current/inventory.img")
         as_tester(f"compute worker resume {hung}")
         worker.wait_until_succeeds(f"test -e {htask}/restoring", timeout=60)
+        # A pause while CRIU hangs ends the restore, and not the checkpoint.
+        as_tester(f"compute worker pause {hung}")
+        worker.wait_until_succeeds(
+            f"grep -q 'paused while it was being restored' {queue}/{hung}/log", timeout=10
+        )
+        t.assertEqual(worker.succeed(f"readlink {htask}/current").strip(), stuck)
+        as_tester(f"compute worker resume {hung}")
         worker.wait_until_succeeds(
             f"grep -q 'restored the job from its last CRIU checkpoint' {queue}/{hung}/log", timeout=90
         )
