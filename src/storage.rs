@@ -235,7 +235,7 @@ fn claim(
     bytes: u64,
     free: impl FnOnce() -> io::Result<u64>,
 ) -> io::Result<(u64, Option<Claim>)> {
-    crate::scheduler::token(key).map_err(|err| io::Error::other(err.to_string()))?;
+    let key = crate::scheduler::token(key).map_err(|err| io::Error::other(err.to_string()))?;
     let others = room::claimed(path, false);
     let free = free()?;
     if bytes == 0 || free <= bytes {
