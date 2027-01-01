@@ -301,9 +301,13 @@ fn a_full_pause_saves_a_job_that_has_just_started_or_leaves_its_checkpoint() {
     fs::remove_file(dir.join("go")).unwrap();
     let written = || fs::metadata(&image).unwrap().modified().unwrap();
     let before = written();
-    // As if it could not start before.
+    // As if it could not start before. The worker forgets this at the end of
+    // an attempt, which holds the lock.
     let count = dir.join("start_failures");
+    let attempt = fs::File::open(&dir).unwrap();
+    attempt.lock().unwrap();
     fs::write(&count, "3").unwrap();
+    drop(attempt);
     q.run(&["resume"]);
     let marks = [
         dir.join("compute/jobs/task/restoring"),
