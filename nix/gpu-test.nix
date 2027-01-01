@@ -222,7 +222,7 @@ pkgs.testers.runNixOSTest {
         before = progress()
         user("pause --gpu")
         worker.succeed("systemctl stop test-game.service")
-        wait("test ! -e /run/compute-pressure/paused")
+        wait("grep -qE '^action=(run|throttle) ' /run/compute-pressure/state")
         t.assertEqual(before, progress())
         user("resume")
         wait(f"grep -qx {before[-1]+5} {job}/log")

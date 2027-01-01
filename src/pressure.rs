@@ -647,16 +647,6 @@ pub fn monitor() -> io::Result<()> {
         queue::publish(dir, "state", summary.as_bytes())?;
         if last_action != Some((level, reason, quota, wanted)) {
             eprintln!("compute: {summary}");
-            match level {
-                Level::Hold if memory_only(reason) => queue::publish(dir, "paused", MEMORY)?,
-                Level::Hold => queue::publish(dir, "paused", b"pressure")?,
-                Level::Park => queue::publish(dir, "paused", b"--gpu")?,
-                _ => {
-                    if dir.join("paused").exists() {
-                        fs::remove_file(dir.join("paused"))?;
-                    }
-                }
-            }
             last_action = Some((level, reason, quota, wanted));
         }
         gpu.wait(Duration::from_secs(1));
