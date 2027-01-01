@@ -328,17 +328,28 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
             args.next()
                 .ok_or_else(|| format!("{flag} needs a value\n{}", usage()))
         };
+        let invalid = |value: &str, why: &dyn std::fmt::Display| {
+            format!("invalid value '{value}' for {flag}: {why}")
+        };
         match flag {
             "--" => break,
             "--array" if sweep => return Err("a sweep takes --param in place of --array".into()),
             "--param" if !sweep => return Err("--param is for compute sweep".into()),
+            "--array" if job.meta.array.is_some() => {
+                return Err("--array can be given only once".into());
+            }
             "--after" | "--after-all" | "--array" | "--param" | "--name" | "--description"
-            | "--priority" | "--retries" | "--time-limit" | "--preflight" => job
-                .meta
-                .set(&flag[2..], value()?.to_str().ok_or_else(usage)?)?,
+            | "--priority" | "--retries" | "--time-limit" | "--preflight" => {
+                let value = value()?.to_str().ok_or_else(usage)?;
+                let set = job.meta.set(&flag[2..], value);
+                set.map_err(|why| invalid(value, &why))?
+            }
             "--criu" => job.criu = true,
             "--devshell" | "--flake" | "--package" if nix.is_none() => {
                 nix = Some((flag[2..].to_owned(), value()?.clone()))
+            }
+            "--devshell" | "--flake" | "--package" => {
+                return Err("use only one of --flake, --package and --devshell".into());
             }
             "--gpu" => job.request.gpu = true,
             "--alone" => job.request.exclusive = true,
@@ -350,6 +361,9 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
             "--wake" => wake = true,
             "--release-input" => release = true,
             "--host" if host.is_none() => host = Some(value()?.clone()),
+            "--input" | "--input-from" | "--host" => {
+                return Err(format!("{flag} can be given only once").into());
+            }
             "--no-checkpoint" => job.interval = 0,
             "--no-preflight" => job.meta.preflight = Some(0),
             "--notify" => job.meta.notify = true,
@@ -357,16 +371,16 @@ pub fn submit(verb: &str, args: &[OsString]) -> Result<Options> {
             "--require-checkpoint" => job.meta.needs_checkpoint = true,
             "--rerun" => job.meta.rerun = true,
             "--interval" => {
-                job.interval = value()?
-                    .to_str()
-                    .ok_or_else(usage)?
-                    .parse::<std::num::NonZeroU32>()?
-                    .get();
+                let value = value()?.to_str().ok_or_else(usage)?;
+                let seconds = value.parse::<std::num::NonZeroU32>();
+                job.interval = seconds.map_err(|why| invalid(value, &why))?.get();
                 job.fixed = true;
             }
-            "--disk" | "--cpus" | "--memory" | "--threads" | "--vram" => job
-                .request
-                .set(&flag[2..], value()?.to_str().ok_or_else(usage)?)?,
+            "--disk" | "--cpus" | "--memory" | "--threads" | "--vram" => {
+                let value = value()?.to_str().ok_or_else(usage)?;
+                let set = job.request.set(&flag[2..], value);
+                set.map_err(|why| invalid(value, &why))?
+            }
             _ => return Err(format!("unknown option {flag}\n{}", usage()).into()),
         }
     }
@@ -1137,6 +1151,32 @@ mod tests {
         assert!(plain.encode().starts_with(b"3600\0"));
         // Older workers wrote the interval alone.
         assert!(decode(b"3600\0true\0").is_ok_and(|s| !s.criu));
+    }
+
+    #[test]
+    fn errors_say_what_is_wrong_with_the_options() {
+        let refused = |line: &str| {
+            let args = line.split(' ').chain(["--", "true"]);
+            let refused = submission(&args.collect::<Vec<_>>()).err();
+            refused.unwrap().to_string()
+        };
+        let source = "--input-from q-00000000000000000001";
+        for option in ["--array 1-2", "--input .", "--host desk", source] {
+            let (flag, _) = option.split_once(' ').unwrap();
+            let why = format!("{flag} can be given only once");
+            assert_eq!(refused(&format!("{option} {option}")), why);
+        }
+        for line in ["--flake .#a --flake .#a", "--devshell . --package .#a"] {
+            assert!(refused(line).starts_with("use only one of"), "{line}");
+        }
+        for line in ["--retries x", "--interval 0", "--memory 1X"] {
+            let (flag, value) = line.split_once(' ').unwrap();
+            let why = format!("invalid value '{value}' for {flag}: ");
+            assert!(refused(line).starts_with(&why), "{}", refused(line));
+        }
+        // Later values replace earlier ones, and a name can be any text.
+        let job = submission(&["--name", "a", "--name", "--wake", "--", "true"]).unwrap();
+        assert_eq!(job.meta.name, "--wake");
     }
 
     #[test]
