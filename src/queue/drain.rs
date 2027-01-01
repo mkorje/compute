@@ -49,8 +49,6 @@ pub(super) fn finished(status: ExitStatus) -> Outcome {
 /// trying less often, since giving up would discard its checkpoint.
 fn start_failed(root: &Path, id: &str, error: &str) -> Result<()> {
     let dir = root.join(id);
-    let pending = File::open(root.join("pending"))?;
-    pending.lock()?;
     // Keep the reason to one short line for status and the scheduler.
     let error: String = error
         .chars()
@@ -62,21 +60,26 @@ fn start_failed(root: &Path, id: &str, error: &str) -> Result<()> {
         .parse::<u32>()
         .unwrap_or(0)
         + 1;
-    // The count comes last, since tests and readers take it as the signal.
-    publish(&dir, "start_error", error.as_bytes())?;
-    publish(&dir, "start_failures", attempts.to_string().as_bytes())?;
-    let delay = match attempts {
-        1 => 2,
-        2 => 10,
-        _ if begun(&dir) => 300,
-        _ if dir.join("delivery").exists() => {
-            return Ok(publish(&dir, "unstartable", b"")?);
-        }
-        _ => return finish(root, id, &format!("failed to start ({error})")),
-    };
-    let after = now() + delay;
-    publish(&dir, "not_before", after.to_string().as_bytes())?;
-    Ok(())
+    // A full disk can be why it failed.
+    with_room(&dir, || {
+        let pending = File::open(root.join("pending"))?;
+        pending.lock()?;
+        // The count comes last, since tests and readers take it as the signal.
+        publish(&dir, "start_error", error.as_bytes())?;
+        publish(&dir, "start_failures", attempts.to_string().as_bytes())?;
+        let delay = match attempts {
+            1 => 2,
+            2 => 10,
+            _ if begun(&dir) => 300,
+            _ if dir.join("delivery").exists() => {
+                return Ok(publish(&dir, "unstartable", b"")?);
+            }
+            _ => return finish(root, id, &format!("failed to start ({error})")),
+        };
+        let after = now() + delay;
+        publish(&dir, "not_before", after.to_string().as_bytes())?;
+        Ok(())
+    })
 }
 
 // Everything needed to run a claimed job that has been marked started.
