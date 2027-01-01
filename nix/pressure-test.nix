@@ -220,5 +220,13 @@ pkgs.testers.runNixOSTest {
             worker.succeed(f"touch {job}/work/stop")
             wait(f"grep -qx completed {job}/result")
             t.assertEqual(numbers(job), list(range(len(numbers(job)))))
+
+    with subtest("a monitor that fails again and again comes back"):
+        # It cannot replace a directory with its state. By default systemd
+        # gives up on the sixth start within ten seconds.
+        worker.wait_until_succeeds(f"rm -f {state} && mkdir {state}", timeout=30)
+        wait("test $(systemctl show -P NRestarts compute-pressure.service) -ge 8")
+        worker.succeed(f"rmdir {state}")
+        wait_for("run", "clear")
   '';
 }

@@ -748,6 +748,8 @@ in
       // lib.optionalAttrs policy.enable {
         compute-pressure = {
           description = "Pause compute jobs for foreground workloads";
+          # No job runs without it, so never give up on it.
+          startLimitIntervalSec = 0;
           wantedBy = [ "multi-user.target" ];
           before = map (name: "${name}.service") slots;
           path = [
@@ -786,6 +788,7 @@ in
             ExecStartPre = "-+${lib.getExe' config.systemd.package "udevadm"} trigger --action=add --subsystem-match=powercap";
             ExecStart = "${lib.getExe' cfg.package "compute"} monitor-pressure ${lib.escapeShellArgs policy.gpuProcesses}";
             Restart = "on-failure";
+            RestartSec = 1;
             NoNewPrivileges = true;
             PrivateDevices = !gpuMonitor;
             DevicePolicy = "closed";
