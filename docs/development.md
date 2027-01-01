@@ -1,14 +1,15 @@
 # Development
 
-Use `nix develop`, or review `.envrc` and run `direnv allow`.
+[CONTRIBUTING.md](../CONTRIBUTING.md) has the rules for a change and its pull
+request. This page says how issues are sorted, where things are and how
+compute is tested. Run the commands below in `nix develop`.
 
 ## Issues
 
-Everything to do is an
-[issue](https://github.com/mkorje/compute/issues). The closed ones include
-what was finished before the roadmap moved there on 2026-12-31, and lead to the
-pull request or commits that did it. Use GitHub's own structure where it has
-one, and labels for the rest:
+The closed [issues](https://github.com/mkorje/compute/issues) include what was
+finished before the roadmap moved there on 2026-12-31, and lead to the pull
+request or commits that did it. Use GitHub's own structure where it has one,
+and labels for the rest:
 
 - **Type:** exactly one.
   - Bug: something does not work as it should.
@@ -33,22 +34,6 @@ one, and labels for the rest:
   - `regression`: it used to work, and a later change broke it.
   - `good first issue` and `help wanted`: for contributors.
   - `dependencies`: on the pull requests of Dependabot and `update.yaml`.
-
-Put `Closes #N` in the description of a pull request that finishes an issue.
-GitHub then links the two and closes the issue at the merge. What the pull
-request leaves for later becomes an issue of its own. A decision that should
-last goes into [design.md](design.md) as well.
-
-## Pull requests
-
-Open a new pull request for each change, from a branch off the current
-main. Pull requests are rebased onto main, not squashed, so every commit
-lands in its history. Keep that history clean: make each commit one focused
-step with a message that explains it, and fold later fixes into the commit
-they correct before the merge.
-
-There is no need to run the tests yourself. GitHub Actions runs them on the
-pull request and shows the result there.
 
 ## Checks
 

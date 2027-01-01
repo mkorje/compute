@@ -91,8 +91,6 @@ services stay responsive:
   program that saves its own progress. A script finds its own newest checkpoint
   in a few lines, while what makes one complete differs between trainers
   ([#262]).
-- **Live tests are extras.** Every change in behaviour adds a test that the
-  flake check runs.
 
 [#117]: https://github.com/mkorje/compute/issues/117
 [#133]: https://github.com/mkorje/compute/issues/133
