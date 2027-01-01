@@ -79,6 +79,60 @@ starts CI on it. Where main requires a status check, it also turns on
 auto-merge, so the update lands once CI passes. Dependabot opens pull
 requests for the GitHub Actions and Cargo dependencies.
 
+## Code scanning
+
+GitHub's default setup scans main and pull requests with CodeQL, with the
+threat model "Remote sources". On its own CodeQL finds no remote input in
+compute, since it knows nothing of sshd's forced commands or Unix sockets.
+"Remote and local sources" distrusts every argument, variable and file
+instead, and opens over a thousand alerts.
+
+The files in `.github/codeql/extensions/compute/` tell it what is what:
+
+- **Sources:** the functions where input crosses a trust boundary, over SSH,
+  through `/run/compute-offer` or in a file that a job can write.
+- **Checks:** the functions that make such input safe, and for what. A check
+  listed here hides every later use of the value from CodeQL, so list one
+  only if it rules out everything that could go wrong.
+- **Flow:** functions of the standard library that CodeQL loses track in.
+
+CodeQL then opens an alert for a path or command made of such input without
+a check. Keep the files true:
+
+- Add a function that takes arguments from another host to the sources, and
+  change its name or the order of its parameters there too. Nothing warns
+  about a name that no longer exists.
+- Check a value before it becomes part of a path, through an `if` of its own.
+  CodeQL follows `if !queue::is_id(id)` where `id` is a `&str`, but not a check
+  of `&id` for a `String`, nor one in the guard of another match arm. Where a
+  check returns a `Result`, use the value that it returns, as with
+  `let key = token(key)?`.
+
+No alert is no proof, since CodeQL does not follow everything:
+
+- the arguments of `compute scheduler` and `compute worker`, which
+  `client::manage` takes and mostly checks all at once
+- what is in a submission, once `queue::decode` has taken it apart
+- most records of a job, which `jobs::read` returns
+- requests to compute-keeper, past the point where it tells them apart
+- the store paths that a peer lists for a disk probe
+- what other hosts answer over SSH
+- a symlink that a job planted
+
+To try a change, install the CodeQL bundle, whose terms allow it for open
+source code, and compare the alerts with and without a check. Without
+`--rerun` it repeats the earlier results:
+
+```sh
+codeql database create /tmp/compute-db --overwrite \
+  --language=rust --source-root=.
+codeql database analyze /tmp/compute-db --rerun \
+  --format=csv --output=/tmp/alerts.csv \
+  --additional-packs=.github/codeql/extensions \
+  --model-packs=mkorje/compute-models \
+  codeql/rust-queries:codeql-suites/rust-code-scanning.qls
+```
+
 ## Layout
 
 | Path | Contents |
@@ -118,6 +172,7 @@ requests for the GitHub Actions and Cargo dependencies.
 | `src/powercap.rs` | The CPU power limit while jobs run |
 | `src/wake.rs`, `src/power.rs` | Waking workers and returning them to sleep |
 | `src/reboot.rs` | Rebooting a worker for an update once its jobs allow it |
+| `.github/codeql/extensions/` | Which input CodeQL distrusts, and what makes it safe |
 | `extensions/` | Programs for one kind of job, which only use what every job can |
 | `nix/nixos.nix`, `nix/scheduler.nix`, `nix/home-manager.nix` | Modules |
 | `nix/*-test.nix`, `nix/check.nix` | NixOS virtual machine tests and the module check |
