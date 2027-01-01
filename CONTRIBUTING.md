@@ -9,8 +9,8 @@ label marks those that suit a first contribution. Only maintainers can set
 labels and fields, which
 [docs/development.md](docs/development.md#issues) describes.
 
-Report a security problem [privately](docs/security.md#reporting-a-security-problem)
-instead.
+Report a security problem privately instead, as [SECURITY.md](SECURITY.md)
+describes.
 
 ## Making a change
 
