@@ -227,7 +227,10 @@ pkgs.testers.runNixOSTest {
         worker1.fail("runuser -u compute-worker -- cat /run/dispatch-key")
         worker1.fail(f"runuser -u compute-worker -- ls {central}")
         worker1.fail(f"runuser -u compute-scheduler -- ls {queue}")
-        client.fail("su -l alice -c 'ssh -o BatchMode=yes compute-worker@worker1 true'")
+        # Even a key that opens the account does not run this command, so look
+        # for a login that failed.
+        login = "su -l alice -c 'ssh -o BatchMode=yes compute-worker@worker1 true' 2>&1"
+        t.assertIn("Permission denied", client.fail(login))
         # A key the account itself could add to its home never opens it.
         home = "/var/lib/compute-worker/.ssh"
         worker1.succeed(
@@ -235,7 +238,7 @@ pkgs.testers.runNixOSTest {
             f"echo '${keys.snakeOilPublicKey}' > {home}/authorized_keys",
             f"chown compute-worker {home}/authorized_keys",
         )
-        client.fail("su -l alice -c 'ssh -o BatchMode=yes compute-worker@worker1 true'")
+        t.assertIn("Permission denied", client.fail(login))
 
     with subtest("inputs and outputs travel over SSH"):
         alice("mkdir project && echo data > project/input")
@@ -1663,7 +1666,9 @@ pkgs.testers.runNixOSTest {
             t.assertIn(refusal, client.fail(
                 f"su -l alice -c {shlex.quote('ssh -T worker1 ' + command)} < /dev/null 2>&1"
             ))
-        client.fail("su -l alice -c 'rsync worker1:/etc/hostname /tmp/stolen' < /dev/null")
+        t.assertIn(refusal, client.fail(
+            "su -l alice -c 'rsync worker1:/etc/hostname /tmp/stolen' < /dev/null 2>&1"
+        ))
         # A key for events reads those and counts jobs, and nothing else.
         client.succeed(
             "install -o alice -m 600 ${keys.snakeOilEd25519PrivateKey} /home/alice/.ssh/events"
@@ -1672,13 +1677,18 @@ pkgs.testers.runNixOSTest {
         t.assertIn("finished", alice(f"{limited} compute scheduler events --json"))
         t.assertIn('"running":', alice(f"{limited} compute scheduler counts --json"))
         for command in ["", "true", "compute scheduler status", "compute scheduler", "nix-daemon --stdio",
-                        "compute scheduler events --exec id", "compute scheduler-space",
+                        "compute scheduler-space",
                         f"rsync --server --sender -ltpre.iLsfxCIvu . {central}/{job}/work/"]:
-            client.fail(f"su -l alice -c {shlex.quote(f'{limited} {command}')} < /dev/null")
+            t.assertIn("only follow compute events and counts", client.fail(
+                f"su -l alice -c {shlex.quote(f'{limited} {command}')} < /dev/null 2>&1"
+            ))
+        t.assertIn("runs on a client", client.fail(
+            f"su -l alice -c '{limited} compute scheduler events --exec id' < /dev/null 2>&1"
+        ))
         dispatch = "runuser -u compute-scheduler -- ssh -F /etc/compute/ssh_config"
-        worker1.fail(f"{dispatch} worker2 true < /dev/null")
-        worker1.fail(f"{dispatch} worker2 rsync --server --sender -ltpre.iLsfxCIvu . /etc/ < /dev/null")
-        t.assertIn(refusal, worker1.fail(f"{dispatch} worker2 compute worker submit -- true < /dev/null 2>&1"))
+        for command in ["true", "rsync --server --sender -ltpre.iLsfxCIvu . /etc/",
+                        "compute worker submit -- true"]:
+            t.assertIn(refusal, worker1.fail(f"{dispatch} worker2 {command} < /dev/null 2>&1"))
         worker1.succeed(f"{dispatch} worker2 compute worker load < /dev/null")
         # A job can replace its own working tree with a symlink.
         fetch = f"runuser -u compute-scheduler -- rsync -e 'ssh -F /etc/compute/ssh_config' -rltp --safe-links worker2:{queue}/{job}/work/"
@@ -1687,7 +1697,7 @@ pkgs.testers.runNixOSTest {
             f"mv {queue}/{job}/work {queue}/{job}/kept",
             f"runuser -u compute-worker -- ln -s /etc {queue}/{job}/work",
         )
-        worker1.fail(f"{fetch} /tmp/followed")
+        t.assertIn("no such directory", worker1.fail(f"{fetch} /tmp/followed 2>&1"))
         worker2.succeed(f"rm {queue}/{job}/work", f"mv {queue}/{job}/kept {queue}/{job}/work")
 
     with subtest("a missing dispatch key is generated once"):
