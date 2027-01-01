@@ -358,10 +358,13 @@ impl Activity {
 }
 
 // CPUs other work uses, for starting further jobs. A rise counts at once,
-// and a fall over about half a minute, so brief lulls start nothing.
-fn smooth(previous: Option<f64>, now: f64) -> f64 {
+// and a fall over about half a minute, so brief lulls start nothing. Samples
+// take longer with a GPU, so go by the time ELAPSED since the previous one.
+fn smooth(previous: Option<f64>, now: f64, elapsed: Duration) -> f64 {
     match previous {
-        Some(previous) if now < previous => previous + (now - previous) / 30.,
+        Some(previous) if now < previous => {
+            now + (previous - now) * (-elapsed.as_secs_f64() / 30.).exp()
+        }
         _ => now,
     }
 }
@@ -557,6 +560,7 @@ pub fn monitor() -> io::Result<()> {
     let mut previous = String::new();
     let mut last_action = None;
     let mut other_cpus = None;
+    let mut sampled = Instant::now();
     loop {
         let mode = profile();
         if mode != previous {
@@ -569,7 +573,9 @@ pub fn monitor() -> io::Result<()> {
             ..sample(&mut activity, &mode, &names)
         };
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        other_cpus = Some(smooth(other_cpus, s.load * cores as f64 / 100.));
+        let elapsed = sampled.elapsed();
+        sampled = Instant::now();
+        other_cpus = Some(smooth(other_cpus, s.load * cores as f64 / 100., elapsed));
         let reading = gpu.poll(&mode);
         let decision = decide(&s, &limits, &mode, reading.response);
         let now = Instant::now();
@@ -626,14 +632,18 @@ mod tests {
 
     #[test]
     fn outside_use_rises_at_once_and_falls_slowly() {
-        assert_eq!(smooth(None, 3.), 3.);
-        assert_eq!(smooth(Some(1.), 6.), 6.);
-        let mut value = Some(6.);
-        for _ in 0..30 {
-            value = Some(smooth(value, 0.));
+        let second = Duration::from_secs(1);
+        assert_eq!(smooth(None, 3., second), 3.);
+        assert_eq!(smooth(Some(1.), 6., second), 6.);
+        // Half a minute has the same effect in any number of samples.
+        for samples in [30, 15, 3] {
+            let mut value = Some(6.);
+            for _ in 0..samples {
+                value = Some(smooth(value, 0., second * 30 / samples));
+            }
+            let value = value.unwrap();
+            assert!(value > 2.1 && value < 2.3, "{samples}: {value}");
         }
-        let value = value.unwrap();
-        assert!(value > 1.5 && value < 3., "{value}");
     }
     #[test]
     fn graduated_policy() {
