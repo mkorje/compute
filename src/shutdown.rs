@@ -34,9 +34,12 @@ pub fn unregister() {
     }
 }
 
-/// Whether a job in this unit can be asked for a checkpoint.
+/// Whether a job in this unit can be asked for a checkpoint. The file for the
+/// port of DMTCP's coordinator can exist before the port is in it.
 pub fn registered(runtime: &Path) -> bool {
-    runtime.join("port").exists() || runtime.join("criu").exists()
+    let port = runtime.join("port");
+    runtime.join("criu").exists()
+        || crate::queue::read_job_text(&port).is_ok_and(|port| !port.trim().is_empty())
 }
 
 /// How long a DMTCP checkpoint may make no progress. Tests shorten this.
@@ -247,7 +250,9 @@ mod tests {
         symlink(&task, job.join("images")).unwrap();
         // Its coordinator has yet to write the port.
         fs::write(job.join("port"), "").unwrap();
-        assert!(!periodic(&job).unwrap());
+        assert!(!periodic(&job).unwrap() && !registered(&job));
+        fs::write(job.join("port"), "7779\n").unwrap();
+        assert!(registered(&job));
         fs::remove_file(job.join("port")).unwrap();
         assert!(periodic(&job).unwrap());
         fs::remove_dir_all(&job).unwrap();
