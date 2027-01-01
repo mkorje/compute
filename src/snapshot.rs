@@ -61,15 +61,23 @@ fn clone_tree(source: &Path, target: &Path, readonly: bool) -> io::Result<()> {
 }
 
 /// Copy the working tree SOURCE of a stopped job to TARGET and make the copy
-/// durable. The caller syncs what else is in the directory that holds TARGET.
-pub fn save_work(source: &Path, target: &Path) -> io::Result<()> {
-    let filesystem = File::open(target.parent().unwrap())?;
-    clone_tree(source, target, true)?;
-    // Btrfs has committed a snapshot, with all its data, once it exists.
-    if crate::btrfs::native(target)? {
-        return Ok(());
+/// durable. The caller syncs what else is in the directory that holds TARGET,
+/// and keeps the handle of it that this returns until that is done. Its lock
+/// says that the disk is at work, and no crash can leave it behind.
+pub fn save_work(source: &Path, target: &Path) -> io::Result<File> {
+    let slot = File::open(target.parent().unwrap())?;
+    // Without the lock, a checkpoint that takes long only counts as one that
+    // hangs.
+    if crate::btrfs::native(source)? {
+        // Btrfs has committed a snapshot, with all its data, once it exists.
+        let _ = slot.lock();
+        clone_tree(source, target, true)?;
+    } else {
+        clone_tree(source, target, true)?;
+        let _ = slot.lock();
+        sync_tree(target, &slot)?;
     }
-    sync_tree(target, &filesystem)
+    Ok(slot)
 }
 
 /// The working tree that the last restore replaced.
@@ -405,6 +413,26 @@ pub fn go_back(dir: &Path, number: u64) -> io::Result<bool> {
 /// The free slot of a paired job, beside the one that `current` names.
 fn free_slot(current: &Path) -> &'static str {
     if current == Path::new("a") { "b" } else { "a" }
+}
+
+/// Where the next pair of the job in DIR is saved.
+fn next_slot(dir: &Path) -> PathBuf {
+    dir.join(free_slot(
+        &dir.join("current").read_link().unwrap_or_default(),
+    ))
+}
+
+/// How much of the working tree has been copied for the next pair of the job in
+/// DIR.
+pub fn copied(dir: &Path) -> u64 {
+    crate::jobs::size(&next_slot(dir).join("work"))
+}
+
+/// Whether the supervisor of the job in DIR waits for the disk to take its next
+/// pair, which shows no progress.
+pub fn syncing(dir: &Path) -> bool {
+    crate::queue::open_job_dir(&next_slot(dir))
+        .is_ok_and(|slot| matches!(slot.try_lock(), Err(fs::TryLockError::WouldBlock)))
 }
 
 /// The pairs of the job in DIR by number, the current one last. Pairs from
@@ -1031,14 +1059,19 @@ impl Snapshots {
         if let Err(err) = keep_clocks(dir, &slot) {
             eprintln!("compute: cannot keep the checkpoint's clocks: {err}");
         }
-        if let Err(err) = save_work(work, &slot.join("work"))
-            .and_then(|_| sync_images(&slot, &self::images(&slot)?))
-            .and_then(|_| crate::queue::publish(&slot, NUMBER, number.to_string().as_bytes()))
-            .and_then(|_| crate::queue::publish(&slot, WHOLE, b""))
-        {
-            let _ = discard(dir, &slot);
-            return Err(err);
-        }
+        let saved = save_work(work, &slot.join("work")).and_then(|syncing| {
+            sync_images(&slot, &self::images(&slot)?)?;
+            crate::queue::publish(&slot, NUMBER, number.to_string().as_bytes())?;
+            crate::queue::publish(&slot, WHOLE, b"")?;
+            Ok(syncing)
+        });
+        let _syncing = match saved {
+            Ok(syncing) => syncing,
+            Err(err) => {
+                let _ = discard(dir, &slot);
+                return Err(err);
+            }
+        };
         // An older hook writes the image into the job's directory.
         if let Some(generation) = images[0].parent().filter(|parent| *parent != dir) {
             record_time(&slot, generation, SystemTime::now());
@@ -1848,6 +1881,25 @@ mod tests {
         let saved = fs::read_to_string(dir.join("saved").join(&bottom)).unwrap();
         crate::btrfs::remove(&dir).unwrap();
         assert_eq!(saved, "kept");
+    }
+
+    #[test]
+    fn a_pair_shows_that_the_disk_is_at_work_until_it_is_durable() {
+        let dir = std::env::temp_dir().join(format!("compute-syncing-{}", std::process::id()));
+        let _ = crate::btrfs::remove(&dir);
+        fs::create_dir_all(dir.join("work")).unwrap();
+        assert!(!syncing(&dir));
+        fs::create_dir(dir.join("a")).unwrap();
+        assert!(!syncing(&dir));
+        let saved = save_work(&dir.join("work"), &dir.join("a/work")).unwrap();
+        assert!(syncing(&dir));
+        drop(saved);
+        // A program that another test starts may still be inheriting it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while syncing(&dir) {
+            assert!(Instant::now() < deadline);
+        }
+        crate::btrfs::remove(&dir).unwrap();
     }
 
     #[test]

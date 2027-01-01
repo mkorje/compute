@@ -1109,6 +1109,83 @@ fn only_an_unfinished_job_goes_back_to_a_checkpoint_it_has() {
     refused(&["restore", &id, "4"], "job already finished");
 }
 
+/// Write the shell SCRIPT to PATH as a program.
+fn program(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, format!("#!/bin/sh\n{script}")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_checkpoint_waits_for_the_copy_of_the_jobs_files_while_it_grows() {
+    let q = Queue::new("copying");
+    let (bin, runtime) = (q.0.join("bin"), q.0.join("runtime"));
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&runtime).unwrap();
+    program(
+        &bin.join("dmtcp_launch"),
+        r#"until [ "$1" = --ckptdir ]; do
+            [ "$1" = --port-file ] && echo 7779 > "$2"
+            shift
+        done
+        shift 2
+        exec "$@""#,
+    );
+    // In place of DMTCP and the job's supervisor, copy for longer than a
+    // checkpoint may stand still, and sync for as long. The second copy hangs.
+    program(
+        &bin.join("dmtcp_command"),
+        r#"cd "$COMPUTE_RUNTIME/images"
+        slot=a; [ -e current ] && slot=b
+        mkdir -p $slot/work
+        (
+            for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+                echo data >> $slot/work/file
+                [ $slot = b ] && exit
+                sleep 0.5
+            done
+            touch copied
+            until [ -e synced ]; do sleep 0.05; done
+            echo image > $slot/ckpt_sh_1.dmtcp
+            ln -s $slot current
+        ) > /dev/null 2>&1 &"#,
+    );
+    let gate = "while ! test -f finish; do sleep 0.05; done";
+    let (id, dir) = q.submit(&["--", "sh", "-c", gate]);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let drain = q
+        .compute(&["queue-drain"])
+        .env("COMPUTE_RUNTIME", &runtime)
+        .env("COMPUTE_CHECKPOINT_PATIENCE", "2")
+        .env("COMPUTE_SNAPSHOT_WORK", "1")
+        .env("COMPUTE_DMTCP_PLUGIN", "/dev/null")
+        .env("COMPUTE_READABLE", &bin)
+        .env("PATH", path)
+        .spawn()
+        .unwrap();
+    wait_for("the job", || runtime.join("port").exists());
+    let log = || read(&dir.join("log"));
+    let images = runtime.join("images");
+    let sync = std::thread::spawn(move || {
+        wait_for("the copy", || images.join("copied").exists());
+        // The supervisor holds this lock while the disk is at work.
+        let slot = fs::File::open(images.join("a")).unwrap();
+        slot.lock().unwrap();
+        sleep(Duration::from_secs(5));
+        fs::write(images.join("synced"), "").unwrap();
+    });
+    for expected in ["manual checkpoint complete", "manual checkpoint failed"] {
+        q.run(&["checkpoint", &id]);
+        let done = || log().matches("manual checkpoint").count();
+        let before = done();
+        wait_for("the checkpoint", || done() > before);
+        assert!(log().contains(expected), "{}", log());
+    }
+    sync.join().unwrap();
+    finish(&dir);
+    exits(drain);
+}
+
 #[test]
 fn help_lists_every_command_and_a_bad_call_shows_its_usage() {
     let compute = |args: &[&str]| {
