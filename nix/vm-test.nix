@@ -359,7 +359,9 @@ pkgs.testers.runNixOSTest {
     with subtest("a submission activates the queue"):
         job_id = worker.succeed(
             f"runuser -u tester -- compute worker submit --interval 2 -- ${python} ${queued} {release}"
+            " 2> /tmp/warnings"
         ).strip()
+        worker.fail("grep 'not protected' /tmp/warnings")
         job = f"{queue}/{job_id}"
         task = f"{job}/compute/jobs/task"
         numbers = f"{job}/work/numbers"
@@ -537,7 +539,6 @@ pkgs.testers.runNixOSTest {
         worker.succeed(f"test $(find {task} -maxdepth 1 -name 'generation-*' | wc -l) -le 2")
         t.assertIn(f"{job_id}  completed", worker.succeed("runuser -u tester -- compute worker status"))
         worker.succeed(f"test ! -e {job}/roots", f"test ! -e {task}/roots")
-        worker.fail(f"grep -q 'not protected' {job}/log")
 
     with subtest("cleanup removes native snapshots and rollback trees"):
         as_tester(f"compute worker clean {job_id}")
@@ -739,7 +740,9 @@ pkgs.testers.runNixOSTest {
         t.assertIn("cancelled", as_tester(f"compute worker cancel {stopped}"))
         as_tester("compute worker resume")
         worker.wait_until_fails("systemctl is-active compute-queue.service", timeout=30)
-        worker.fail("pgrep -u tester -f 'sleep 600'")
+        worker.succeed(
+            f"grep -qx cancelled {queue}/{stopped}/result", f"test ! -e {queue}/{stopped}/restores"
+        )
 
     with subtest("an early restore test passes, or fails a job that cannot survive one"):
         tested = "stopped after a checkpoint to test a restore"
