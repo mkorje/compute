@@ -81,6 +81,9 @@ struct Policy {
     // Each threshold clears independently. Moderate CPU use after a game
     // must not keep a GPU parked forever.
     last: [Option<(Instant, Response)>; 3],
+    // When memory was last short, and why. Kept apart from those, or a shortage
+    // would end whatever else holds or slows down the jobs.
+    memory: Option<(Instant, &'static str)>,
     // When someone last wanted the GPU, whatever the response was then.
     gpu: Option<Instant>,
 }
@@ -101,6 +104,24 @@ impl Policy {
             .next()
             .map(|(_, value)| *value)
             .unwrap_or_default()
+    }
+
+    /// Why memory is SHORT, or was within the same COOLDOWN.
+    fn memory(
+        &mut self,
+        now: Instant,
+        short: Option<&'static str>,
+        cooldown: Duration,
+    ) -> Option<&'static str> {
+        if let Some(reason) = short {
+            self.memory = Some((now, reason));
+        } else if self
+            .memory
+            .is_some_and(|(at, _)| now.duration_since(at) >= cooldown)
+        {
+            self.memory = None;
+        }
+        self.memory.map(|(_, reason)| reason)
     }
 
     /// Whether the GPU is WANTED, or was within the same COOLDOWN.
@@ -469,10 +490,10 @@ fn combine(memory: Option<&'static str>, other: Response) -> Response {
     }
 }
 
-// The GPU monitor's response joins every other reason to pause.
+// Every response except a pause for memory. The GPU monitor's joins the others.
 fn decide(s: &Sample, l: &Limits, mode: &str, gpu: Response) -> Response {
-    let other = besides_memory(s, l, mode);
-    combine(memory(s, l), if gpu.0 > other.0 { gpu } else { other })
+    let other = besides_gpu(s, l, mode);
+    if gpu.0 > other.0 { gpu } else { other }
 }
 
 // Whether someone else wants the GPU, which its own monitor may have found, even
@@ -481,8 +502,8 @@ fn wants(s: &Sample, mode: &str, found: bool) -> bool {
     found || (s.game && mode != "unlimited")
 }
 
-// Every response except a pause for memory.
-fn besides_memory(s: &Sample, l: &Limits, mode: &str) -> Response {
+// The same without the GPU monitor's response.
+fn besides_gpu(s: &Sample, l: &Limits, mode: &str) -> Response {
     use Level::*;
     let high = |i: usize, fraction: f64| high(s, l, i, fraction);
     if mode == "disabled" {
@@ -519,6 +540,13 @@ fn besides_memory(s: &Sample, l: &Limits, mode: &str) -> Response {
         return Response(Throttle, "foreground-load");
     }
     Response::default()
+}
+
+// The percentage of their CPU time that jobs get. Those that run on while
+// memory is short keep to what the OTHER reasons allow.
+fn share(mode: &str, response: Response, other: Response) -> u64 {
+    let Response(level, reason) = response;
+    pct(mode, if memory_only(reason) { other.0 } else { level })
 }
 
 fn pct(mode: &str, level: Level) -> u64 {
@@ -573,7 +601,9 @@ pub fn monitor() -> io::Result<()> {
         let reading = gpu.poll(&mode);
         let decision = decide(&s, &limits, &mode, reading.response);
         let now = Instant::now();
-        let response = policy.update(now, decision, cooldown);
+        let other = policy.update(now, decision, cooldown);
+        let short = policy.memory(now, memory(&s, &limits), cooldown);
+        let response = combine(short, other);
         let wanted = policy.gpu_wanted(now, wants(&s, &mode, reading.wanted), cooldown);
         let Response(level, reason) = response;
         let action = match level {
@@ -582,7 +612,7 @@ pub fn monitor() -> io::Result<()> {
             Level::Throttle => "throttle",
             Level::Run => "run",
         };
-        let quota = pct(&mode, level);
+        let quota = share(&mode, response, other);
         let reason = if reason.is_empty() { "clear" } else { reason };
         let summary = format!(
             "action={action} mode={mode} reason={reason} cpu_pct={quota} other_cpu_pct={:.1} other_cpus={:.2} cpu_psi={} io_psi={} memory_psi={} cpu_c={} cpu_w={} available_mib={} shortfall_mib={:.0}",
@@ -623,6 +653,11 @@ pub fn monitor() -> io::Result<()> {
 mod tests {
     use super::*;
     use Level::*;
+
+    // What one sample alone leads to.
+    fn decide(s: &Sample, l: &Limits, mode: &str, gpu: Response) -> Response {
+        combine(memory(s, l), super::decide(s, l, mode, gpu))
+    }
 
     #[test]
     fn outside_use_rises_at_once_and_falls_slowly() {
@@ -791,6 +826,35 @@ mod tests {
         assert_eq!(poll(21, Throttle), Throttle);
         assert_eq!(poll(30, Run), Throttle);
         assert_eq!(poll(31, Run), Run);
+    }
+    #[test]
+    fn a_shortage_of_memory_ends_no_other_limit() {
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        let mut poll = |t, short, other| {
+            let now = start + Duration::from_secs(t);
+            let cooldown = Duration::from_secs(10);
+            let other = policy.update(now, Response(other, "other"), cooldown);
+            let response = combine(policy.memory(now, short, cooldown), other);
+            (response, share("background", response, other))
+        };
+        let short = Some("memory-reserve");
+        let memory = Response(Hold, "memory-reserve");
+        // Jobs that waited for something else go on no sooner than without it.
+        assert_eq!(poll(0, None, Hold), (Response(Hold, "other"), 100));
+        assert_eq!(poll(1, short, Run), (Response(Hold, "other"), 100));
+        assert_eq!(poll(10, short, Run), (memory, 100));
+        // Nor does a GPU job whose device someone has just stopped using.
+        let both = Response(Hold, MEMORY_AND_GPU);
+        assert_eq!(poll(11, short, Park).0, both);
+        assert_eq!(poll(12, short, Run).0, both);
+        // Those that run on leave other work its CPU time.
+        assert_eq!(poll(21, short, Throttle), (memory, 50));
+        assert_eq!(poll(30, short, Run), (memory, 50));
+        // The shortage itself has to be over for as long too.
+        assert_eq!(poll(31, None, Run), (memory, 100));
+        assert_eq!(poll(39, None, Run), (memory, 100));
+        assert_eq!(poll(40, None, Run), (Response::default(), 100));
     }
     #[test]
     fn a_hold_does_not_hide_that_the_gpu_is_wanted() {
