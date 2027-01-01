@@ -8,8 +8,9 @@ usage="usage: ffmpeg-segments [--every SECONDS] [--of JOBS] INPUT OUTPUT [VIDEO 
 
 Encode the video of INPUT into OUTPUT with ffmpeg's VIDEO OPTIONs, a segment
 at a time, and copy the sound, subtitles and everything else but data, or do
-with it what each OPTION after -- says. Complete segments stay in OUTPUT.parts
-until the end, so the same command goes on where an earlier one stopped.
+with it what each OPTION after -- says. The VIDEO OPTIONs have to name a codec,
+such as -c:v libx265. Complete segments stay in OUTPUT.parts until the end, so
+the same command goes on where an earlier one stopped.
 
   --every SECONDS  How long a segment is at least, 60 by default
   --of JOBS        Encode only the share of this array element, one of JOBS.
@@ -54,6 +55,13 @@ while (($#)); do
   options+=("$1")
   shift
 done
+# Without one, ffmpeg would choose by the container of the segments rather than
+# by that of the output. The only stream here is the video.
+codec=
+for option in "${options[@]}"; do
+  [[ ! $option =~ ^-((c|codec)(:[vV])?(:0)?|vcodec)$ ]] || codec=1
+done
+[[ $codec ]] || die "name a video codec after the output, such as -c:v libx265"
 index=0
 if ((jobs > 1)); then
   index=${COMPUTE_ARRAY_INDEX-none}

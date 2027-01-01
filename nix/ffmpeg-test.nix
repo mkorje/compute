@@ -179,6 +179,19 @@ pkgs.runCommand "compute-ffmpeg-segments-test"
     ffprobe -v error -show_entries stream=codec_name -of csv=p=0 shared.mkv | grep -x opus
     test "$(ls shared.mkv.parts)" = notes
 
+    echo "options without a video codec are refused, however that is spelled"
+    refuse ffmpeg-segments input.ts none.mkv -b:v 1M -- -c:v ffv1 2> error
+    grep "name a video codec" error
+    refuse ffmpeg-segments input.ts none.mkv -c:a aac 2> error
+    grep "name a video codec" error
+    test ! -e none.mkv.parts
+    for option in -c -codec -vcodec -c:v -codec:V -c:0 -c:v:0; do
+      ffmpeg-segments input.ts spelled.mkv "$option" ffv1
+      ffprobe -v error -select_streams v -show_entries stream=codec_name \
+        -of csv=p=0 spelled.mkv | grep -x ffv1
+      rm spelled.mkv
+    done
+
     echo "options that lose frames are refused"
     refuse ffmpeg-segments input.ts slow.mkv "''${options[@]}" -vf fps=10 2> error
     grep "keep each at its time" error

@@ -500,11 +500,11 @@ compute submit --rerun --retries 2 --cpus 8 --input . \
   talk.mp4 talk.mkv -c:v libx265 -crf 22 -- -c:a libopus -b:a 128k
 ```
 
-It takes the input, the output and FFmpeg's options for the video. Those
-after a second `--` are for joining the segments with everything else, which
-is copied without them. Not every format can hold what another one did: add
-`-c:s srt` there for an MP4 file with subtitles, for instance, or
-`-map -1:a:1` to leave out the second sound track.
+It takes the input, the output and FFmpeg's options for the video, which have
+to name a codec. Those after a second `--` are for joining the segments with
+everything else, which is copied without them. Not every format can hold what
+another one did: add `-c:s srt` there for an MP4 file with subtitles, for
+instance, or `-map -1:a:1` to leave out the second sound track.
 
 The result has every frame of the input at its time, which the program
 checks. The options can therefore not change the frame rate, and a filter
