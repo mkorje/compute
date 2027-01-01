@@ -13,7 +13,6 @@ there and out of the repository, which should suit any fleet.
 
 - Give an issue that you open a type and an area label, as
   [docs/development.md](docs/development.md#issues) describes.
-- Keep CLAUDE.md a relative symlink to AGENTS.md.
 - GitHub Actions runs the checks on each pull request, so read the result
   there rather than run them yourself. If you do run one, read
   [docs/development.md](docs/development.md#checks) first. Some take long, and
