@@ -497,11 +497,11 @@ pub fn unknown(name: &str) -> String {
     }
 }
 
-/// Whether the arguments ask for help with a command, before any "--"
-/// that starts a job's own command.
+/// Whether the arguments ask for help with a command, before any "--" or
+/// "--exec" that starts a command of the user's own.
 pub fn requested(args: &[&str]) -> bool {
     args.iter()
-        .take_while(|arg| **arg != "--")
+        .take_while(|arg| !matches!(**arg, "--" | "--exec"))
         .any(|arg| matches!(*arg, "--help" | "-h"))
 }
 
@@ -524,9 +524,11 @@ mod tests {
     }
 
     #[test]
-    fn help_stops_at_the_jobs_own_command() {
+    fn help_stops_at_the_users_own_command() {
         assert!(requested(&["--gpu", "--help"]));
         assert!(requested(&["-h"]));
         assert!(!requested(&["--gpu", "--", "./run", "--help"]));
+        assert!(!requested(&["--exec", "notify-send", "-h", "int:x:1"]));
+        assert!(requested(&["--help", "--exec", "notify-send"]));
     }
 }
