@@ -458,7 +458,7 @@ fn restore(dir: &Path, root: &Path) -> Result<Option<(File, Attempt)>, Box<dyn E
     if let Err(err) = rollback::settle(dir) {
         eprintln!("compute: cannot complete the records of the checkpoints: {err}");
     }
-    rollback::apply(root, dir);
+    rollback::apply(root, dir)?;
     let rejected = snapshot::take_rejected(dir)?;
     let rejected = rejected.as_deref();
     if !dir.join("criu").exists() {

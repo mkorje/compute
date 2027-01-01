@@ -435,7 +435,9 @@ there and out of the repository, which should suit any fleet.
   The request then changes its name as the next attempt starts, so that the
   drain does not stop that attempt for it too. The supervisor makes the
   choice the job's last checkpoint through renames that a crash can repeat,
-  and restores as usual. Keep newer checkpoints aside until the next one is
+  and restores as usual. A full disk or a lack of memory there keeps the
+  request for another attempt, but any other error must not keep the job from
+  its newest checkpoint. Keep newer checkpoints aside until the next one is
   durable: they are what a failed choice falls back to. They must make way,
   since DMTCP counts on from the generation it restored. So a DMTCP
   checkpoint records a number of its own, above every earlier one, and a

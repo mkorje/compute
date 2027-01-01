@@ -253,7 +253,10 @@ takes no fresh checkpoint first, since that would replace the oldest one.
 `compute pause` does take one, so go back from a running job without
 pausing it, or the oldest checkpoint is gone. If the chosen checkpoint is
 damaged, or the job replaces it meanwhile, the job goes on, and its log
-says so. A job that is already paused goes back once its pause ends.
+says so. If the worker is short of disk space or memory as it goes back, the job
+waits and tries again, like any [restore that cannot
+begin](jobs.md#time-limits-and-retries). A job that is already paused goes
+back once its pause ends.
 
 Checkpoints newer than the chosen one stay until the job takes its next, so
 `compute restore` can also return to them. If the chosen one cannot be
