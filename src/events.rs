@@ -458,10 +458,11 @@ fn others_fail(root: &Path, id: &str, job: &Submission, now: u64) -> Result<(usi
 fn array(root: &Path, last: &str, job: &Submission, log: &Log) -> Result<()> {
     let group = &job.meta.group;
     let elements = elements(job)?.map(|id| (root.join(&id), id == last));
-    // Only a finished job can have been removed.
+    // Only a finished job can have been removed, perhaps just now, so look for
+    // the directory last.
     if elements
         .clone()
-        .any(|(dir, last)| !last && dir.exists() && !dir.join(ANNOUNCED).exists())
+        .any(|(dir, last)| !last && !dir.join(ANNOUNCED).exists() && dir.exists())
     {
         return Ok(());
     }
