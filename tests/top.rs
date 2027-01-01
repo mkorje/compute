@@ -148,7 +148,10 @@ fn reports_come_from_the_workers_until_nobody_reads_them() {
     assert!(line("name=near").contains("\tstate=online"));
     assert!(line("name=near").contains("\tcpus="));
     feed.wait_for(&["name=far", "state=unreachable"]);
-    // One connection brought all reports.
+    // One connection brings all reports, also those that follow.
+    for _ in 0..3 {
+        feed.wait_for(&["name=near", "state=online"]);
+    }
     assert_eq!(fleet.calls(), 1);
     let Feed(mut child, lines) = feed;
     drop(lines);
