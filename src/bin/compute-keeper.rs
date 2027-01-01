@@ -647,18 +647,14 @@ impl Warden {
         let (output, stuck) = patiently(&mut command)?;
         if stuck {
             // A CRIU that finished just then has lost its job all the same.
-            return Ok(vec![
-                b"done".to_vec(),
-                supervise::SIGKILL.to_string().into_bytes(),
-                b"CRIU stopped making progress".to_vec(),
-            ]);
+            return Ok(killed(b"CRIU stopped making progress"));
         }
         if output.status.success() {
             // CRIU has exited, so the restored job is the warden's child. The
             // job can rewrite its recorded PID, so check before trusting it.
             if !supervise::is_child(pid) {
                 supervise::signal_all(supervise::SIGKILL)?;
-                return Err("the recorded PID is not the restored job".into());
+                return Ok(killed(b"the recorded PID is not the restored job"));
             }
             self.job = Some(pid);
         } else {
@@ -788,6 +784,15 @@ fn done(output: &Output) -> Vec<Vec<u8>> {
         b"done".to_vec(),
         output.status.into_raw().to_string().into_bytes(),
         text(&output.stderr),
+    ]
+}
+
+/// The same for a CRIU whose job had to be killed because of WHY.
+fn killed(why: &[u8]) -> Vec<Vec<u8>> {
+    vec![
+        b"done".to_vec(),
+        supervise::SIGKILL.to_string().into_bytes(),
+        why.to_vec(),
     ]
 }
 

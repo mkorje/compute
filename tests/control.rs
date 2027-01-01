@@ -301,6 +301,9 @@ fn a_full_pause_saves_a_job_that_has_just_started_or_leaves_its_checkpoint() {
     fs::remove_file(dir.join("go")).unwrap();
     let written = || fs::metadata(&image).unwrap().modified().unwrap();
     let before = written();
+    // As if it could not start before.
+    let count = dir.join("start_failures");
+    fs::write(&count, "3").unwrap();
     q.run(&["resume"]);
     let marks = [
         dir.join("compute/jobs/task/restoring"),
@@ -315,6 +318,8 @@ fn a_full_pause_saves_a_job_that_has_just_started_or_leaves_its_checkpoint() {
     sleep(Duration::from_secs(1));
     assert!(!dir.join("work/restored").exists());
     assert!(!read(&dir.join("log")).contains("suspended in memory"));
+    // It has not run since.
+    assert!(count.exists());
     fs::remove_file(dir.join("go")).unwrap();
 
     // A short pause does not have it start over, but a longer one after that
@@ -2407,6 +2412,198 @@ fn a_job_compute_cannot_start_is_retried_without_using_its_retries() {
     );
     exits(drain);
     assert!(!never.join("work/ran").exists() && !delivered.join("work/ran").exists());
+}
+
+#[test]
+fn a_restore_that_cannot_begin_is_tried_again_with_the_same_checkpoint() {
+    let q = Queue::new("postponed");
+    let (bin, runtime) = (q.0.join("bin"), q.0.join("runtime"));
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&runtime).unwrap();
+    let runs = |name: &str, mode| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // They run in the job's directory, which says how they fare.
+    for (name, script) in [
+        // The kernel kills the first to free memory.
+        ("gzip", "test -e memory || kill -9 $$; ! test -e damaged"),
+        (
+            "cp",
+            r#"for target; do :; done; mkdir "$target"; echo No space left >&2; exit 1"#,
+        ),
+        (
+            "dmtcp_restart",
+            r#"while [ "$1" != --port-file ]; do shift; done; echo 1 > "$2"
+            while [ "$1" != --ckptdir ]; do shift; done; printf x >> "$2/resumed"
+            for image; do :; done; echo "from ${image#"$2/"}"
+            while test -e ../hold; do sleep 0.1; done"#,
+        ),
+    ] {
+        fs::write(bin.join(name), format!("#!/bin/sh\n{script}\n")).unwrap();
+        runs(name, 0o755);
+    }
+    let drain = || {
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        q.compute(&["queue-drain"])
+            .env("COMPUTE_RUNTIME", &runtime)
+            .env("COMPUTE_READABLE", &bin)
+            .env("PATH", path)
+            .spawn()
+            .unwrap()
+    };
+    // A job that DMTCP saved twice, with its files if PAIRED, and that waits
+    // for the restore that tests its checkpoint. Only one without them gets as
+    // far as its engine here: within Nix's sandbox, which has a Landlock domain
+    // of its own, compute's does not allow moving the files into place.
+    let saved = |paired| {
+        let (id, dir) = q.submit(&["--", "sh", "-c", "exit 7"]);
+        let task = dir.join("compute/jobs/task");
+        let names = if paired {
+            fs::create_dir_all(task.join("interrupted")).unwrap();
+            fs::write(task.join("paired"), "").unwrap();
+            std::os::unix::fs::symlink("a", task.join("current")).unwrap();
+            ["previous", "a"]
+        } else {
+            ["generation-1", "generation-2"]
+        };
+        for name in names {
+            fs::create_dir_all(task.join(name).join("work")).unwrap();
+            fs::write(task.join(name).join("ckpt_sh_1.dmtcp"), b"\x1f\x8b").unwrap();
+        }
+        // A dump that did not finish has changed the job's clocks, so that the
+        // first attempt only puts back those of the checkpoint.
+        fs::write(task.join("clock"), "later").unwrap();
+        fs::write(task.join(names[1]).join("clock"), "saved").unwrap();
+        fs::write(task.join("cwd"), dir.join("work").to_str().unwrap()).unwrap();
+        fs::write(task.join("interval"), "3600").unwrap();
+        fs::write(task.join("resumed"), "").unwrap();
+        fs::write(dir.join("started"), "").unwrap();
+        fs::write(dir.join("preflight"), "testing").unwrap();
+        // After so many, the next attempt is minutes away.
+        fs::write(dir.join("start_failures"), "3").unwrap();
+        (id, dir, task)
+    };
+    let (id, dir, task) = saved(true);
+    fs::write(dir.join("work/later"), "").unwrap();
+    let running = drain();
+    // The next attempt then comes at once.
+    let postponed = |dir: &Path, why: &str| {
+        let later = dir.join("not_before");
+        wait_for(why, || later.exists() || dir.join("result").exists());
+        let error = read(&dir.join("start_error"));
+        assert!(error.contains(why), "{error}: {}", read(&dir.join("log")));
+        let status = String::from_utf8(q.run(&["status"]).stdout).unwrap();
+        assert!(status.contains("(could not start: "), "{status}");
+        // The scheduler announces this, since it can last.
+        let fault = read(&dir.join("fault"));
+        assert!(fault.contains(why), "{fault}");
+        assert_eq!(read(&dir.join("preflight")), "testing");
+        assert!(!dir.join("exit").exists());
+        move || fs::remove_file(&later).unwrap()
+    };
+    let retry = postponed(&dir, "cannot test ckpt_sh_1.dmtcp");
+    fs::write(dir.join("memory"), "").unwrap();
+    retry();
+    let _ = postponed(&dir, "No space left");
+    // The copy can have the room of what an earlier restore replaced, and
+    // leaves nothing of itself. The job's tree stays.
+    assert!(!task.join("interrupted").exists() && !task.join("restored").exists());
+    assert!(dir.join("work/later").exists());
+    q.run(&["cancel", &id]);
+    exits(running);
+
+    // Nothing can run this, as if there were no memory for a process.
+    std::os::unix::fs::symlink("nice", bin.join("nice")).unwrap();
+    let (_, dir, _) = saved(false);
+    fs::write(dir.join("memory"), "").unwrap();
+    let running = drain();
+    let retry = postponed(&dir, "symbolic links");
+    fs::remove_file(bin.join("nice")).unwrap();
+    // The one that runs can fail to run DMTCP in turn.
+    runs("dmtcp_restart", 0o644);
+    retry();
+    let retry = postponed(&dir, "cannot run DMTCP");
+    runs("dmtcp_restart", 0o755);
+    fs::write(dir.join("hold"), "").unwrap();
+    retry();
+    // Once it runs, the delays would start over.
+    wait_for("the job's return", || !dir.join("start_failures").exists());
+    assert!(!dir.join("result").exists());
+    fs::remove_file(dir.join("hold")).unwrap();
+    wait_for("the restored job", || dir.join("result").exists());
+    let log = read(&dir.join("log"));
+    assert_eq!(read(&dir.join("result")), "completed", "{log}");
+    assert!(log.contains("from generation-2/ckpt_sh_1.dmtcp"), "{log}");
+    exits(running);
+
+    // DMTCP could not restore the newest checkpoint of this one. That still
+    // holds after an attempt that could not check the one before it.
+    let (_, dir, task) = saved(false);
+    fs::write(task.join("rejected"), "generation-2").unwrap();
+    let running = drain();
+    let retry = postponed(&dir, "cannot test ckpt_sh_1.dmtcp");
+    fs::write(dir.join("memory"), "").unwrap();
+    retry();
+    exits(running);
+    let log = read(&dir.join("log"));
+    assert_eq!(read(&dir.join("result")), "completed", "{log}");
+    assert!(log.contains("from generation-1/ckpt_sh_1.dmtcp"), "{log}");
+
+    // No later attempt could do better with damaged checkpoints.
+    let (_, dir, _) = saved(true);
+    fs::write(dir.join("memory"), "").unwrap();
+    fs::write(dir.join("damaged"), "").unwrap();
+    exits(drain());
+    let result = read(&dir.join("result"));
+    assert!(result.starts_with("failed (restore preflight"), "{result}");
+    assert!(!dir.join("start_error").exists());
+}
+
+#[test]
+fn a_criu_checkpoint_counts_as_damaged_only_if_its_check_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let q = Queue::new("unchecked");
+    let (_, dir) = q.submit(&["--criu", "--", "true"]);
+    let (task, runtime) = (dir.join("compute/jobs/task"), dir.join("runtime"));
+    fs::create_dir_all(&runtime).unwrap();
+    for n in ["1", "2"] {
+        let images = task.join("images").join(n);
+        fs::create_dir_all(&images).unwrap();
+        fs::write(images.join("core-1.img"), "").unwrap();
+        fs::write(images.join("manifest"), "sum  core-1.img\n").unwrap();
+    }
+    fs::write(task.join("criu"), "").unwrap();
+    std::os::unix::fs::symlink("images/2", task.join("current")).unwrap();
+    let sum = dir.join("b2sum");
+    // The kernel kills the first check to free memory.
+    for (script, postponed) in [("kill -9 $$", true), ("exit 1", false)] {
+        fs::write(&sum, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&sum, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+        let (keeper, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let resumed = q
+            .compute(&["queue-task", "resume", "task"])
+            .env("XDG_STATE_HOME", &dir)
+            .env("COMPUTE_RUNTIME", &runtime)
+            // It gets no further than to want its connection to the keeper.
+            .env("COMPUTE_KEEPER", "0")
+            .stdin(std::os::fd::OwnedFd::from(keeper))
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let said = String::from_utf8(resumed.stderr).unwrap();
+        assert!(!resumed.status.success());
+        let why = if postponed {
+            "cannot check it"
+        } else {
+            "generation 2 is damaged"
+        };
+        assert!(said.contains(why), "{said}");
+        assert_eq!(runtime.join("postponed").exists(), postponed, "{said}");
+        let _ = fs::remove_file(runtime.join("postponed"));
+        assert!(task.join("images/2").exists());
+    }
 }
 
 #[test]

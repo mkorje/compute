@@ -343,7 +343,7 @@ struct Dmtcp {
 /// Lock the job in DIR against another supervisor.
 fn lock(dir: &Path) -> Result<File, Box<dyn Error>> {
     let lock = File::open(dir)?;
-    lock.try_lock()?;
+    lock.try_lock().map_err(io::Error::from)?;
     Ok(lock)
 }
 
@@ -470,6 +470,7 @@ fn restore(dir: &Path, root: &Path) -> Result<Option<(File, Attempt)>, Box<dyn E
     }
     // Choose the images first, since the working tree pairs with them.
     criu::choose(dir, rejected)?;
+    snapshot::forget_rejected(dir)?;
     compat::compare(&dir.join("current"));
     if dir.join("paired").exists() {
         snapshot::restore_work(dir, &root.join("work"))?;
@@ -520,6 +521,7 @@ fn restore_dmtcp(
     // cannot mistake a later failure of the job itself for another, and another
     // attempt starts from here.
     snapshot::tidy(dir, &images[0])?;
+    snapshot::forget_rejected(dir)?;
     if let Some(checkpoint) = images[0].parent() {
         if change_clocks(dir, checkpoint) {
             return Ok(None);
@@ -589,13 +591,15 @@ fn queue_task(
     // The lock keeps other supervisors away until this one is done.
     let (_lock, attempt) = match action.as_str() {
         "run" => start(args, &dir, &root)?,
-        "resume" if args.len() == 0 => match restore(&dir, &root)? {
-            Some(attempt) => attempt,
-            None => return Ok(ExitCode::FAILURE),
-        },
+        "resume" if args.len() == 0 => {
+            match restore(&dir, &root).inspect_err(|err| snapshot::postpone(&**err))? {
+                Some(attempt) => attempt,
+                None => return Ok(ExitCode::FAILURE),
+            }
+        }
         _ => return Err(INVALID.into()),
     };
-    if matches!(attempt, Attempt::Dmtcp(_)) {
+    if let Attempt::Dmtcp(attempt) = &attempt {
         // DMTCP's coordinator and the job write only their own trees and
         // the engine's state, never the records of the job's resources and
         // result. DMTCP reads its parent's /proc entry, which Landlock hides
@@ -605,7 +609,13 @@ fn queue_task(
         if fs::read_dir("/proc/self/task")?.count() != 1 {
             return Err("the supervisor must be single-threaded to confine itself".into());
         }
-        queue::confine(&root, queue::Confined::Checkpointed)?.enter()?;
+        queue::confine(&root, queue::Confined::Checkpointed)
+            .and_then(|sandbox| sandbox.enter())
+            .inspect_err(|err| {
+                if attempt.images.is_some() {
+                    snapshot::postpone(err);
+                }
+            })?;
     }
     eprintln!("Job directory: {}", dir.display());
     // The images that a DMTCP job is restored from.
@@ -630,7 +640,7 @@ fn queue_task(
         // A stop also ends a restore.
         && !shutdown::stopping()
     {
-        snapshot::judge(&dir, &images)?;
+        snapshot::judge(&dir, &images, status)?;
     }
     Ok(ExitCode::from(
         status

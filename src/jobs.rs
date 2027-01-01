@@ -783,9 +783,10 @@ pub fn state(dir: &Path, gpu: bool) -> String {
         phase if !dir.join("result").exists() => phase.into(),
         _ => return read(dir, "result"),
     };
-    // A job compute could not start yet says why.
+    // A job compute could not start yet says why, as does one that it could
+    // not restore.
     let error = read(dir, "start_error");
-    if error.is_empty() || dir.join("started").exists() {
+    if error.is_empty() || (dir.join("started").exists() && !queue::deferred(dir)) {
         state
     } else {
         format!("{state} (could not start: {error})")

@@ -33,6 +33,8 @@ struct Host {
     /// The job's threads are stopped.
     stopped: bool,
     killed: bool,
+    /// What to answer to a restore instead, if anything.
+    refusal: &'static [&'static str],
     /// CRIU fails to dump.
     dumps_fail: bool,
     /// Dumps do not end before this does.
@@ -69,6 +71,7 @@ impl Host {
         let failed = "256";
         let reply = match fields.as_slice() {
             ["launch", ..] => vec!["pid", PID],
+            ["restore", ..] if !self.refusal.is_empty() => self.refusal.to_vec(),
             ["restore", ..] => {
                 self.parked = vec![PID, CHILD];
                 vec!["done", "0", ""]
@@ -149,15 +152,21 @@ struct Job {
 impl Job {
     /// Start a job that uses 100 MiB of VRAM.
     fn start(name: &str) -> Self {
-        Self::supervise(name, false, 8192)
+        Self::supervise(name, false, 8192, Host::default()).ready()
     }
 
     /// Restore one from an image while the device has FREE MiB of VRAM.
     fn restore(name: &str, free: u64) -> Self {
-        Self::supervise(name, true, free)
+        Self::supervise(name, true, free, Host::default()).ready()
     }
 
-    fn supervise(name: &str, restore: bool, free: u64) -> Self {
+    /// The same once its supervisor has taken over the job.
+    fn ready(self) -> Self {
+        self.wait("the supervisor", || self.runtime.join("criu").exists());
+        self
+    }
+
+    fn supervise(name: &str, restore: bool, free: u64, host: Host) -> Self {
         let root = std::env::temp_dir().join(format!("compute-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("q-00000000000000000001");
@@ -186,7 +195,7 @@ impl Job {
 
         let (ours, theirs) = UnixStream::pair().unwrap();
         let fd = theirs.as_raw_fd();
-        let host = Arc::new(Mutex::new(Host::default()));
+        let host = Arc::new(Mutex::new(host));
         let answers = host.clone();
         std::thread::spawn(move || {
             while let Ok(Some((fields, _))) = keeper::receive(&ours) {
@@ -247,15 +256,13 @@ impl Job {
         fs::write(root.join("apps"), "").unwrap();
         write_command(&dir, true);
         let supervisor = command.spawn().unwrap();
-        let job = Self {
+        Self {
             root,
             dir,
             runtime,
             host,
             supervisor,
-        };
-        job.wait("the supervisor", || job.runtime.join("criu").exists());
-        job
+        }
     }
 
     fn host(&self) -> MutexGuard<'_, Host> {
@@ -771,4 +778,24 @@ fn a_restored_job_whose_stop_is_refused_still_gets_its_gpu_state_back() {
     job.free_vram(8192);
     job.wait_until_back();
     job.wait("the restore to end", || !restoring.exists());
+}
+
+#[test]
+fn only_a_restore_that_criu_never_began_is_tried_again() {
+    const BUSY: &str = "Resource temporarily unavailable";
+    let answers: [(&[&str], _); 2] = [
+        (&["error", BUSY], Some(BUSY)),
+        // CRIU has tried, so it says what the checkpoint is worth.
+        (&["done", "256", BUSY], None),
+    ];
+    for (refusal, why) in answers {
+        let host = Host {
+            refusal,
+            ..Host::default()
+        };
+        let mut job = Job::supervise("parking-refused", true, 8192, host);
+        assert_eq!(job.supervisor.wait().unwrap().code(), Some(1));
+        let told = fs::read_to_string(job.runtime.join("postponed")).ok();
+        assert_eq!(told.as_deref(), why, "{}", job.log());
+    }
 }

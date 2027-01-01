@@ -417,7 +417,13 @@ there and out of the repository, which should suit any fleet.
   therefore adds a byte to resumed for each restored process before its
   threads run, and a job that ran again takes the blame for its own
   failure. Jobs started under a hook from before this have no such file
-  and never fall back this way. CRIU's exit status is enough.
+  and never fall back this way. CRIU's exit status is enough. The rejection
+  holds until another checkpoint is in place, which can take several attempts.
+- A restore that fails before its engine begins says nothing about the job or
+  its checkpoint. The supervisor then leaves the reason in the unit's runtime
+  directory, and the drain tries again later, as after any failed start. Give
+  an error that no later attempt can change, such as one for a job without a
+  usable checkpoint, through snapshot::hopeless, or it would be tried forever.
 - src/rollback.rs goes back to a checkpoint that the user chose. The drain
   checks it in a confined process of its own while the job runs on, then
   stops the job without a fresh checkpoint, which would replace the oldest.

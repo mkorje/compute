@@ -44,8 +44,8 @@ impl Starts {
     }
 }
 
-// Whether a job is waiting out the delay after a failed start.
-fn deferred(dir: &Path) -> bool {
+/// Whether the job in DIR is waiting out the delay after a failed start.
+pub fn deferred(dir: &Path) -> bool {
     let now = now();
     crate::jobs::read(dir, "not_before")
         .parse::<u64>()

@@ -29,7 +29,7 @@ pub const CALM: Duration = Duration::from_secs(6 * 3600);
 /// So do checkpoints that worked once more and have then failed for this
 /// long. A run must not hide that they no longer work at all.
 pub const LASTING: Duration = Duration::from_secs(3 * 3600);
-/// The most characters of a fault to pass on. The job's log has the rest.
+/// The most characters of an error to pass on. The job's log has the rest.
 const LONGEST: usize = 240;
 /// Asks a worker to add a job's fault to its answer about the job. A worker
 /// from before faults ignores it, and a scheduler from before does not ask.
@@ -50,7 +50,7 @@ pub struct Fault {
 }
 
 /// WHY on one line and not too long. Part of it can come from the job.
-fn brief(why: &str) -> String {
+pub fn brief(why: &str) -> String {
     let line = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let line: Vec<char> = line.chars().filter(|c| !c.is_control()).collect();
     if line.len() <= LONGEST {

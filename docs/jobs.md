@@ -402,7 +402,11 @@ why it is waiting. After a third failure it hands the job back, and the
 scheduler places it on a worker that has not failed to start it. After
 three such handbacks the job fails to start. A job that has run before
 and would resume from a checkpoint keeps trying every five minutes on its
-worker instead.
+worker instead. This also covers a restore that fails before DMTCP or CRIU
+begins it, for example because the disk has no room for a copy of the
+working tree. From its third failure on, the scheduler announces that like a
+[checkpoint error](checkpoints.md#when-a-checkpoint-fails). If no checkpoint is
+left that could be restored, the job fails.
 
 ### Cleaning up
 

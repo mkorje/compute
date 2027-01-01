@@ -46,15 +46,12 @@ pub(super) fn finished(status: ExitStatus) -> Outcome {
 /// Record that compute could not start a job. The worker tries again after
 /// 2 and 10 seconds. A third failure hands a delivered job back to its
 /// scheduler, or fails a job that has never run. A job that has run keeps
-/// trying less often, since giving up would discard its checkpoint.
+/// trying less often, since giving up would discard its checkpoint, and its
+/// scheduler announces that.
 fn start_failed(root: &Path, id: &str, error: &str) -> Result<()> {
     let dir = root.join(id);
     // Keep the reason to one short line for status and the scheduler.
-    let error: String = error
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(200)
-        .collect();
+    let error = crate::faults::brief(error);
     note(&dir, &format!("could not start: {error}"));
     let attempts = crate::jobs::read(&dir, "start_failures")
         .parse::<u32>()
@@ -70,7 +67,10 @@ fn start_failed(root: &Path, id: &str, error: &str) -> Result<()> {
         let delay = match attempts {
             1 => 2,
             2 => 10,
-            _ if begun(&dir) => 300,
+            _ if begun(&dir) => {
+                crate::faults::record(&dir, &format!("the job cannot start again yet: {error}"));
+                300
+            }
             _ if dir.join("delivery").exists() => {
                 return Ok(publish(&dir, "unstartable", b"")?);
             }
@@ -282,12 +282,22 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     };
     // A restore replaces the working tree, so look at it first.
     let inputs = expects_disk.then(|| crate::footprint::Inputs::of(dir, restoring));
-    let mut child = command
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()?;
+    // Forget what the last attempt in this slot may have left.
+    crate::snapshot::take_postponed();
+    let spawned = log.try_clone().and_then(|output| {
+        command
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(output)
+            .stderr(log)
+            .spawn()
+    });
+    let mut child = match spawned {
+        Ok(child) => child,
+        // Its checkpoint is as good as before.
+        Err(err) if restoring => return Ok(Outcome::NotStarted(err.to_string())),
+        Err(err) => return Err(err.into()),
+    };
     drop(keeper);
     let _meter = inputs.map(|inputs| crate::jobs::Meter::new(dir, inputs, RAMP));
     let mut usage = crate::jobs::Usage::new(dir, budget.as_ref(), limit, restoring, gpu);
@@ -325,7 +335,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     note(dir, &format!("killed: {cause}"));
     // One that was killed while it wrote a checkpoint goes on from the last.
     // Its record says only how it ended for good.
-    if !matches!(outcome, Ok(Outcome::Paused)) {
+    if !matches!(outcome, Ok(Outcome::Paused | Outcome::NotStarted(_))) {
         publish(dir, "oom", cause.record().as_bytes())?;
     }
     match outcome? {
@@ -657,6 +667,12 @@ fn clock_namespaces(dir: &Path, state: &Path) -> io::Result<Option<crate::clock:
     Ok(namespaces)
 }
 
+/// Whether the engine of the job in DIR runs it, and not only tries to.
+fn back(dir: &Path) -> bool {
+    crate::shutdown::runtime().is_some_and(|runtime| crate::shutdown::registered(&runtime))
+        && !crate::snapshot::restoring(&dir.join("compute/jobs/task"))
+}
+
 fn watch(
     root: &Path,
     dir: &Path,
@@ -678,6 +694,8 @@ fn watch(
     let mut freezer = Freezer::default();
     // Since when a full pause waits for the job's engine to start.
     let mut awaited: Option<Instant> = None;
+    // Whether the delays between attempts have yet to start over.
+    let mut waited = dir.join("start_failures").exists();
     // The answer to whoever stopped the job before stays too.
     let runtime = crate::shutdown::runtime().filter(|_| criu);
     let stopped = runtime.map(|runtime| runtime.join("stopped"));
@@ -698,6 +716,14 @@ fn watch(
         }
         if let Some(status) = child.try_wait()? {
             take_back(dir);
+            // The supervisor could not get as far as restoring the job.
+            if checkpointed
+                && !status.success()
+                && let Some(why) = crate::snapshot::take_postponed()
+            {
+                supervise::kill_all(child)?;
+                return Ok(Outcome::NotStarted(why));
+            }
             // The supervisor settled on a checkpoint with other clocks, and
             // put those in place.
             if checkpointed
@@ -779,6 +805,12 @@ fn watch(
             relieve(root);
             forget_choice(dir);
             take_back(dir);
+            // Not only once the job ends, which a crash of the worker can keep
+            // this from seeing.
+            if waited && (!checkpointed || back(dir)) {
+                let _ = fs::remove_file(dir.join("start_failures"));
+                waited = false;
+            }
             explain_vram(dir, &mut usage.explained);
             if usage.contained
                 && let Some(group) = usage.group()
@@ -1269,6 +1301,20 @@ pub fn drain() -> Result<()> {
         let outcome = execute(&root, &dir, &claim.cores);
         // Now that no process of the job is left.
         take_back(&dir);
+        // The delays start over the next time that it cannot start, unless it
+        // has yet to run since the last one. A restore can also end for a
+        // pause, or to begin again with other clocks.
+        let task = dir.join("compute/jobs/task");
+        let waits = match outcome {
+            Ok(Outcome::NotStarted(_)) => true,
+            Ok(Outcome::Paused) => {
+                crate::snapshot::restoring(&task) || crate::snapshot::again(&task)
+            }
+            _ => false,
+        };
+        if !waits {
+            let _ = fs::remove_file(dir.join("start_failures"));
+        }
         let result = match outcome {
             Ok(Outcome::Paused) => continue,
             Ok(Outcome::NotStarted(error)) => {

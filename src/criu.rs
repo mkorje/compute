@@ -176,10 +176,11 @@ pub fn launch(dir: &Path, job: Vec<OsString>) -> Result<ExitStatus> {
     Supervisor::new(dir, Vec::new())?.run()
 }
 
-/// Restore the job under DIR from its last image and supervise it.
-pub fn resume(dir: &Path) -> Result<ExitStatus> {
+/// Have the keeper restore the job in DIR from IMAGE, and return how CRIU ended
+/// and what it said. After an error, CRIU has never run or nobody knows how it
+/// fared.
+fn restore(dir: &Path, image: &Path) -> Result<(ExitStatus, String)> {
     let pid: u32 = queue::read_job_text(&dir.join("pid"))?.trim().parse()?;
-    let image = dir.join("current");
     if !image.exists() {
         return Err("no checkpoint to resume from".into());
     }
@@ -217,13 +218,21 @@ pub fn resume(dir: &Path) -> Result<ExitStatus> {
             &record,
         ],
         &files,
-    )?;
+    )
+    .map_err(|err| io::Error::other(err.to_string()))?;
     if reply.len() == 4
         && let Some(note) = reply.pop()
     {
         eprintln!("compute: {}", String::from_utf8_lossy(&note));
     }
-    let (status, stderr) = ran(&reply)?;
+    ran(&reply)
+}
+
+/// Restore the job under DIR from its last image and supervise it.
+pub fn resume(dir: &Path) -> Result<ExitStatus> {
+    let image = dir.join("current");
+    let (status, stderr) =
+        restore(dir, &image).inspect_err(|err| crate::snapshot::postpone(&**err))?;
     if let Err(err) = explain(status, &stderr, &image, "restore") {
         // CRIU kills what it restored if it fails, so the job never ran.
         if !shutdown::stopping()
@@ -720,7 +729,7 @@ fn current(dir: &Path) -> io::Result<u64> {
         .and_then(|rest| rest.parse::<u64>().ok());
     match number {
         Some(number) if generations(&dir.join("images"))?.contains(&number) => Ok(number),
-        _ => Err(io::Error::other("invalid CRIU checkpoint pointer")),
+        _ => Err(crate::snapshot::hopeless("invalid CRIU checkpoint pointer")),
     }
 }
 
@@ -815,13 +824,15 @@ fn record_checksums(generation: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Check the images in GENERATION against their checksums. Generations from
-/// before checksums pass unchecked.
-pub fn verify(generation: &Path) -> std::result::Result<(), String> {
+/// Check the images in GENERATION against their checksums, and say what is wrong
+/// with them if they do not match. Generations from before checksums pass
+/// unchecked. An error means that there was no way to tell.
+pub fn verify(generation: &Path) -> io::Result<std::result::Result<(), String>> {
     let manifest = match queue::read_job_file(&generation.join(MANIFEST)) {
         Ok(manifest) => manifest,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(format!("cannot read its checksums: {err}")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Ok(())),
+        Err(err) if crate::snapshot::shortage(&err) => return Err(err),
+        Err(err) => return Ok(Err(format!("cannot read its checksums: {err}"))),
     };
     let mut listed: Vec<&[u8]> = manifest
         .split(|&b| b == b'\n')
@@ -830,27 +841,36 @@ pub fn verify(generation: &Path) -> std::result::Result<(), String> {
         .map(|name| name.strip_prefix(b" ").unwrap_or(name))
         .collect();
     listed.sort();
-    let present = image_names(generation).map_err(|err| err.to_string())?;
+    let present = match image_names(generation) {
+        Ok(present) => present,
+        Err(err) if crate::snapshot::shortage(&err) => return Err(err),
+        Err(err) => return Ok(Err(err.to_string())),
+    };
     if listed
         != present
             .iter()
             .map(|name| name.as_bytes())
             .collect::<Vec<_>>()
     {
-        return Err("its images differ from those it recorded".into());
+        return Ok(Err("its images differ from those it recorded".into()));
     }
     let checked = Command::new("b2sum")
         .args(["--check", "--strict", "--quiet", "--", MANIFEST])
         .current_dir(generation)
         .stdin(Stdio::null())
-        .output()
-        .map_err(|err| format!("cannot check it: {err}"))?;
+        .output()?;
     if checked.status.success() {
-        return Ok(());
+        return Ok(Ok(()));
+    }
+    // The kernel may have killed it to free memory, or a wrapper could not
+    // start it.
+    if checked.status.code().is_none_or(|code| code >= 126) {
+        let status = checked.status;
+        return Err(io::Error::other(format!("cannot check it: {status}")));
     }
     let mut why = String::from_utf8_lossy(&checked.stdout).into_owned();
     why.push_str(&String::from_utf8_lossy(&checked.stderr));
-    Err(why.split_whitespace().collect::<Vec<_>>().join(" "))
+    Ok(Err(why.split_whitespace().collect::<Vec<_>>().join(" ")))
 }
 
 /// Before a restore, make sure that `current` names intact images that the
@@ -875,18 +895,22 @@ pub fn choose(dir: &Path, rejected: Option<&str>) -> Result<()> {
     let why = if rejected == Some(newest.to_string().as_str()) {
         "could not be restored".into()
     } else {
-        match verify(&images.join(newest.to_string())) {
+        match verify(&images.join(newest.to_string()))? {
             Ok(()) => return Ok(()),
             Err(why) => format!("is damaged ({why})"),
         }
     };
-    let mut other =
-        previous(&images, newest)?.filter(|n| verify(&images.join(n.to_string())).is_ok());
+    let mut other = match previous(&images, newest)? {
+        Some(number) if verify(&images.join(number.to_string()))?.is_ok() => Some(number),
+        _ => None,
+    };
     if other.is_none() {
-        let mut aside = crate::rollback::aside(dir)?.into_iter().rev();
-        if let Some((number, path)) = aside.find(|(_, path)| verify(path).is_ok()) {
-            reinstate(&images, number, &path)?;
-            other = Some(number);
+        for (number, path) in crate::rollback::aside(dir)?.into_iter().rev() {
+            if verify(&path)?.is_ok() {
+                reinstate(&images, number, &path)?;
+                other = Some(number);
+                break;
+            }
         }
     }
     let Some(other) = other else {
@@ -895,8 +919,9 @@ pub fn choose(dir: &Path, rejected: Option<&str>) -> Result<()> {
     let why =
         format!("checkpoint generation {newest} {why}, so the job resumes from generation {other}");
     eprintln!("compute: {why}");
-    crate::faults::leave(&why);
     point_to(dir, other)?;
+    // Only now, or an attempt that fails here would say so each time.
+    crate::faults::leave(&why);
     discard_generation(&images, newest, &images.join(newest.to_string()))?;
     Ok(())
 }
@@ -1609,17 +1634,17 @@ mod tests {
             fs::write(generation.join("pages-1.img"), format!("pages {n}")).unwrap();
             fs::write(generation.join("core-7.img"), "core").unwrap();
             record_checksums(&generation).unwrap();
-            assert!(verify(&generation).is_ok());
+            assert!(verify(&generation).unwrap().is_ok());
         }
         symlink("images/2", task.join("current")).unwrap();
         choose(&task, None).unwrap();
         assert_eq!(current(&task).unwrap(), 2);
         // A changed byte, or a missing image, fails the check.
         fs::write(task.join("images/1/pages-1.img"), "pages X").unwrap();
-        assert!(verify(&task.join("images/1")).is_err());
+        assert!(verify(&task.join("images/1")).unwrap().is_err());
         fs::write(task.join("images/1/pages-1.img"), "pages 1").unwrap();
         fs::remove_file(task.join("images/1/core-7.img")).unwrap();
-        assert!(verify(&task.join("images/1")).is_err());
+        assert!(verify(&task.join("images/1")).unwrap().is_err());
         fs::write(task.join("images/1/core-7.img"), "core").unwrap();
         fs::write(task.join("images/2/pages-1.img"), "pages X").unwrap();
         choose(&task, None).unwrap();
