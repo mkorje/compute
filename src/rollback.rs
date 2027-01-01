@@ -113,7 +113,10 @@ pub struct Request {
 
 impl Request {
     fn read(dir: &Path, name: &str) -> Option<Self> {
-        let text = crate::jobs::read(dir, name);
+        Self::parse(&crate::jobs::read(dir, name))
+    }
+
+    fn parse(text: &str) -> Option<Self> {
         let (number, taken) = text.split_once(' ')?;
         Some(Self {
             number: number.parse().ok()?,
@@ -140,22 +143,32 @@ fn live(task: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
 /// The checkpoints kept for the job whose engine keeps its state in TASK,
 /// oldest first.
 pub fn kept(task: &Path) -> Vec<Checkpoint> {
-    // The job's supervisor may replace any of them meanwhile.
-    let mut kept: Vec<_> = live(task)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(number, dir)| Checkpoint::read(number, &dir, false).ok())
-        .collect();
+    list(task, |_| false).unwrap_or_default()
+}
+
+/// The same, or an error that is not about the checkpoints if it MATTERS.
+fn list(task: &Path, matters: fn(&io::Error) -> bool) -> io::Result<Vec<Checkpoint>> {
+    fn unless<T>(matters: fn(&io::Error) -> bool, result: io::Result<T>) -> io::Result<Option<T>> {
+        match result {
+            Err(error) if matters(&error) => Err(error),
+            // The job's supervisor may replace any of them meanwhile.
+            result => Ok(result.ok()),
+        }
+    }
+    let mut kept = Vec::new();
+    for (number, dir) in unless(matters, live(task))?.unwrap_or_default() {
+        kept.extend(unless(matters, Checkpoint::read(number, &dir, false))?);
+    }
     // One that was superseded can go at any moment.
     let newest = kept.iter().map(|c| c.number).max();
-    let aside = aside(task).unwrap_or_default();
+    let aside = unless(matters, aside(task))?.unwrap_or_default();
     for (number, dir) in aside.into_iter().filter(|(n, _)| newest <= Some(*n)) {
         if kept.iter().all(|c| c.number != number) {
-            kept.extend(Checkpoint::read(number, &dir, true));
+            kept.extend(unless(matters, Checkpoint::read(number, &dir, true))?);
         }
     }
     kept.sort_by_key(|c| c.number);
-    kept
+    Ok(kept)
 }
 
 /// The checkpoints in TASK that the job went back past, oldest first. The
@@ -207,27 +220,33 @@ pub fn forget_aside(task: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn number(dir: &Path, name: &str) -> Option<u64> {
-    crate::jobs::read(dir, name).trim().parse().ok()
+/// The number that NAME in DIR holds, if any. A shortage must not pass for
+/// none, which would change what the checkpoints are called.
+pub fn number(dir: &Path, name: &str) -> io::Result<Option<u64>> {
+    match queue::read_job_text(&dir.join(name)) {
+        Err(error) if snapshot::shortage(&error) => Err(error),
+        text => Ok(text.ok().and_then(|text| text.trim().parse().ok())),
+    }
 }
 
 /// The number that the checkpoint in PATH records, or else the one that it
 /// will get, given that the engine calls it NATURAL.
-pub fn number_of(task: &Path, path: &Path, natural: u64) -> u64 {
+pub fn number_of(task: &Path, path: &Path, natural: u64) -> io::Result<u64> {
     // `record` may be at work, and changes what comes next last.
-    let next = next(task, natural);
-    number(path, NUMBER).unwrap_or(next)
+    let next = next(task, natural)?;
+    Ok(number(path, NUMBER)?.unwrap_or(next))
 }
 
 /// The number for the next checkpoint in TASK, which the engine calls
 /// NATURAL.
-pub fn next(task: &Path, natural: u64) -> u64 {
-    natural.max(number(task, HIGHEST).map_or(0, |highest| highest.saturating_add(1)))
+pub fn next(task: &Path, natural: u64) -> io::Result<u64> {
+    let highest = number(task, HIGHEST)?;
+    Ok(natural.max(highest.map_or(0, |highest| highest.saturating_add(1))))
 }
 
 /// Give the next checkpoint in TASK a number that none before it had.
 pub fn assign(task: &Path, natural: u64) -> io::Result<u64> {
-    let number = next(task, natural);
+    let number = next(task, natural)?;
     queue::publish(task, HIGHEST, number.to_string().as_bytes())?;
     Ok(number)
 }
@@ -236,7 +255,7 @@ pub fn assign(task: &Path, natural: u64) -> io::Result<u64> {
 /// it has one it counts as the next, so the highest number must not change
 /// first: the checkpoint would pass for the one after itself.
 pub fn record(task: &Path, path: &Path, natural: u64) -> io::Result<()> {
-    let number = next(task, natural).to_string();
+    let number = next(task, natural)?.to_string();
     queue::publish(path, NUMBER, number.as_bytes())?;
     queue::publish(task, HIGHEST, number.as_bytes())
 }
@@ -272,7 +291,7 @@ pub fn settle(task: &Path) -> io::Result<()> {
     let numbers = live.iter().map(|(number, _)| *number);
     let highest = numbers.chain(aside(task)?.into_iter().map(|(number, _)| number));
     if let Some(highest) = highest.max()
-        && number(task, HIGHEST).is_none_or(|known| known < highest)
+        && number(task, HIGHEST)?.is_none_or(|known| known < highest)
     {
         queue::publish(task, HIGHEST, highest.to_string().as_bytes())?;
     }
@@ -351,29 +370,41 @@ pub fn verify(task: &Path, number: u64) -> Result<(), String> {
 
 /// Before a restore, make the checkpoint that the user chose for the job in
 /// DIR its last one. Without it, the job resumes from its newest, since
-/// failing the job would lose more.
-pub fn apply(dir: &Path, task: &Path) {
-    if !dir.join(TAKEN).exists() {
-        return;
-    }
-    if let Some(request) = Request::read(dir, TAKEN) {
+/// failing the job would lose more. An error says that the system ran short
+/// of something, so that another attempt may still find it.
+pub fn apply(dir: &Path, task: &Path) -> io::Result<()> {
+    let request = match queue::read_job_text(&dir.join(TAKEN)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        request => request,
+    };
+    let gone_back = request.and_then(|request| {
+        let request =
+            Request::parse(&request).ok_or_else(|| io::Error::other("invalid request"))?;
         let number = request.number;
-        let gone_back = if request.find(task).is_none() {
-            Ok(false)
+        let kept = list(task, snapshot::passing)?;
+        let back = if kept.iter().all(|c| c.request() != request) {
+            false
         } else if task.join("criu").exists() {
-            criu::go_back(task, number)
+            criu::go_back(task, number)?
         } else {
-            snapshot::go_back(task, number)
+            snapshot::go_back(task, number)?
         };
-        match gone_back {
-            Ok(true) => eprintln!("compute: going back to checkpoint {number}, as requested"),
-            Ok(false) => eprintln!("compute: checkpoint {number} is no longer kept"),
-            Err(error) => {
-                eprintln!("compute: cannot go back to checkpoint {number}: {error}");
-            }
+        if back {
+            eprintln!("compute: going back to checkpoint {number}, as requested");
+        } else {
+            eprintln!("compute: checkpoint {number} is no longer kept");
         }
+        Ok(())
+    });
+    if let Err(error) = gone_back {
+        let why = format!("cannot go back to the chosen checkpoint: {error}");
+        if snapshot::passing(&error) {
+            return Err(io::Error::new(error.kind(), why));
+        }
+        eprintln!("compute: {why}");
     }
     let _ = fs::remove_file(dir.join(TAKEN));
+    Ok(())
 }
 
 fn ago(taken: Option<SystemTime>) -> String {
@@ -547,7 +578,7 @@ mod tests {
             .set_modified(later)
             .unwrap();
         assert!(request.find(&task).is_none());
-        apply(&dir, &task);
+        apply(&dir, &task).unwrap();
         assert!(!dir.join(TAKEN).exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -602,7 +633,7 @@ mod tests {
                     for natural in 1..=50 {
                         let path = task.join(format!("generation-{natural}"));
                         if path.exists() {
-                            seen.insert((natural, number_of(&task, &path, natural)));
+                            seen.insert((natural, number_of(&task, &path, natural).unwrap()));
                         }
                     }
                 }

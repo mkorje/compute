@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread::sleep;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct Queue(PathBuf);
 
@@ -2478,6 +2478,43 @@ fn a_job_compute_cannot_start_is_retried_without_using_its_retries() {
     );
     exits(drain);
     assert!(!never.join("work/ran").exists() && !delivered.join("work/ran").exists());
+}
+
+#[test]
+fn a_shortage_does_not_lose_the_checkpoint_to_go_back_to() {
+    let q = Queue::new("short-going-back");
+    let runtime = q.0.join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    let (_, dir) = q.submit(&["--", "true"]);
+    let task = dir.join("compute/jobs/task");
+    for number in [4, 5] {
+        let generation = task.join(format!("generation-{number}"));
+        fs::create_dir_all(&generation).unwrap();
+        fs::write(generation.join("ckpt_true_1.dmtcp"), b"\x1f\x8b").unwrap();
+    }
+    let chosen = fs::metadata(task.join("generation-4/ckpt_true_1.dmtcp")).unwrap();
+    let taken = chosen.modified().unwrap().duration_since(UNIX_EPOCH);
+    let request = format!("4 {}", taken.unwrap().as_nanos());
+    fs::write(dir.join("restore_from"), request).unwrap();
+    let resume = |files| {
+        let mut resume = q.limited(files, &["queue-task", "resume", "task"]);
+        resume.current_dir(&dir).env("XDG_STATE_HOME", &dir);
+        resume.env("COMPUTE_RUNTIME", &runtime);
+        String::from_utf8(resume.output().unwrap().stderr).unwrap()
+    };
+    // With fewer, it cannot even lock the job or start. Files that the test
+    // has inherited count too.
+    let log = (4..32)
+        .map(&resume)
+        .find(|log| log.contains("go back") || log.contains("going back"))
+        .unwrap();
+    assert!(log.contains("cannot go back"), "{log}");
+    assert!(read(&runtime.join("postponed")).contains("cannot go back"));
+    assert!(dir.join("restore_from").exists() && task.join("generation-5").exists());
+    let log = resume(1024);
+    assert!(log.contains("going back to checkpoint 4"), "{log}");
+    assert!(!dir.join("restore_from").exists());
+    assert!(task.join("generation-4").exists() && !task.join("generation-5").exists());
 }
 
 #[test]

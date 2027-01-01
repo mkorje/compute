@@ -1012,12 +1012,8 @@ pub(super) fn failed_dump(dir: &Path, status: ExitStatus) -> Outcome {
 }
 
 fn no_room(err: &(dyn Error + 'static)) -> bool {
-    err.downcast_ref::<io::Error>().is_some_and(|err| {
-        matches!(
-            err.kind(),
-            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-        )
-    })
+    err.downcast_ref::<io::Error>()
+        .is_some_and(crate::snapshot::no_room)
 }
 
 // A job may have used up compute's disk reserve since the last probe, and

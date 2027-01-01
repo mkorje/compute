@@ -201,6 +201,19 @@ pub fn shortage(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::OutOfMemory || matches!(error.raw_os_error(), Some(23 | 24))
 }
 
+/// Whether ERROR can pass without anyone mending what it is about.
+pub fn passing(error: &io::Error) -> bool {
+    no_room(error) || shortage(error)
+}
+
+/// Whether ERROR says that the disk or a quota is full.
+pub fn no_room(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
 /// Prepare DIR for a new DMTCP job whose hook reports restores.
 pub fn expect_reports(dir: &Path) -> io::Result<()> {
     crate::queue::publish(dir, RESUMED, b"")
@@ -467,7 +480,7 @@ pub fn kept(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     let mut kept = Vec::new();
     for (natural, generation) in generations(dir)? {
         if complete(&generation)? {
-            let number = rollback::number_of(dir, &generation, natural.into());
+            let number = rollback::number_of(dir, &generation, natural.into())?;
             kept.push((number, generation));
         }
     }
@@ -546,10 +559,12 @@ fn pairs(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
         .symlink_metadata()
         .is_ok_and(|m| m.is_dir())
         .then_some(before);
-    let recorded = |slot: &Path| crate::jobs::read(slot, NUMBER).trim().parse::<u64>().ok();
-    let earlier = before.as_deref().and_then(recorded);
+    let earlier = match &before {
+        Some(slot) => rollback::number(slot, NUMBER)?,
+        None => None,
+    };
     let natural = earlier.map_or(1 + u64::from(before.is_some()), |n| n.saturating_add(1));
-    let newest = rollback::number_of(dir, &current, natural);
+    let newest = rollback::number_of(dir, &current, natural)?;
     let earlier = earlier.unwrap_or(newest.saturating_sub(1));
     let mut pairs: Vec<_> = before.map(|slot| (earlier, slot)).into_iter().collect();
     pairs.push((newest, current));
