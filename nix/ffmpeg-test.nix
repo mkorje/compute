@@ -21,18 +21,28 @@ pkgs.runCommand "compute-ffmpeg-segments-test"
       pictures "$2" > have
       test -s want
       diff -q want have
-      # The sound starts as long before or after the picture, too.
-      starts "$1" > want
-      starts "$2" | paste want - |
-        awk 'NF != 2 || $1 - $2 > 0.05 || $2 - $1 > 0.05 { print; exit 1 }'
+      # The sound starts as long before or after the picture, too, and goes
+      # on until the same time.
+      sound "$1" > want
+      sound "$2" | paste want - | awk '
+        function apart(a, b, most) { return a - b > most || b - a > most }
+        NF != 4 || apart($1, $3, 0.05) || apart($2, $4, 0.1) ||
+          ($2 == "silent") != ($4 == "silent") { print; exit 1 }
+      '
     }
 
-    starts() {
+    # How long the sound starts before the picture, and when its last packet
+    # follows the first picture.
+    sound() {
       ffprobe -v error -show_entries packet=codec_type,pts_time,flags -of csv=p=0 "file:$1" |
         awk -F, '
           $3 ~ /D/ { next }
           !($1 in start) || $2 < start[$1] { start[$1] = $2 }
-          END { print start["video"] - start["audio"] }
+          !($1 in last) || $2 > last[$1] { last[$1] = $2 }
+          END {
+            print start["video"] - start["audio"],
+              "audio" in last ? last["audio"] - start["video"] : "silent"
+          }
         '
     }
 
