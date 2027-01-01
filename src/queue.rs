@@ -575,8 +575,10 @@ pub fn store(
     let dir = root.join(&id);
     // A delivery that its scheduler's poll voided has lost its input.
     let source = match upload {
-        Some(token) if !is_token(token) => return Err("invalid upload token".into()),
         Some(token) => {
+            if !is_token(token) {
+                return Err("invalid upload token".into());
+            }
             let source = root.join(format!(".upload-{token}"));
             if !source.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                 return Err("missing upload directory".into());

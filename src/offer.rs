@@ -244,6 +244,14 @@ fn take_files(root: &Path, tree: &Path, socket: &UnixStream, size: u64) -> Resul
     }
 }
 
+/// Whether PATH names something below the directory that it is joined to.
+fn is_below(path: &Path) -> bool {
+    path.file_name().is_some()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
 // Copy SOURCE to PATH below TREE, which holds only what this process wrote,
 // with the permissions and time that rsync would give it. Return its size,
 // at most LEFT.
@@ -255,8 +263,7 @@ fn copy_file(
     left: u64,
     unchecked: &mut u64,
 ) -> Result<u64> {
-    let below = |part| matches!(part, Component::Normal(_));
-    if path.file_name().is_none() || !path.components().all(below) {
+    if !is_below(path) {
         return Err("invalid path in an offer".into());
     }
     let meta = source.metadata()?;
@@ -434,9 +441,12 @@ pub fn grant(root: &Path, id: &str) -> Result<String> {
 // GRANT.
 fn hand_back(root: &Path, socket: &UnixStream, id: &str, grant: &str) -> Result<()> {
     let grant = crate::scheduler::token(grant)?;
+    if !queue::is_id(id) {
+        return Err("invalid job ID".into());
+    }
     let dir = root.join(id);
     let granted = || crate::jobs::read(&dir, GRANT) == grant;
-    if !queue::is_id(id) || !granted() {
+    if !granted() {
         send(socket, &[b"refused"], &[])?;
         return Err("a client asked for a result without a grant".into());
     }
