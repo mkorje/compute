@@ -692,6 +692,76 @@ def test_forked_files(executable, root):
         assert message not in log(), log()
 
 
+NAMELESS = """
+import os, time
+file = os.open("nameless", os.O_RDWR | os.O_CREAT)
+os.unlink("nameless")
+for i in range(30):
+    os.write(file, b"%d\\n" % i)
+    with open("numbers", "wb") as output:
+        output.write(os.pread(file, 999, 0))
+    time.sleep(0.2)
+"""
+
+
+def test_deleted_file(executable, root):
+    """A job restores with the contents of a file that it has deleted."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", NAMELESS], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name)
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    numbers = (job / "work/numbers").read_text().splitlines()
+    assert numbers == list(map(str, range(30))), (numbers, log())
+    assert not (job / "work/nameless").exists()
+
+
+def test_lost_deleted_file(executable, root):
+    """A job that cannot save a file that it has deleted resumes from before."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    workload = NAMELESS + "# lost-file-test\n"
+    workload = workload.replace("for i", "os.ftruncate(file, 1 << 20)\nfor i", 1)
+    workload = workload.replace("999, 0)", "999, 0).rstrip(b'\\0')")
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", workload], text=True
+    ).strip()
+    job, task = root / job_id, root / job_id / "compute/jobs/task"
+    log = lambda: (job / "log").read_text()
+    runtime = root / "runtime"
+    runtime.mkdir()
+    env = dict(os.environ, COMPUTE_RUNTIME=str(runtime))
+    drain = subprocess.Popen([executable, "queue-drain"], env=env, start_new_session=True)
+    try:
+        wait("the job", lambda: (job / "work/numbers").exists())
+        checkpoint = [executable, "worker", "checkpoint", job_id]
+        subprocess.run(checkpoint, check=True)
+        wait("the first pair", lambda: "manual checkpoint complete" in log())
+        (pid,) = [
+            int(proc.name)
+            for proc in Path("/proc").glob("[0-9]*")
+            if is_workload(proc, b"lost-file-test")
+        ]
+        # DMTCP copies the file before it begins an image.
+        resource.prlimit(pid, resource.RLIMIT_FSIZE, (4096, 4096))
+        subprocess.run(checkpoint, check=True)
+        drain.wait(timeout=60)
+    finally:
+        if drain.poll() is None:
+            os.killpg(drain.pid, signal.SIGKILL)
+        drain.wait()
+    assert (job / "result").read_text() == "completed", log()
+    assert (job / "work/numbers").read_text().splitlines() == list(map(str, range(30))), log()
+    assert log().count("ended while writing a checkpoint") == 1, log()
+    assert not list(task.glob("**/*.temp")), log()
+
+
 def test_lost_child_image(executable, root):
     """A job whose child dies writing its image resumes from its last complete pair."""
     os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
@@ -869,6 +939,8 @@ TESTS = [
     test_busy_shell,
     test_replaced_program,
     test_forked_files,
+    test_deleted_file,
+    test_lost_deleted_file,
     test_lost_child_image,
     test_full_pause_after_gpu_pause,
     test_memory_eviction,

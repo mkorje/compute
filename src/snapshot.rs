@@ -126,6 +126,10 @@ const PREVIOUS: &str = "previous";
 /// Marks a slot whose pair is complete and durable, unlike one that an
 /// interrupted save left behind.
 const WHOLE: &str = "whole";
+/// In a pair, what DMTCP saved of files that the job had open, in a directory
+/// with the name of the generation where its images look for them. DMTCP does so
+/// for a file that the job has deleted, or that it maps to share changes.
+const DELETED: &str = "deleted";
 /// In a checkpoint set aside, the generation that DMTCP knows it by. A job
 /// restored from it saves the next one under the generation after that.
 const ORIGIN: &str = "generation";
@@ -808,11 +812,100 @@ pub fn tidy(dir: &Path, keep: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Where DMTCP saves, beside IMAGE, the contents of files that its process has
+/// deleted and still has open. Usually there are none.
+fn deleted_files(image: &Path) -> io::Result<Option<(PathBuf, Vec<PathBuf>)>> {
+    let mut name = image.file_stem().unwrap_or_default().to_owned();
+    name.push("_files");
+    let saved = image.with_file_name(name);
+    match saved.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => {}
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => return Ok(None),
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&saved)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            files.push(entry.path());
+        }
+    }
+    Ok((!files.is_empty()).then_some((saved, files)))
+}
+
+/// Link what DMTCP saved beside IMAGES of deleted files into the directory TO,
+/// if it did.
+fn link_deleted_files(images: &[PathBuf], to: &Path) -> io::Result<()> {
+    for image in images {
+        let Some((saved, files)) = deleted_files(image)? else {
+            continue;
+        };
+        fs::create_dir_all(to)?;
+        let to = to.join(saved.file_name().unwrap_or_default());
+        fs::create_dir(&to)?;
+        for file in files {
+            fs::hard_link(&file, to.join(file.file_name().unwrap_or_default()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Make what `link_deleted_files` put into DIR durable, if anything.
+fn sync_deleted_files(dir: &Path) -> io::Result<()> {
+    if !dir.symlink_metadata().is_ok_and(|dir| dir.is_dir()) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_deleted_files(&entry.path())?;
+        } else {
+            crate::queue::open_job_file(&entry.path(), fs::OpenOptions::new().read(true))?
+                .sync_all()?;
+        }
+    }
+    crate::queue::sync_job_dir(dir)
+}
+
+/// Put what the pair in SLOT keeps of deleted files back where its images look
+/// for it, in the job's directory DIR. That goes once the job has a newer
+/// checkpoint, or before its next restore.
+pub fn return_deleted_files(dir: &Path, slot: &Path) -> io::Result<()> {
+    let kept = slot.join(DELETED);
+    if !kept.symlink_metadata().is_ok_and(|kept| kept.is_dir()) {
+        return Ok(());
+    }
+    for (_, generation) in generations(&kept)? {
+        let to = dir.join(generation.file_name().unwrap_or_default());
+        fs::create_dir(&to)?;
+        for entry in fs::read_dir(&generation)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let to = to.join(entry.file_name());
+            fs::create_dir(&to)?;
+            for file in fs::read_dir(entry.path())? {
+                let file = file?;
+                fs::hard_link(file.path(), to.join(file.file_name()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Make IMAGES and their directory entries durable, up to the job's
 /// directory DIR.
 pub fn sync_images(dir: &Path, images: &[PathBuf]) -> io::Result<()> {
     for image in images {
         crate::queue::open_job_file(image, fs::OpenOptions::new().read(true))?.sync_all()?;
+        if let Some((saved, files)) = deleted_files(image)? {
+            for file in files {
+                crate::queue::open_job_file(&file, fs::OpenOptions::new().read(true))?
+                    .sync_all()?;
+            }
+            crate::queue::sync_job_dir(&saved)?;
+        }
     }
     if let Some(parent) = images.first().and_then(|image| image.parent())
         && parent != dir
@@ -999,12 +1092,31 @@ fn temporary(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Images DMTCP began in the job's directory DIR or its generations but
-/// never completed. DMTCP ends a job whose image it cannot finish writing,
-/// for example on a full disk.
+/// never completed, and what it saved of deleted files before it began one.
+/// DMTCP ends a job whose image it cannot finish writing, for example on a full
+/// disk.
 pub fn partial_images(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut partial = temporary(dir)?;
     for (_, generation) in generations(dir)? {
         partial.extend(temporary(&generation)?);
+        // A restore put these back.
+        let returned = dir
+            .join("current")
+            .join(DELETED)
+            .join(generation.file_name().unwrap_or_default());
+        if !images(&generation)?.is_empty() || returned.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&generation)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry.file_name().to_string_lossy().ends_with("_files")
+            {
+                for file in fs::read_dir(entry.path())? {
+                    partial.push(file?.path());
+                }
+            }
+        }
     }
     Ok(partial)
 }
@@ -1163,6 +1275,9 @@ impl Snapshots {
             let name = image.file_name().ok_or(io::ErrorKind::InvalidInput)?;
             fs::hard_link(image, slot.join(name))?;
         }
+        if let Some(generation) = generation.filter(|_| images[0].parent() != Some(dir)) {
+            link_deleted_files(images, &slot.join(DELETED).join(generation))?;
+        }
         if let Err(err) = crate::compat::record(&slot) {
             eprintln!("compute: cannot record where the checkpoint was written: {err}");
         }
@@ -1171,6 +1286,7 @@ impl Snapshots {
             eprintln!("compute: cannot keep the checkpoint's clocks: {err}");
         }
         let saved = save_work(work, &slot.join("work")).and_then(|syncing| {
+            sync_deleted_files(&slot.join(DELETED))?;
             sync_images(&slot, &self::images(&slot)?)?;
             crate::queue::publish(&slot, NUMBER, number.to_string().as_bytes())?;
             crate::queue::publish(&slot, WHOLE, b"")?;
@@ -2036,6 +2152,25 @@ mod tests {
         let saved = fs::read_to_string(dir.join("saved").join(&bottom)).unwrap();
         crate::btrfs::remove(&dir).unwrap();
         assert_eq!(saved, "kept");
+    }
+
+    #[test]
+    fn a_copy_of_a_deleted_file_without_its_image_is_partial() {
+        let dir = std::env::temp_dir().join(format!("compute-copied-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let saved = |n: u32| dir.join(format!("generation-{n}/ckpt_sh_1_files"));
+        for n in 1..=3 {
+            fs::create_dir_all(saved(n)).unwrap();
+            fs::write(saved(n).join("file"), "contents").unwrap();
+        }
+        // The last restore put back the second, whose image is in the pair.
+        fs::write(dir.join("generation-1/ckpt_sh_1.dmtcp"), "image").unwrap();
+        fs::create_dir_all(dir.join("a/deleted/generation-2")).unwrap();
+        symlink("a", dir.join("current")).unwrap();
+        assert_eq!(partial_images(&dir).unwrap(), [saved(3).join("file")]);
+        fs::write(dir.join("generation-3/ckpt_sh_1.dmtcp"), "image").unwrap();
+        assert!(partial_images(&dir).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
