@@ -40,6 +40,7 @@
           ./nix/dmtcp-exec.patch
           ./nix/dmtcp-files.patch
           ./nix/dmtcp-tmpfile.patch
+          ./nix/dmtcp-listen.patch
           ./nix/dmtcp-pty.patch
           ./nix/dmtcp-join.patch
         ];

@@ -165,6 +165,7 @@ codeql database analyze /tmp/compute-db --rerun \
 | `.github/codeql/extensions/` | Which input CodeQL distrusts, and what makes it safe |
 | `extensions/` | Programs for one kind of job, which only use what every job can |
 | `nix/nixos.nix`, `nix/scheduler.nix`, `nix/home-manager.nix` | Modules |
+| `nix/dmtcp-listen.patch` | A fix to DMTCP for jobs that listen on a port |
 | `nix/dmtcp-fork.patch`, `nix/dmtcp-exec.patch`, `nix/dmtcp-files.patch` | Fixes to DMTCP for jobs with several processes or programs |
 | `nix/dmtcp-join.patch` | A fix to DMTCP for jobs that wait for a thread after a restore |
 | `nix/dmtcp-tmpfile.patch`, `nix/dmtcp-pty.patch` | Fixes to DMTCP for temporary files without a name and for pseudo-terminals |
