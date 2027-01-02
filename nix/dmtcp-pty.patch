@@ -1,0 +1,323 @@
+Keep the pseudo-terminals that a program opens.
+
+glibc's openpty() and forkpty() open them without a call that DMTCP could
+notice, so they were lost at a restart. DMTCP now has its own versions, which use
+the calls that it follows. A restart also brings back a terminal's settings and
+size, and no longer makes one the controlling terminal of a process that it did
+not control.
+
+DMTCP also kept the names of closed terminals. Once the kernel used one of those
+again, a restart failed, and a program could only open 256 in all.
+
+diff --git a/src/wrappers.cpp b/src/wrappers.cpp
+index 0f732fc..b846ea7 100644
+--- a/src/wrappers.cpp
++++ b/src/wrappers.cpp
+@@ -18,6 +18,7 @@
+ #include <limits.h>  // for PATH_MAX
+ #include <stdarg.h>
+ #include <sys/ioctl.h>
++#include <termios.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ #include "protectedfds.h"
+@@ -849,4 +850,92 @@ posix_openpt(int flags)
+   return dmtcp_openat(AT_FDCWD, "/dev/ptmx", flags, 0);
+ }
+ 
++// glibc's own versions of these call none of its public functions, so DMTCP
++// would not notice which files they open, and lose them at a restart.
++extern "C" int
++openpty(int *amaster,
++        int *aslave,
++        char *name,
++        const struct termios *termp,
++        const struct winsize *winp)
++{
++  char path[PATH_MAX] = { 0 };
++  int slave = -1;
++  int master = posix_openpt(O_RDWR | O_NOCTTY);
++
++  if (master == -1) {
++    return -1;
++  }
++  if (grantpt(master) == 0 && unlockpt(master) == 0 &&
++      ptsname_r_work(master, path, sizeof(path)) == 0) {
++    slave = open(path, O_RDWR | O_NOCTTY);
++  }
++  if (slave == -1) {
++    int error = errno;
++    close(master);
++    errno = error;
++    return -1;
++  }
++  if (termp != NULL) {
++    tcsetattr(slave, TCSAFLUSH, termp);
++  }
++  if (winp != NULL) {
++    ioctl(slave, TIOCSWINSZ, winp);
++  }
++  *amaster = master;
++  *aslave = slave;
++  if (name != NULL) {
++    strcpy(name, path);
++  }
++  return 0;
++}
++
++extern "C" int
++login_tty(int fd)
++{
++  setsid();
++  if (ioctl(fd, TIOCSCTTY, NULL) == -1) {
++    return -1;
++  }
++  for (int i = 0; i <= 2; i++) {
++    if (fd != i && dup2(fd, i) == -1) {
++      return -1;
++    }
++  }
++  if (fd > 2) {
++    close(fd);
++  }
++  return 0;
++}
++
++extern "C" int
++forkpty(int *amaster,
++        char *name,
++        const struct termios *termp,
++        const struct winsize *winp)
++{
++  int master, slave;
++
++  if (openpty(&master, &slave, name, termp, winp) == -1) {
++    return -1;
++  }
++  pid_t pid = fork();
++  if (pid == 0) {
++    close(master);
++    if (login_tty(slave) == -1) {
++      _exit(1);
++    }
++    return 0;
++  }
++  int error = errno;
++  close(slave);
++  if (pid == -1) {
++    close(master);
++  } else {
++    *amaster = master;
++  }
++  errno = error;
++  return pid;
++}
++
+ }
+diff --git a/src/plugin/ipc/file/ptyconnection.cpp b/src/plugin/ipc/file/ptyconnection.cpp
+index 13e518e..1dcbc17 100644
+--- a/src/plugin/ipc/file/ptyconnection.cpp
++++ b/src/plugin/ipc/file/ptyconnection.cpp
+@@ -210,6 +210,7 @@ PtyConnection::PtyConnection(int fd,
+   , _flags(flags)
+   , _mode(mode)
+   , _preExistingCTTY(false)
++  , _hasSettings(false)
+ {
+   char buf[PTS_PATH_MAX];
+ 
+@@ -290,6 +291,9 @@ PtyConnection::drain()
+ {
+   JASSERT(_type != PTY_EXTERNAL);
+   saveOptions();
++  // A new terminal would start with the kernel's defaults at a restart.
++  _hasSettings = _type == PTY_MASTER && tcgetattr(_fds[0], &_settings) == 0 &&
++    ioctl(_fds[0], TIOCGWINSZ, &_size) == 0;
+   if (_type == PTY_MASTER && getpgrp() == tcgetpgrp(_fds[0])) {
+     const int maxCount = 10000;
+     char buf[maxCount];
+@@ -332,7 +336,7 @@ PtyConnection::refill(bool isRestart)
+      * we pass O_NOCTTY flag if this terminal was not the controlling terminal
+      * during checkpoint phase.
+      */
+-    int extraFlags = 0; // _isControllingTTY ? 0 : O_NOCTTY;
++    int extraFlags = _isControllingTTY ? 0 : O_NOCTTY;
+     int tempfd = _real_open(_ptsName.c_str(), _fcntlFlags | extraFlags);
+     JASSERT(tempfd >= 0) (_virtPtsName) (_ptsName) (JASSERT_ERRNO)
+     .Text("Error Opening PTS");
+@@ -452,6 +456,12 @@ PtyConnection::postRestart()
+       _ptsName = pts_name;
+       SharedData::insertPtyNameMap(_virtPtsName.c_str(), _ptsName.c_str());
+ 
++      if (_hasSettings) {
++        JWARNING(tcsetattr(tempfd, TCSANOW, &_settings) == 0 &&
++                 ioctl(tempfd, TIOCSWINSZ, &_size) == 0) (JASSERT_ERRNO)
++        .Text("Could not restore the settings of a pseudo-terminal");
++      }
++
+       if (_type == PTY_MASTER) {
+         int packetMode = _ptmxIsPacketMode;
+         ioctl(_fds[0], TIOCPKT, &packetMode);     /* Restore old packet mode */
+diff --git a/src/plugin/ipc/file/ptyconnection.h b/src/plugin/ipc/file/ptyconnection.h
+index 0899bb4..94b8521 100644
+--- a/src/plugin/ipc/file/ptyconnection.h
++++ b/src/plugin/ipc/file/ptyconnection.h
+@@ -25,8 +25,10 @@
+ #ifndef PTYCONNECTION_H
+ #define PTYCONNECTION_H
+ 
++#include <sys/ioctl.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
++#include <termios.h>
+ 
+ #include "connection.h"
+ 
+@@ -79,6 +81,11 @@ class PtyConnection : public Connection
+     char _ptmxIsPacketMode;
+     char _isControllingTTY;
+     char _preExistingCTTY;
++
++    // What the program, or its user, set up on a pseudo-terminal.
++    bool _hasSettings;
++    struct termios _settings;
++    struct winsize _size;
+ };
+ }
+ #endif // ifndef PTYCONNECTION_H
+diff --git a/src/shareddata.cpp b/src/shareddata.cpp
+index f0e7fa2..ea21ab4 100644
+--- a/src/shareddata.cpp
++++ b/src/shareddata.cpp
+@@ -670,6 +670,40 @@ SharedData::setIPCIdMap(int type, int32_t virt, int32_t real)
+   Util::unlockFile(PROTECTED_SHM_FD);
+ }
+ 
++// The file lock keeps out other processes, and the mutex the threads of this one.
++static DmtcpMutex ptyNamesLock = DMTCP_MUTEX_INITIALIZER;
++
++static void
++lockPtyNames()
++{
++  JASSERT(DmtcpMutexLock(&ptyNamesLock) == 0);
++  Util::lockFile(PROTECTED_SHM_FD);
++}
++
++static void
++unlockPtyNames()
++{
++  Util::unlockFile(PROTECTED_SHM_FD);
++  JASSERT(DmtcpMutexUnlock(&ptyNamesLock) == 0);
++}
++
++// The entry for the terminal called REAL. The kernel gives a new terminal the
++// name of one that is gone, and then the entry of that one is free.
++static size_t
++ptyNameMapFor(const char *real)
++{
++  size_t n = 0;
++  while (n < sharedDataHeader->numPtyNameMaps &&
++         strcmp(sharedDataHeader->ptyNameMap[n].real, real) != 0) {
++    n++;
++  }
++  if (n == sharedDataHeader->numPtyNameMaps) {
++    JASSERT(n < MAX_PTY_NAME_MAPS).Text("too many pseudo-terminals");
++    sharedDataHeader->numPtyNameMaps++;
++  }
++  return n;
++}
++
+ void
+ SharedData::createVirtualPtyName(const char *real, char *out, uint32_t len)
+ {
+@@ -678,20 +712,18 @@ SharedData::createVirtualPtyName(const char *real, char *out, uint32_t len)
+   }
+   JASSERT(sharedDataHeader->nextVirtualPtyId != (unsigned)-1);
+ 
+-  Util::lockFile(PROTECTED_SHM_FD);
++  lockPtyNames();
+   string virt = VIRT_PTS_PREFIX_STR +
+     jalib::XToString(sharedDataHeader->nextVirtualPtyId++);
+ 
+-  // FIXME: We should be removing ptys once they are gone.
+-  JASSERT(sharedDataHeader->numPtyNameMaps < MAX_PTY_NAME_MAPS);
+-  size_t n = sharedDataHeader->numPtyNameMaps++;
++  size_t n = ptyNameMapFor(real);
+   JASSERT(strlen(real) < PTS_PATH_MAX);
+   JASSERT(virt.length() < PTS_PATH_MAX);
+   strcpy(sharedDataHeader->ptyNameMap[n].real, real);
+   strcpy(sharedDataHeader->ptyNameMap[n].virt, virt.c_str());
+   JASSERT(len > virt.length());
+   strcpy(out, virt.c_str());
+-  Util::unlockFile(PROTECTED_SHM_FD);
++  unlockPtyNames();
+ }
+ 
+ uint32_t
+@@ -703,11 +735,11 @@ SharedData::getVirtualPtyId()
+ void
+ SharedData::setVirtualPtyId(uint32_t id)
+ {
+-  Util::lockFile(PROTECTED_SHM_FD);
++  lockPtyNames();
+   if (id != (uint32_t)-1 && id > sharedDataHeader->nextVirtualPtyId) {
+     sharedDataHeader->nextVirtualPtyId = id;
+   }
+-  Util::unlockFile(PROTECTED_SHM_FD);
++  unlockPtyNames();
+ }
+ 
+ void
+@@ -717,7 +749,7 @@ SharedData::getRealPtyName(const char *virt, char *out, uint32_t len)
+     initialize();
+   }
+   *out = '\0';
+-  Util::lockFile(PROTECTED_SHM_FD);
++  lockPtyNames();
+   for (size_t i = 0; i < sharedDataHeader->numPtyNameMaps; i++) {
+     if (strcmp(virt, sharedDataHeader->ptyNameMap[i].virt) == 0) {
+       JASSERT(strlen(sharedDataHeader->ptyNameMap[i].real) < len);
+@@ -725,7 +757,7 @@ SharedData::getRealPtyName(const char *virt, char *out, uint32_t len)
+       break;
+     }
+   }
+-  Util::unlockFile(PROTECTED_SHM_FD);
++  unlockPtyNames();
+ }
+ 
+ void
+@@ -735,7 +767,7 @@ SharedData::getVirtPtyName(const char *real, char *out, uint32_t len)
+     initialize();
+   }
+   *out = '\0';
+-  Util::lockFile(PROTECTED_SHM_FD);
++  lockPtyNames();
+   for (size_t i = 0; i < sharedDataHeader->numPtyNameMaps; i++) {
+     if (strcmp(real, sharedDataHeader->ptyNameMap[i].real) == 0) {
+       JASSERT(strlen(sharedDataHeader->ptyNameMap[i].virt) < len);
+@@ -743,7 +775,7 @@ SharedData::getVirtPtyName(const char *real, char *out, uint32_t len)
+       break;
+     }
+   }
+-  Util::unlockFile(PROTECTED_SHM_FD);
++  unlockPtyNames();
+ }
+ 
+ void
+@@ -752,13 +784,13 @@ SharedData::insertPtyNameMap(const char *virt, const char *real)
+   if (sharedDataHeader == NULL) {
+     initialize();
+   }
+-  Util::lockFile(PROTECTED_SHM_FD);
+-  size_t n = sharedDataHeader->numPtyNameMaps++;
++  lockPtyNames();
++  size_t n = ptyNameMapFor(real);
+   JASSERT(strlen(virt) < PTS_PATH_MAX);
+   JASSERT(strlen(real) < PTS_PATH_MAX);
+   strcpy(sharedDataHeader->ptyNameMap[n].real, real);
+   strcpy(sharedDataHeader->ptyNameMap[n].virt, virt);
+-  Util::unlockFile(PROTECTED_SHM_FD);
++  unlockPtyNames();
+ }
+ 
+ void

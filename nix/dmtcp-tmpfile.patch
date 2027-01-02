@@ -1,0 +1,227 @@
+Restore files without a name.
+
+A program that opens a file with O_TMPFILE names only its directory. DMTCP took
+that for the file, so a restart opened a new, empty one and ended when it
+compared the two. It now treats such a file as one that has been deleted, which
+a restart gives a name for a moment, so that every process that has it open or
+shares memory with it finds the same one.
+
+That name now comes from the file's inode. By the old name, a restart could not
+tell two deleted files apart that had the same one. The kernel also makes names
+for nameless files, and can use those of files from before a restart again.
+
+DMTCP did not save a deleted file that was opened only to write. It now does if
+the program could read it.
+
+DMTCP also dropped the mode of such an open(), so the file had none of its
+permissions, and left out files from tmpfile().
+
+diff --git a/src/plugin/ipc/file/fileconnection.cpp b/src/plugin/ipc/file/fileconnection.cpp
+index 477977a..ce55beb 100644
+--- a/src/plugin/ipc/file/fileconnection.cpp
++++ b/src/plugin/ipc/file/fileconnection.cpp
+@@ -136,8 +136,14 @@ FileConnection::drain()
+     return;
+   }
+ 
+-  if (statbuf.st_nlink == 0) {
++  if (isNameless() || statbuf.st_nlink == 0) {
+     _type = FILE_DELETED;
++    // From here on, a nameless file is one that had a name and was deleted.
++    _path = FileConnList::nameForRestart(
++        jalib::Filesystem::GetDeviceName(_fds[0]), _st_ino);
++    if (isNameless()) {
++      _fcntlFlags &= ~O_TMPFILE;
++    }
+   } else {
+     // Update _path to reflect the current state. The file path might be a new
+     // one after restart and if the current process wasn't the leader, it never
+@@ -166,7 +172,13 @@ FileConnection::drain()
+   }
+ 
+   if (_type == FILE_DELETED && (_fcntlFlags & O_WRONLY)) {
+-    return;
++    int fd = _real_open(ownPath().c_str(), O_RDONLY, 0);
++    JWARNING(fd != -1) (_path) (JASSERT_ERRNO)
++    .Text("Cannot save the contents of a deleted file that may not be read");
++    if (fd == -1) {
++      return;
++    }
++    _real_close(fd);
+   }
+ 
+   if (dmtcp_must_ckpt_file && dmtcp_must_ckpt_file(_path.c_str())) {
+@@ -224,7 +236,8 @@ FileConnection::preCkpt()
+       if (_fcntlFlags & O_WRONLY) {
+         // If the file is opened() in write-only mode. Open it in readonly mode
+         // to create the ckpt copy.
+-        int tmpfd = _real_open(_path.c_str(), O_RDONLY, 0);
++        int tmpfd = _real_open(
++            (_type == FILE_DELETED ? ownPath() : _path).c_str(), O_RDONLY, 0);
+         JASSERT(tmpfd != -1);
+         writeFileFromFd(tmpfd, destFd);
+         _real_close(tmpfd);
+@@ -409,6 +422,8 @@ FileConnection::resume(bool isRestart)
+      * we unlink the file.
+      */
+     if (jalib::Filesystem::FileExists(_path)) {
++      // By now every process has opened it.
++      JWARNING(chmod(_path.c_str(), _mode & 07777) == 0) (_path) (JASSERT_ERRNO);
+       JWARNING(unlink(_path.c_str()) != -1) (_path)
+       .Text("The file was unlinked at the time of checkpoint. "
+             "Unlinking it after restart failed");
+@@ -495,8 +510,11 @@ FileConnection::postRestart()
+      * - The file existed before restart. After the next barrier, abort if the
+      *   contents differ from our checkpointed copy.
+      */
++    // A deleted file gets its own mode once every process has opened it.
+     int fd = _real_open(_path.c_str(), O_CREAT | O_EXCL | O_RDWR,
+-                        S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH);
++                        _type == FILE_DELETED
++                          ? S_IRUSR | S_IWUSR
++                          : S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH);
+     JASSERT(fd != -1 || errno == EEXIST) (_path) (JASSERT_ERRNO);
+ 
+     if (fd == -1) {
+diff --git a/src/plugin/ipc/file/fileconnection.h b/src/plugin/ipc/file/fileconnection.h
+index 328a1d8..647a8cb 100644
+--- a/src/plugin/ipc/file/fileconnection.h
++++ b/src/plugin/ipc/file/fileconnection.h
+@@ -126,6 +126,15 @@ class FileConnection : public Connection
+     void updatePath(string newPath) { _path = newPath; }
+ 
+   private:
++    // Opened with O_TMPFILE.
++    bool isNameless() const { return (_fcntlFlags & O_TMPFILE) == O_TMPFILE; }
++
++    // Leads to the file without its name.
++    string ownPath() const
++    {
++      return "/proc/self/fd/" + jalib::XToString(_fds[0]);
++    }
++
+     int openFile();
+     void refreshPath();
+     void calculateRelativePath();
+diff --git a/src/plugin/ipc/file/fileconnlist.cpp b/src/plugin/ipc/file/fileconnlist.cpp
+index 111bc62..93c25ce 100644
+--- a/src/plugin/ipc/file/fileconnlist.cpp
++++ b/src/plugin/ipc/file/fileconnlist.cpp
+@@ -458,8 +458,9 @@ FileConnList::prepareShmList()
+         } else {
+           JTRACE("Will recreate shm file on restart.") (area.name);
+ 
+-          // Remove the DELETED suffix.
+-          area.name[strlen(area.name) - strlen(DELETED_FILE_SUFFIX)] = '\0';
++          string name = nameForRestart(area.name, area.inodenum);
++          JASSERT(name.length() < sizeof(area.name)) (name);
++          strcpy(area.name, name.c_str());
+           unlinkedShmAreas.push_back(area);
+         }
+       }
+@@ -477,6 +478,20 @@ removeSuffix(const string &s, const string &suffix)
+   return s;
+ }
+ 
++string
++FileConnList::nameForRestart(const string &path, ino_t inode)
++{
++  string name = path;
++  if (Util::strEndsWith(name.c_str(), DELETED_FILE_SUFFIX)) {
++    name.resize(name.length() - strlen(DELETED_FILE_SUFFIX));
++  }
++  if (name.find("/libhugetlbfs.tmp") != string::npos) {
++    return name;
++  }
++  return jalib::Filesystem::DirName(name) + "/#" + jalib::XToString(inode) +
++         ".restored";
++}
++
+ void
+ FileConnList::recreateShmFileAndMap(const ProcMapsArea &area)
+ {
+@@ -525,7 +540,7 @@ FileConnList::recreateShmFileAndMap(const ProcMapsArea &area)
+      *   contents differ from our checkpointed copy.
+      */
+     int fd = _real_open(area.name, O_CREAT | O_EXCL | O_RDWR,
+-                        S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH);
++                        S_IRUSR | S_IWUSR);
+     JASSERT(fd != -1 || errno == EEXIST) (area.name);
+ 
+     if (fd == -1) {
+diff --git a/src/plugin/ipc/file/fileconnlist.h b/src/plugin/ipc/file/fileconnlist.h
+index 851ba56..2bd9ca6 100644
+--- a/src/plugin/ipc/file/fileconnlist.h
++++ b/src/plugin/ipc/file/fileconnlist.h
+@@ -65,6 +65,10 @@ class FileConnList : public ConnectionList
+ 
+     static bool createDirectoryTree(const string &path);
+ 
++    // The name that a deleted file at PATH has for a moment during a restart.
++    // Another file can have the old one by now, but not this INODE.
++    static string nameForRestart(const string &path, ino_t inode);
++
+     virtual void preLockSaveOptions() override;
+     virtual void drain() override;
+     virtual void preCkpt() override;
+diff --git a/src/syscallsreal.c b/src/syscallsreal.c
+index eaa1684..55e5c67 100644
+--- a/src/syscallsreal.c
++++ b/src/syscallsreal.c
+@@ -738,7 +738,7 @@ _real_open(const char *pathname, int flags, ...)
+   mode_t mode = 0;
+ 
+   // Handling the variable number of arguments
+-  if (flags & O_CREAT) {
++  if ((flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE) {
+     va_list arg;
+     va_start(arg, flags);
+     mode = va_arg(arg, int);
+@@ -768,7 +768,7 @@ _real_open64(const char *pathname, int flags, ...)
+   mode_t mode = 0;
+ 
+   // Handling the variable number of arguments
+-  if (flags & O_CREAT) {
++  if ((flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE) {
+     va_list arg;
+     va_start(arg, flags);
+     mode = va_arg(arg, int);
+@@ -812,7 +812,7 @@ _real_openat(int dirfd, const char *pathname, int flags, ...)
+   mode_t mode = 0;
+ 
+   // Handling the variable number of arguments
+-  if (flags & O_CREAT) {
++  if ((flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE) {
+     va_list arg;
+     va_start(arg, flags);
+     mode = va_arg(arg, int);
+diff --git a/src/wrappers.cpp b/src/wrappers.cpp
+index 0f732fc..70e337a 100644
+--- a/src/wrappers.cpp
++++ b/src/wrappers.cpp
+@@ -167,7 +167,7 @@ open(const char *path, int flags, ...)
+ {
+   mode_t mode = 0;
+ 
+-  if (flags & O_CREAT) {
++  if ((flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE) {
+     va_list arg;
+     va_start(arg, flags);
+     mode = va_arg(arg, int);
+@@ -199,7 +199,7 @@ open64(const char *path, int flags, ...)
+   mode_t mode = 0;
+ 
+   // Handling the variable number of arguments
+-  if (flags & O_CREAT) {
++  if ((flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE) {
+     va_list arg;
+     va_start(arg, flags);
+     mode = va_arg(arg, int);
+@@ -538,7 +538,6 @@ extern "C" FILE *
+ tmpfile()
+ {
+   WrapperLock wrapperLock;
+-  return _real_tmpfile();
+ 
+   FILE *fp = _real_tmpfile();
+   if (fp != NULL) {
