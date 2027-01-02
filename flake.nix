@@ -41,6 +41,7 @@
           ./nix/dmtcp-files.patch
           ./nix/dmtcp-tmpfile.patch
           ./nix/dmtcp-pty.patch
+          ./nix/dmtcp-join.patch
         ];
         postPatch = (old.postPatch or "") + ''
           substituteInPlace src/ckptserializer.cpp --replace-fail \
