@@ -300,10 +300,11 @@ def test_unrestorable_checkpoint(executable, root):
     # DMTCP cannot reopen a file to read that is gone, like one in the
     # private /tmp of a worker that has restarted.
     newer = max(task.glob("generation-*"))
-    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    subprocess.run([executable, "queue-drain"], check=True, timeout=120)
     assert (job / "result").read_text() == "completed", log()
     rejection = f"checkpoint {newer.name.replace('-', ' ')} could not be restored"
     assert log().count(rejection) == 1, log()
+    assert log().count("trying it again") == log().count("trying another") == 1, log()
     assert not newer.exists() and not (task / "rejected").exists(), log()
     assert (job / "work/numbers").read_text().splitlines()[-1] == "49", log()
 
@@ -320,7 +321,7 @@ def test_hung_restore(executable, root):
     image.write_bytes(gzip.compress(data[: len(data) // 2], 1))
     # Longer than a restored job must run to pass its restore test.
     env = dict(os.environ, COMPUTE_RESTORE_PATIENCE="12")
-    subprocess.run([executable, "queue-drain"], env=env, check=True, timeout=60)
+    subprocess.run([executable, "queue-drain"], env=env, check=True, timeout=120)
     assert (job / "result").read_text() == "completed", log()
     before, _, after = log().partition("DMTCP stopped reading the checkpoint")
     assert "survived a restore" not in before, log()
@@ -340,7 +341,7 @@ def test_hung_reconnection(executable, root):
     os.mkfifo(held)
     env = dict(os.environ, COMPUTE_RESTORE_PATIENCE="12")
     try:
-        subprocess.run([executable, "queue-drain"], env=env, check=True, timeout=60)
+        subprocess.run([executable, "queue-drain"], env=env, check=True, timeout=120)
     finally:
         held.unlink()
     assert (job / "result").read_text() == "completed", log()

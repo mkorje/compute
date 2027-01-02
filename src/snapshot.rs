@@ -148,8 +148,17 @@ const RESUMED: &str = "resumed";
 /// process has reported in `resumed`, or once CRIU has finished and the
 /// job's GPU state has returned.
 const RESTORING: &str = "restoring";
-/// Names the checkpoint that the job's last restore failed on, once an
-/// older one remains to try.
+/// Names the checkpoint that the job's last restore failed on, if the next
+/// attempt is to try that one again.
+const FAILED: &str = "failed-restore";
+/// The same once that attempt has begun, until the job is back. Another failure
+/// rejects the checkpoint.
+const FAILED_BEFORE: &str = "failed-restore-before";
+/// In the job's own directory, which only the drain writes, says that the last
+/// restore was killed.
+const KILLED: &str = "restore-killed";
+/// Names the checkpoint that the job's restores failed on, once another one
+/// remains to try.
 const REJECTED: &str = "rejected";
 /// The same once the next restore has taken it, until another checkpoint is
 /// in its place. That can take several attempts.
@@ -223,10 +232,62 @@ pub fn expect_reports(dir: &Path) -> io::Result<()> {
     crate::queue::publish(dir, RESUMED, b"")
 }
 
-/// Have the next attempt restore the job in DIR from the checkpoint before
-/// the one called NAME.
-pub fn reject(dir: &Path, name: &str) -> io::Result<()> {
-    crate::queue::publish(dir, REJECTED, name.as_bytes())
+/// Note that the checkpoint called NAME did not bring the job in DIR back. The
+/// next attempt tries it once more, since what was wrong can pass, such as a
+/// lack of memory. After that it tries the one before, if there are OTHERS.
+/// Returns whether there is anything left to try.
+pub fn failed(dir: &Path, name: &str, others: bool) -> io::Result<bool> {
+    let before = dir.join(FAILED_BEFORE);
+    if crate::queue::read_job_text(&before).is_ok_and(|failed| failed == name) {
+        if others {
+            crate::queue::publish(dir, REJECTED, name.as_bytes())?;
+        }
+        crate::queue::remove_if_exists(&before)?;
+        return Ok(others);
+    }
+    crate::queue::publish(dir, FAILED, name.as_bytes())?;
+    Ok(true)
+}
+
+/// Record that something killed the supervisor of the job in ROOT while it
+/// restored the job, which it could not record by itself. The kernel does so
+/// if the two take more than the job's memory limit.
+pub fn restore_killed(root: &Path) -> io::Result<()> {
+    crate::queue::publish(root, KILLED, b"")
+}
+
+/// Count that as a failure of the checkpoint that the job in ROOT, with its
+/// engine's directory DIR, was being restored from.
+pub fn blame_killed(root: &Path, dir: &Path) -> Result<(), Box<dyn Error>> {
+    let killed = root.join(KILLED);
+    if !killed.try_exists()? {
+        return Ok(());
+    }
+    // Whatever it restored from is in place, unless it never got that far.
+    let left = if dir.join("criu").exists() {
+        crate::criu::blame(dir)?
+    } else {
+        let checkpoint = if dir.join("paired").exists() {
+            dir.join("current")
+        } else {
+            first_choice(dir)?.unwrap_or_else(|| dir.to_owned())
+        };
+        blame(dir, &images(&checkpoint)?)?
+    };
+    fs::remove_file(killed)?;
+    eprintln!("compute: something killed the last restore of the job");
+    if left {
+        Ok(())
+    } else {
+        Err("something killed compute twice while it restored the job".into())
+    }
+}
+
+/// Whether the last restore of the job in DIR failed on a checkpoint that is
+/// worth another try.
+pub fn worth_another_try(dir: &Path) -> bool {
+    let record = dir.join(FAILED).symlink_metadata();
+    record.is_ok_and(|record| record.is_file())
 }
 
 /// Whether the last restore of the job in DIR rejected its checkpoint.
@@ -660,8 +721,10 @@ pub fn nothing_restored(dir: &Path) -> bool {
 
 /// Record that the job in DIR is back, if it was being restored.
 pub fn restored(dir: &Path) {
-    if let Err(error) = crate::queue::remove_if_exists(&dir.join(RESTORING)) {
-        eprintln!("compute: cannot record that the job is back: {error}");
+    for name in [FAILED_BEFORE, RESTORING] {
+        if let Err(error) = crate::queue::remove_if_exists(&dir.join(name)) {
+            eprintln!("compute: cannot record that the job is back: {error}");
+        }
     }
 }
 
@@ -724,9 +787,9 @@ fn loaders() -> Vec<u32> {
     pids
 }
 
-/// Once a restore of IMAGES in DIR has failed with STATUS, reject their
-/// checkpoint if DMTCP never brought back every process and another one
-/// remains to try. A job that ran again failed on its own.
+/// Once a restore of IMAGES in DIR has failed with STATUS, blame their
+/// checkpoint if DMTCP never brought back every process. A job that ran again
+/// failed on its own.
 pub fn judge(dir: &Path, images: &[PathBuf], status: ExitStatus) -> io::Result<()> {
     match dir.join(RESUMED).symlink_metadata() {
         // This is how `nice` says that it could not run DMTCP.
@@ -740,8 +803,14 @@ pub fn judge(dir: &Path, images: &[PathBuf], status: ExitStatus) -> io::Result<(
         _ => return Ok(()),
     }
     eprintln!("compute: DMTCP could not restore the job from its checkpoint");
+    blame(dir, images).map(drop)
+}
+
+/// Note that the checkpoint with IMAGES did not bring the DMTCP job in DIR
+/// back. Returns whether there is anything left to try.
+fn blame(dir: &Path, images: &[PathBuf]) -> io::Result<bool> {
     let Some(checkpoint) = images.first().and_then(|image| image.parent()) else {
-        return Ok(());
+        return Ok(true);
     };
     let current = dir.join("current");
     let (name, mut others) = if checkpoint == current {
@@ -757,10 +826,7 @@ pub fn judge(dir: &Path, images: &[PathBuf], status: ExitStatus) -> io::Result<(
         (checkpoint.file_name().unwrap_or_default().into(), older)
     };
     others |= !rollback::aside(dir)?.is_empty();
-    if others {
-        reject(dir, &name.to_string_lossy())?;
-    }
-    Ok(())
+    failed(dir, &name.to_string_lossy(), others)
 }
 
 /// The images of a paired job's pair before its current one, if any.
@@ -968,9 +1034,14 @@ pub fn again(dir: &Path) -> bool {
     record.is_ok_and(|record| record.is_file())
 }
 
-/// Forget that an earlier attempt asked for this one.
+/// Forget that an earlier attempt asked for this one, but not the checkpoint
+/// that it failed on.
 pub fn begin_attempt(dir: &Path) -> io::Result<()> {
-    crate::queue::remove_if_exists(&dir.join(AGAIN)).map(drop)
+    crate::queue::remove_if_exists(&dir.join(AGAIN))?;
+    match fs::rename(dir.join(FAILED), dir.join(FAILED_BEFORE)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// When the last of IMAGES got its final name. DMTCP lets the job go on then.
@@ -1508,6 +1579,16 @@ mod tests {
         ExitStatus::from_raw(code << 8)
     }
 
+    /// Have two restores in a row of the job in DIR from IMAGES fail.
+    fn fail_twice(dir: &Path, images: &[PathBuf]) {
+        expect_reports(dir).unwrap();
+        for first in [true, false] {
+            begin_attempt(dir).unwrap();
+            judge(dir, images, exit(1)).unwrap();
+            assert_eq!(worth_another_try(dir), first);
+        }
+    }
+
     #[test]
     fn rotation_preserves_current_even_on_failure() {
         let dir = std::env::temp_dir().join(format!("compute-rotate-{}", std::process::id()));
@@ -1743,9 +1824,22 @@ mod tests {
         await_reports(&dir).unwrap();
         judge(&dir, &images(5), exit(127)).unwrap();
         assert!(!rejected(&dir));
-        fs::write(dir.join(RESUMED), "1").unwrap();
-        judge(&dir, &images(5), exit(1)).unwrap();
-        assert!(rejected(&dir));
+        assert!(!worth_another_try(&dir));
+        // A checkpoint gets a second try, unless the job came back in between.
+        let fail = |n| {
+            begin_attempt(&dir).unwrap();
+            assert!(!worth_another_try(&dir));
+            fs::write(dir.join(RESUMED), "1").unwrap();
+            judge(&dir, &images(n), exit(1)).unwrap();
+            (worth_another_try(&dir), rejected(&dir))
+        };
+        assert_eq!(fail(5), (true, false));
+        begin_attempt(&dir).unwrap();
+        restored(&dir);
+        assert_eq!(fail(5), (true, false));
+        // An attempt that never got as far as DMTCP does not count.
+        begin_attempt(&dir).unwrap();
+        assert_eq!(fail(5), (false, true));
         let name = take_rejected(&dir).unwrap();
         assert_eq!(name.as_deref(), Some("generation-5"));
         // The drain does not see it again, but the next attempt does.
@@ -1754,9 +1848,9 @@ mod tests {
         assert_eq!(restore_point(&dir, name.as_deref()).unwrap(), images(4));
         tidy(&dir, &images(4)[0]).unwrap();
         // Nothing older remains to try after the last one.
-        await_reports(&dir).unwrap();
-        judge(&dir, &images(4), exit(1)).unwrap();
-        assert!(!rejected(&dir));
+        forget_rejected(&dir).unwrap();
+        assert_eq!(fail(4), (true, false));
+        assert_eq!(fail(4), (false, false));
         assert!(restore_point(&dir, Some("generation-4")).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1810,13 +1904,12 @@ mod tests {
             gzipped(&image, text);
             Snapshots::save(&dir, &dir.join("work"), std::slice::from_ref(&image)).unwrap();
         }
-        expect_reports(&dir).unwrap();
         let snapshots = Snapshots::open(&dir, dir.join("work")).unwrap();
         for text in ["second", "first"] {
             let name = take_rejected(&dir).unwrap();
             let images = snapshots.restore(name.as_deref()).unwrap();
             assert_eq!(fs::read_to_string(dir.join("work/out")).unwrap(), text);
-            judge(&dir, &images, exit(1)).unwrap();
+            fail_twice(&dir, &images);
         }
         // The pair before was the last one to try.
         assert!(!rejected(&dir));
@@ -1944,8 +2037,7 @@ mod tests {
         assert_eq!(numbers(&dir), (vec![4, 5], vec![]));
         assert!(go_back(&dir, 4).unwrap());
         // So does a restore that cannot use the chosen one, for either reason.
-        expect_reports(&dir).unwrap();
-        judge(&dir, &[image(4)], exit(1)).unwrap();
+        fail_twice(&dir, &[image(4)]);
         let name = take_rejected(&dir).unwrap();
         assert_eq!(name.as_deref(), Some("generation-4"));
         assert_eq!(restore_point(&dir, name.as_deref()).unwrap(), [image(5)],);
@@ -2073,8 +2165,7 @@ mod tests {
         assert_eq!(numbers(&dir), (vec![2], vec![3]));
         assert_eq!(restored(None), "2");
         // A chosen pair that cannot be restored makes way for the newer one.
-        expect_reports(&dir).unwrap();
-        judge(&dir, &[dir.join("current/ckpt_python3_1.dmtcp")], exit(1)).unwrap();
+        fail_twice(&dir, &[dir.join("current/ckpt_python3_1.dmtcp")]);
         let name = take_rejected(&dir).unwrap();
         assert!(name.is_some());
         assert_eq!(restored(name.as_deref()), "3");

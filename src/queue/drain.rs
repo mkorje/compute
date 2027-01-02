@@ -675,6 +675,9 @@ fn back(dir: &Path) -> bool {
         && !crate::snapshot::restoring(&dir.join("compute/jobs/task"))
 }
 
+/// Seconds between the two tries to restore a checkpoint.
+const RESTORE_RETRY: u64 = 30;
+
 fn watch(
     root: &Path,
     dir: &Path,
@@ -735,13 +738,43 @@ fn watch(
                 supervise::kill_all(child)?;
                 return Ok(Outcome::Paused);
             }
-            // The supervisor found that the job never ran again. Each
-            // attempt drops the checkpoint before it, so they come to an end.
+            // The supervisor found that the job never ran again. What failed
+            // the restore can pass, such as a lack of memory or a driver that
+            // is not ready yet after a boot, so first try the same once more.
+            let task = dir.join("compute/jobs/task");
+            let killed = checkpointed
+                && status.signal() == Some(supervise::SIGKILL)
+                && crate::snapshot::restoring(&task);
+            if killed {
+                with_room(dir, || Ok(crate::snapshot::restore_killed(dir)?))?;
+            }
+            if checkpointed
+                && !status.success()
+                && (killed || crate::snapshot::worth_another_try(&task))
+            {
+                // A failed restore can leave its coordinator behind.
+                supervise::kill_all(child)?;
+                let what = if killed {
+                    "something killed the restore of the job, as the kernel does if it runs out \
+                     of memory, trying again"
+                } else {
+                    "the job's last checkpoint could not be restored, trying it again"
+                };
+                note(dir, &format!("{what} in {RESTORE_RETRY} seconds"));
+                with_room(dir, || {
+                    let why = b"its checkpoint could not be restored, trying it once more";
+                    publish(dir, "start_error", why)?;
+                    let after = now() + RESTORE_RETRY;
+                    Ok(publish(dir, "not_before", after.to_string().as_bytes())?)
+                })?;
+                return Ok(Outcome::Paused);
+            }
+            // Each attempt drops the checkpoint before it, so they come to an
+            // end.
             if checkpointed
                 && !status.success()
                 && crate::snapshot::rejected(&dir.join("compute/jobs/task"))
             {
-                // A failed restore can leave its coordinator behind.
                 supervise::kill_all(child)?;
                 note(
                     dir,

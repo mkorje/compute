@@ -454,6 +454,7 @@ fn restore(dir: &Path, root: &Path) -> Result<Option<(File, Attempt)>, Box<dyn E
         return Err("job already completed".into());
     }
     agree(dir.join("criu").exists())?;
+    snapshot::blame_killed(root, dir)?;
     snapshot::begin_attempt(dir)?;
     if let Err(err) = rollback::settle(dir) {
         eprintln!("compute: cannot complete the records of the checkpoints: {err}");
@@ -641,7 +642,7 @@ fn queue_task(
         // A stop also ends a restore.
         && !shutdown::stopping()
     {
-        snapshot::judge(&dir, &images, status)?;
+        snapshot::judge(&dir, &images, status).inspect_err(|err| snapshot::postpone(err))?;
     }
     Ok(ExitCode::from(
         status

@@ -170,19 +170,25 @@ such as a writable `numpy.memmap`. Before a restore it checks the newest:
 gzip's checksum covers DMTCP's compressed images, and CRIU's images carry
 BLAKE2 checksums recorded when they were written. If they are damaged, the
 job resumes from the checkpoint before, with its files, and the job's log
-says so. The same happens if DMTCP or CRIU cannot restore the newest, for
-example because a file that the job had open in `/tmp` is gone. A job that
-runs again after a restore and then fails has failed by itself, so it does
-not go back to an older checkpoint.
+says so.
+
+DMTCP or CRIU can also fail to restore the newest. The cause may pass, such
+as a lack of memory or an NVIDIA driver that is not ready yet after a boot,
+so the worker tries the same checkpoint again after 30 seconds. Another
+waiting job can start in its place meanwhile. Only if that fails too, for
+example because a file that the job had open in `/tmp` is gone, does the job
+resume from the one before, which gets two tries as well. The job fails once
+none is left. A job that runs again after a restore and then fails has failed
+by itself, so it does not go back to an older checkpoint.
 
 A restore can also hang, for example on a DMTCP image that was cut short
-before it was compressed. If DMTCP or CRIU makes no progress for five
-minutes of running time, compute ends the restore and falls back in the
-same way, or fails the job if no older checkpoint is left. Progress means
-reading an image or, with DMTCP, bringing back another process. A slow
-restore, or one on a throttled worker, still reads, so it has as long as
-it needs. compute cannot tell this for a DMTCP job submitted before it
-counted restored processes, so cancel such a job if its restore hangs.
+before it was compressed. If DMTCP or CRIU makes no progress for five minutes
+of running time, compute ends the restore, which counts as a failed try.
+Progress means reading an image or, with DMTCP, bringing back another
+process. A slow restore, or one on a throttled worker, still reads, so it has
+as long as it needs. compute cannot tell this for a DMTCP job submitted
+before it counted restored processes, so cancel such a job if its restore
+hangs.
 
 Each checkpoint also records the kernel, NVIDIA driver, CPU features and
 compute build that wrote it. A restore notes in the job's log whatever
