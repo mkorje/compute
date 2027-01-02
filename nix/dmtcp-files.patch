@@ -1,10 +1,14 @@
-Give the files that a forked process opens an identity of their own.
+Give a forked process and the files that it opens an identity of their own.
 
 DMTCP names each open file after the process that opened it and a count. It takes
 the process's own identity from ProcessInfo, which is blank from a fork until the
 process runs another program or the first checkpoint. So two processes forked by
 the same one gave the same name to different files, and after a restore one could
 get the file of the other, or die because it was sent one file more than once.
+
+The name of the process itself was also blank if something asked for it in that
+time, as compute's own plugin does at each checkpoint. DMTCP remembered it, and a
+restart gives each process a socket of that name, so the second one failed.
 
 diff --git a/src/dmtcpplugin.cpp b/src/dmtcpplugin.cpp
 index e83d26c..1cc80a5 100644
@@ -20,3 +24,17 @@ index e83d26c..1cc80a5 100644
  }
  
  EXTERNC DmtcpUniqueProcessId
+diff --git a/src/processinfo.h b/src/processinfo.h
+index a8f5705..0c63543 100644
+--- a/src/processinfo.h
++++ b/src/processinfo.h
+@@ -86,7 +86,8 @@ class ProcessInfo : public DmtcpCkptHeader
+ 
+     const string &upidStr() {
+       if (_upidStr.empty()) {
+-        _upidStr = UniquePid(upid).toString();
++        // After a fork, upid is not set until the next checkpoint or exec.
++        _upidStr = UniquePid::ThisProcess(true).toString();
+       }
+       return _upidStr;
+     }

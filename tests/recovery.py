@@ -720,6 +720,49 @@ def test_join(executable, root):
     assert numbers == list(map(str, range(30))), (numbers, log())
 
 
+WORKERS = """
+import os, socket, time
+def serve(end):
+    while message := end.recv(99):
+        end.send(message)
+workers = []
+for _ in range(2):
+    ours, theirs = socket.socketpair()
+    if os.fork() == 0:
+        ours.close()
+        for earlier in workers:
+            earlier.close()
+        serve(theirs)
+        os._exit(0)
+    theirs.close()
+    workers.append(ours)
+for i in range(30):
+    for worker in workers:
+        worker.send(b"%d\\n" % i)
+    with open("numbers", "ab") as output:
+        for worker in workers:
+            output.write(worker.recv(99))
+    time.sleep(0.2)
+"""
+
+
+def test_forked_workers(executable, root):
+    """A job restores with processes that it forked and that each have a socket."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", WORKERS], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name)
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    numbers = (job / "work/numbers").read_text().split()
+    assert numbers == [str(i // 2) for i in range(60)], (numbers, log())
+
+
 NAMELESS = """
 import os, time
 file = os.open("nameless", os.O_RDWR | os.O_CREAT)
@@ -1045,6 +1088,7 @@ TESTS = [
     test_busy_shell,
     test_replaced_program,
     test_forked_files,
+    test_forked_workers,
     test_join,
     test_deleted_file,
     test_never_named,
