@@ -18,11 +18,27 @@ one forks or runs another program at the wrong moment:
 - A process that ran one program after another in that time got the request
   again for each, took the third one for a mistake and ended.
 
+After a failed fork, a process also closed the same descriptor twice, and its
+program got EBADF from fork() in place of the reason.
+
 diff --git a/src/coordinatorapi.cpp b/src/coordinatorapi.cpp
-index ffdcf88..46c4a7e 100644
+index ffdcf88..cb4340e 100644
 --- a/src/coordinatorapi.cpp
 +++ b/src/coordinatorapi.cpp
-@@ -448,8 +448,9 @@ bool waitForBarrier(const string& barrier,
+@@ -266,7 +266,11 @@ void atForkPrepare()
+ 
+ void atForkParent()
+ {
+-  _real_close(childCoordinatorSocket);
++  // If the fork failed, this runs twice.
++  if (childCoordinatorSocket != -1) {
++    _real_close(childCoordinatorSocket);
++    childCoordinatorSocket = -1;
++  }
+ }
+ 
+ void atForkChild()
+@@ -448,8 +452,9 @@ bool waitForBarrier(const string& barrier,
    }
  
    // Coordinator sends a duplicate DMTCP_DO_CHECKPOINT msg if we reconnected

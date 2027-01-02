@@ -668,6 +668,32 @@ def test_replaced_program(executable, root):
     assert len(places) == 5 and len(set(places)) == 5, places
 
 
+FAILED_FORK = """
+import errno, os, resource
+limits = resource.getrlimit(resource.RLIMIT_NPROC)
+resource.setrlimit(resource.RLIMIT_NPROC, (0, limits[1]))
+try:
+    if os.fork() == 0:
+        os._exit(0)
+    print("the fork went through")
+except OSError as error:
+    print(errno.errorcode[error.errno])
+"""
+
+
+def test_failed_fork(executable, root):
+    """A job learns why it could not start a process."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", FAILED_FORK], text=True
+    ).strip()
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    log = (root / job_id / "log").read_text()
+    assert (root / job_id / "result").read_text() == "completed", log
+    assert "EAGAIN" in log.split(), log
+
+
 def test_forked_files(executable, root):
     """A process restores with the files that it opened itself, not with its siblings'."""
     os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
@@ -1044,6 +1070,7 @@ TESTS = [
     test_slow_dump,
     test_busy_shell,
     test_replaced_program,
+    test_failed_fork,
     test_forked_files,
     test_join,
     test_deleted_file,
