@@ -586,18 +586,36 @@ fn besides_gpu(s: &Sample, l: &Limits, mode: &str) -> Response {
     Response::default()
 }
 
+// What slows jobs on the CPU. GPU jobs also make way for a program that only
+// holds VRAM, such as a model server, or for a limit on the GPU's power, but
+// neither needs the CPU. So count the GPU only while it is IN_USE.
+fn slows(s: &Sample, l: &Limits, mode: &str, in_use: bool) -> Response {
+    let gpu = if in_use {
+        Response(Level::Park, "external-gpu")
+    } else {
+        Response::default()
+    };
+    decide(s, l, mode, gpu)
+}
+
 // The percentage of their CPU time that jobs get. Those that run on while
-// memory is short keep to what the OTHER reasons allow.
-fn share(mode: &str, response: Response, other: Response) -> u64 {
+// memory is short or the GPU is wanted keep to what else SLOWS them.
+fn share(mode: &str, response: Response, slows: Response) -> u64 {
     let Response(level, reason) = response;
-    pct(mode, if memory_only(reason) { other.0 } else { level })
+    let all = level == Level::Hold && !memory_only(reason);
+    pct(mode, if all { level } else { slows.0 })
+}
+
+/// The percentage that jobs get in MODE while nothing slows them.
+pub fn full_share(mode: &str) -> u64 {
+    pct(mode, Level::Run)
 }
 
 fn pct(mode: &str, level: Level) -> u64 {
     match (mode, level) {
         ("quiet", Level::Throttle | Level::Park) => 10,
         ("quiet", _) => 25,
-        // This mode takes all spare CPU, also while GPU jobs have to make way.
+        // This mode takes all spare CPU, also while others use the GPU.
         ("unlimited", _) => 100,
         (_, Level::Park) => 25,
         (_, Level::Throttle) => 50,
@@ -624,6 +642,8 @@ pub fn monitor() -> io::Result<()> {
     };
     let dir = Path::new(DIRECTORY);
     let mut policy = Policy::default();
+    // The same for what slows jobs on the CPU.
+    let mut cpus = Policy::default();
     let mut activity = Activity::default();
     let mut gpu = gpu::Monitor::default();
     let mut energy = crate::energy::Counters::default();
@@ -636,7 +656,7 @@ pub fn monitor() -> io::Result<()> {
     loop {
         let mode = profile();
         if mode != previous {
-            policy = Policy::default();
+            (policy, cpus) = Default::default();
             previous = mode.clone();
         }
         let power = battery.poll();
@@ -652,6 +672,8 @@ pub fn monitor() -> io::Result<()> {
         let decision = decide(&s, &limits, &mode, reading.response);
         let now = Instant::now();
         let other = policy.update(now, decision, cooldown);
+        let slows = slows(&s, &limits, &mode, reading.in_use());
+        let slows = cpus.update(now, slows, cooldown);
         let short = policy.memory(now, memory(&s, &limits), cooldown);
         let response = combine(short, other);
         let wanted = policy.gpu_wanted(now, wants(&s, &mode, reading.wanted), cooldown);
@@ -662,7 +684,7 @@ pub fn monitor() -> io::Result<()> {
             Level::Throttle => "throttle",
             Level::Run => "run",
         };
-        let quota = share(&mode, response, other);
+        let quota = share(&mode, response, slows);
         let reason = if reason.is_empty() { "clear" } else { reason };
         let summary = format!(
             "action={action} mode={mode} reason={reason} cpu_pct={quota} other_cpu_pct={:.1} other_cpus={:.2} cpu_psi={} io_psi={} memory_psi={} cpu_c={} cpu_w={} available_mib={} shortfall_mib={:.0}",
@@ -900,6 +922,38 @@ mod tests {
         assert_eq!(poll(31, None, Run), (memory, 100));
         assert_eq!(poll(39, None, Run), (memory, 100));
         assert_eq!(poll(40, None, Run), (Response::default(), 100));
+    }
+    #[test]
+    fn jobs_keep_the_cpu_unless_someone_uses_the_machine() {
+        let l = Limits {
+            psi: [None; 3],
+            busy: 50.,
+            temperature: None,
+            reserve: None,
+        };
+        let pct = |s: &Sample, mode, gpu, in_use| {
+            let slows = slows(s, &l, mode, in_use);
+            let response = decide(s, &l, mode, gpu);
+            assert!(response.0 >= slows.0);
+            share(mode, response, slows)
+        };
+        let mut s = Sample::default();
+        // A model server that stays loaded only takes VRAM.
+        let short = Response(Park, "vram-reserve");
+        assert_eq!(pct(&s, "background", short, false), 100);
+        assert_eq!(pct(&s, "quiet", short, false), 25);
+        // The same can be true of a game that nobody named.
+        assert_eq!(pct(&s, "background", short, true), 25);
+        assert_eq!(pct(&s, "quiet", short, true), 10);
+        assert_eq!(pct(&s, "unlimited", short, true), 100);
+        // The pause of GPU jobs hides no other load.
+        s.load = 60.;
+        assert_eq!(pct(&s, "background", short, false), 50);
+        s.game = true;
+        assert_eq!(pct(&s, "background", short, false), 25);
+        // One that holds every job is no reason to slow them.
+        let hot = Response(Hold, "gpu-temperature");
+        assert_eq!(pct(&s, "background", hot, true), 100);
     }
     #[test]
     fn a_hold_does_not_hide_that_the_gpu_is_wanted() {

@@ -322,6 +322,13 @@ pub(super) struct Reading {
     demand: Option<Demand>,
 }
 
+impl Reading {
+    /// Whether other programs keep the device busy, and do not only hold VRAM.
+    pub fn in_use(&self) -> bool {
+        self.demand == Some(Demand::Sustained)
+    }
+}
+
 impl Monitor {
     pub fn poll(&mut self, mode: &str) -> Reading {
         if std::env::var_os("COMPUTE_GPU_MONITOR").is_none() {
@@ -733,9 +740,10 @@ mod tests {
         assert_eq!(r.response, Response::default());
         assert!(r.summary.contains("gpu_c=51.8"));
         assert!(r.summary.ends_with("external_demand=spike"));
+        assert!(!r.in_use());
         let r = sample(limits());
         assert_eq!(r.response, Response(Level::Park, "external-video"));
-        assert!(r.summary.ends_with("external_demand=sustained"));
+        assert!(r.summary.ends_with("external_demand=sustained") && r.in_use());
     }
     #[test]
     fn brief_external_spikes_do_not_park() {

@@ -813,7 +813,6 @@ in
             "compute-pressure.service"
             "systemd-modules-load.service"
           ];
-          environment.COMPUTE_BUSY = toString policy.busy;
           serviceConfig = {
             Group = "compute-energy";
             RuntimeDirectory = "compute-power-limit";
