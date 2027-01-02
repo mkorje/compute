@@ -693,6 +693,33 @@ def test_forked_files(executable, root):
         assert message not in log(), log()
 
 
+THREAD = """
+import threading, time
+def work():
+    for i in range(30):
+        with open("numbers", "a") as output:
+            print(i, file=output)
+        time.sleep(0.2)
+threading.Thread(target=work).start()
+"""
+
+
+def test_join(executable, root):
+    """A job that waits for one of its threads ends after a restore."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", THREAD], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    interrupt(executable, job, root / "first")
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    numbers = (job / "work/numbers").read_text().splitlines()
+    assert numbers == list(map(str, range(30))), (numbers, log())
+
+
 NAMELESS = """
 import os, time
 file = os.open("nameless", os.O_RDWR | os.O_CREAT)
@@ -1018,6 +1045,7 @@ TESTS = [
     test_busy_shell,
     test_replaced_program,
     test_forked_files,
+    test_join,
     test_deleted_file,
     test_never_named,
     test_lost_deleted_file,
