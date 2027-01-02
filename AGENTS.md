@@ -618,7 +618,8 @@ there and out of the repository, which should suit any fleet.
   until its drain has seen for a while that no other comes. A hold for memory
   alone reports a shortfall, and the drains mark only enough running jobs to
   free it. The action and reason tell only what holds the most, so a field of
-  its own says that someone wants the GPU.
+  its own says that someone wants the GPU. What slows CPU jobs is a decision of
+  its own too: others' use of the GPU, but not the VRAM that they hold.
 - src/energy.rs gives each job its share of what the processors and the GPU
   draw. Only the monitor's group may read the processors' counters, which can
   reveal what other programs compute. Never give a job that group, nor publish

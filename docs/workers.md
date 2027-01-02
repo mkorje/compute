@@ -308,7 +308,7 @@ and the temperature, battery and memory safeguards.
 
 | Mode | When the machine is quiet | Under other load |
 |---|---|---|
-| background | All spare CPU | Throttle to 50%, or 25% while yielding the GPU |
+| background | All spare CPU | Throttle to 50%, or 25% while others [use the GPU](#yielding-the-gpu) |
 | quiet | 25% of assigned CPUs | Throttle to 10% |
 | idle-only | Background policy while the local seat is idle | Pause while the seat is active or unreadable |
 | disabled | Pause queued work | Stay paused |
@@ -441,12 +441,12 @@ services.compute.worker.automatic.maxCpuWatts = 45;
 The hardware enforces it for each CPU package, and also over short bursts if
 the firmware limits those at all. It cannot tell jobs from other programs, so
 it holds only while jobs use the CPU and nothing else needs it. When the
-monitor throttles jobs or parks them, such as for a program that uses the GPU,
-other work gets the machine's own limits back within seconds, and keeps them
-until shortly after the monitor's `cooldown`. Jobs then draw what their CPU
-time allows. Lighter use, below `busy`, does run under the limit. The two
-combine: in quiet mode jobs get a quarter of their CPU time and the limit.
-Unlimited mode ignores other work, so there the limit holds whenever jobs run.
+monitor slows jobs on the CPU, also for a program that uses the GPU, other
+work gets the machine's own limits back within seconds, and keeps them until
+shortly after the monitor's `cooldown`. Jobs then draw what their CPU time
+allows. Lighter use, below `busy`, does run under the limit. The two combine:
+in quiet mode jobs get a quarter of their CPU time and the limit. Unlimited
+mode ignores other work, so there the limit holds whenever jobs run.
 
 The root service `compute-power-limit` sets the limit through
 `/sys/class/powercap` and restores the machine's own once jobs stop or it
@@ -492,8 +492,13 @@ for the next sample when other programs suddenly take VRAM. A job that grows
 by itself waits for that sample, and one that [takes nearly all
 VRAM](resources.md#gpus) may stay parked for good. `gpu.maxWatts` parks GPU
 work too, while `gpu.maxTempC` checkpoints and pauses everything. These and
-the VRAM reserve stay active in unlimited mode. A CPU job can keep running
-while the GPU job is parked, and in unlimited mode at full speed.
+the VRAM reserve stay active in unlimited mode.
+
+CPU jobs run on while GPU work is parked. They slow down, and no further ones
+start, only while someone seems to be at the machine: while a program in
+`gpuProcesses` runs, or while others use the GPU for longer than a spike. A
+model server that stays loaded only holds VRAM, so they keep their speed
+beside it, as they do under `gpu.maxWatts` and always in unlimited mode.
 
 A game that starts can slow down the CPU and need VRAM at once. `compute mode`
 then shows the reason to pause every job, and `gpu_wanted=yes` if GPU jobs

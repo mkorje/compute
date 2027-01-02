@@ -227,26 +227,21 @@ fn taken(wanted: u64, now: u64) -> bool {
 }
 
 /// Whether the monitor's STATE leaves the CPU to compute's jobs. Beside other
-/// work, a limit would slow that work too. A pause for memory hides any load
-/// below it, so go by the monitor's own BUSY percentage there. Jobs may leave
-/// the GPU for a program that uses it, so make way for that too, unless the
-/// mode ignores other work.
-fn undisturbed(state: &str, busy: f64) -> bool {
+/// work, a limit would slow that work too. While memory is short or GPU jobs
+/// are parked, the reason hides any load, but not what the other jobs get.
+fn undisturbed(state: &str) -> bool {
     let field = |name: &str| {
         state
             .split_whitespace()
             .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
     };
-    let unlimited = field("mode") == Some("unlimited");
-    let idle = field("other_cpu_pct")
-        .and_then(|pct| pct.parse::<f64>().ok())
-        .is_some_and(|pct| pct < busy);
-    match (field("action"), field("reason")) {
-        (Some("run"), _) => true,
-        (Some("hold"), Some(reason)) if pressure::memory_only(reason) => unlimited || idle,
-        (Some("park"), _) => unlimited,
+    let run_on = match (field("action"), field("reason")) {
+        (Some("run" | "park"), _) => true,
+        (Some("hold"), Some(reason)) => pressure::memory_only(reason),
         _ => false,
-    }
+    };
+    let share = field("cpu_pct").and_then(|pct| pct.parse().ok());
+    run_on && share == field("mode").map(pressure::full_share)
 }
 
 /// The monitor's last report, or nothing if it is out of date. The queue's
@@ -322,10 +317,6 @@ pub fn command(choice: &str) -> Result<()> {
     let limit = watts.checked_mul(1_000_000).ok_or("too many watts")?;
     let zones =
         std::env::var_os("COMPUTE_POWERCAP").map_or_else(|| PathBuf::from(ZONES), PathBuf::from);
-    let busy = std::env::var("COMPUTE_BUSY")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(50.);
     let started = Instant::now();
     let mut files = loop {
         let files = limits(&zones);
@@ -351,7 +342,7 @@ pub fn command(choice: &str) -> Result<()> {
     loop {
         let now = Instant::now();
         let run = jobs.run(now, pressure::usage(Path::new(crate::resources::SLICE)));
-        let undisturbed = undisturbed(&state(Path::new(pressure::DIRECTORY)), busy);
+        let undisturbed = undisturbed(&state(Path::new(pressure::DIRECTORY)));
         let wanted = calm(&mut disturbed, undisturbed, now) && run;
         if wanted {
             if !limited {
@@ -616,37 +607,65 @@ mod tests {
 
     #[test]
     fn a_limit_makes_way_for_other_work() {
-        let undisturbed = |state| undisturbed(state, 50.);
-        assert!(undisturbed(
-            "action=run mode=background reason=clear cpu_pct=100"
-        ));
-        assert!(!undisturbed(
-            "action=throttle mode=background reason=foreground-load"
-        ));
-        assert!(!undisturbed(
-            "action=park mode=background reason=foreground-application"
-        ));
-        assert!(!undisturbed(
-            "action=hold mode=background reason=outside-hours"
-        ));
-        // Jobs that are not chosen go on while memory is short.
-        assert!(undisturbed(
-            "action=hold mode=background reason=memory-reserve other_cpu_pct=20.0"
-        ));
-        assert!(!undisturbed(
-            "action=hold mode=background reason=memory-reserve other_cpu_pct=70.0"
-        ));
-        assert!(undisturbed(
-            "action=hold mode=unlimited reason=memory-reserve other_cpu_pct=70.0"
-        ));
-        // Unlimited mode parks jobs only for the GPU's own limits.
-        assert!(undisturbed(
-            "action=park mode=unlimited reason=gpu-power other_cpu_pct=70.0"
-        ));
-        assert!(!undisturbed(
-            "action=park mode=background reason=vram-reserve other_cpu_pct=20.0"
-        ));
-        assert!(!undisturbed(""));
+        for (state, limits) in [
+            ("action=run mode=background reason=clear cpu_pct=100", true),
+            ("action=run mode=quiet reason=clear cpu_pct=25", true),
+            (
+                "action=throttle mode=background reason=foreground-load cpu_pct=50",
+                false,
+            ),
+            (
+                "action=throttle mode=quiet reason=foreground-load cpu_pct=10",
+                false,
+            ),
+            (
+                "action=hold mode=background reason=outside-hours cpu_pct=100",
+                false,
+            ),
+            // Jobs that are not chosen go on while memory is short.
+            (
+                "action=hold mode=background reason=memory-reserve cpu_pct=100",
+                true,
+            ),
+            (
+                "action=hold mode=background reason=memory-reserve cpu_pct=50",
+                false,
+            ),
+            (
+                "action=hold mode=unlimited reason=memory-reserve cpu_pct=100",
+                true,
+            ),
+            // So do those beside a program that only holds VRAM.
+            (
+                "action=park mode=background reason=vram-reserve cpu_pct=100",
+                true,
+            ),
+            (
+                "action=park mode=quiet reason=vram-reserve cpu_pct=25",
+                true,
+            ),
+            // Someone may use the machine too, or have done so just now.
+            (
+                "action=park mode=background reason=vram-reserve cpu_pct=50",
+                false,
+            ),
+            (
+                "action=park mode=background reason=external-gpu cpu_pct=25",
+                false,
+            ),
+            (
+                "action=park mode=quiet reason=external-gpu cpu_pct=10",
+                false,
+            ),
+            (
+                "action=park mode=unlimited reason=gpu-power cpu_pct=100",
+                true,
+            ),
+            ("action=run mode=background reason=clear", false),
+            ("", false),
+        ] {
+            assert_eq!(undisturbed(state), limits, "{state}");
+        }
     }
 
     #[test]
