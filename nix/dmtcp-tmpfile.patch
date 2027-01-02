@@ -10,6 +10,7 @@ That name now comes from the file's inode and the ID of the computation. By the
 old name, a restart could not tell two deleted files apart that had the same one.
 The kernel also makes names for nameless files, and can use those of files from
 before a restart again. The ID keeps apart computations that restart at once.
+A file whose name was deleted while it has another one gets such a name too.
 
 DMTCP did not save a deleted file that was opened only to write. It now does if
 the program could read it.
@@ -18,26 +19,29 @@ DMTCP also dropped the mode of such an open(), so the file had none of its
 permissions, and left out files from tmpfile().
 
 diff --git a/src/plugin/ipc/file/fileconnection.cpp b/src/plugin/ipc/file/fileconnection.cpp
-index 477977a..e28594f 100644
+index 477977a..ad82c60 100644
 --- a/src/plugin/ipc/file/fileconnection.cpp
 +++ b/src/plugin/ipc/file/fileconnection.cpp
-@@ -136,8 +136,14 @@ FileConnection::drain()
+@@ -136,8 +136,17 @@ FileConnection::drain()
      return;
    }
  
 -  if (statbuf.st_nlink == 0) {
-+  if (isNameless() || statbuf.st_nlink == 0) {
++  // The file may still have another name.
++  string path = jalib::Filesystem::GetDeviceName(_fds[0]);
++  bool lostName = Util::strEndsWith(path.c_str(), DELETED_FILE_SUFFIX) &&
++                  !jalib::Filesystem::FileExists(path);
++  if (isNameless() || statbuf.st_nlink == 0 || lostName) {
      _type = FILE_DELETED;
 +    // From here on, a nameless file is one that had a name and was deleted.
-+    _path = FileConnList::nameForRestart(
-+        jalib::Filesystem::GetDeviceName(_fds[0]), _st_ino);
++    _path = FileConnList::nameForRestart(path, _st_ino);
 +    if (isNameless()) {
 +      _fcntlFlags &= ~O_TMPFILE;
 +    }
    } else {
      // Update _path to reflect the current state. The file path might be a new
      // one after restart and if the current process wasn't the leader, it never
-@@ -166,7 +172,13 @@ FileConnection::drain()
+@@ -166,7 +175,13 @@ FileConnection::drain()
    }
  
    if (_type == FILE_DELETED && (_fcntlFlags & O_WRONLY)) {
@@ -52,7 +56,7 @@ index 477977a..e28594f 100644
    }
  
    if (dmtcp_must_ckpt_file && dmtcp_must_ckpt_file(_path.c_str())) {
-@@ -224,7 +236,8 @@ FileConnection::preCkpt()
+@@ -224,7 +239,8 @@ FileConnection::preCkpt()
        if (_fcntlFlags & O_WRONLY) {
          // If the file is opened() in write-only mode. Open it in readonly mode
          // to create the ckpt copy.
@@ -62,7 +66,7 @@ index 477977a..e28594f 100644
          JASSERT(tmpfd != -1);
          writeFileFromFd(tmpfd, destFd);
          _real_close(tmpfd);
-@@ -409,6 +422,8 @@ FileConnection::resume(bool isRestart)
+@@ -409,6 +425,8 @@ FileConnection::resume(bool isRestart)
       * we unlink the file.
       */
      if (jalib::Filesystem::FileExists(_path)) {
@@ -71,7 +75,7 @@ index 477977a..e28594f 100644
        JWARNING(unlink(_path.c_str()) != -1) (_path)
        .Text("The file was unlinked at the time of checkpoint. "
              "Unlinking it after restart failed");
-@@ -495,11 +510,18 @@ FileConnection::postRestart()
+@@ -495,11 +513,18 @@ FileConnection::postRestart()
       * - The file existed before restart. After the next barrier, abort if the
       *   contents differ from our checkpointed copy.
       */
