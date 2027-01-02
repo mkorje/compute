@@ -763,6 +763,63 @@ def test_forked_workers(executable, root):
     assert numbers == [str(i // 2) for i in range(60)], (numbers, log())
 
 
+BUSY = """
+import ctypes, os, subprocess, threading, time
+def work(name):
+    for i in range(30):
+        for spare in range(10):
+            open(name, "a").close()
+        with open(name, "a") as output:
+            print(i, file=output, flush=True)
+            last = subprocess.run(["tail", "-n1", name], capture_output=True, text=True).stdout
+            time.sleep(0.1)
+            print(last, end="", file=output)
+def check(name):
+    try:
+        work(name)
+    except BaseException as error:
+        print(name, repr(error), flush=True)
+        os._exit(1)
+# Some libraries start a thread of their own after each fork.
+libc = ctypes.CDLL(None)
+@ctypes.CFUNCTYPE(None)
+def forked():
+    thread = ctypes.c_ulong()
+    libc.pthread_create(ctypes.byref(thread), None, libc.getpid, None)
+    libc.pthread_detach(thread)
+if os.fork() == 0:
+    libc.__register_atfork(None, forked, None, None)
+    for _ in range(20):
+        if os.fork() == 0:
+            os._exit(0)
+        os.wait()
+    os._exit(0)
+if os.wait()[1]:
+    raise SystemExit("a program that starts threads after a fork ended")
+threads = [threading.Thread(target=check, args=[name]) for name in "abcdefgh"]
+for thread in threads:
+    thread.start()
+"""
+
+
+def test_busy_threads(executable, root):
+    """Threads that open files and start programs at once keep what they have open."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", BUSY], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name, "a")
+    subprocess.run([executable, "queue-drain"], check=True, timeout=90)
+    assert (job / "result").read_text() == "completed", log()
+    for name in "abcdefgh":
+        lines = (job / "work" / name).read_text().split()
+        assert lines == [str(i // 2) for i in range(60)], (name, lines, log())
+
+
 NAMELESS = """
 import os, time
 file = os.open("nameless", os.O_RDWR | os.O_CREAT)
@@ -1090,6 +1147,7 @@ TESTS = [
     test_forked_files,
     test_forked_workers,
     test_join,
+    test_busy_threads,
     test_deleted_file,
     test_never_named,
     test_lost_deleted_file,
