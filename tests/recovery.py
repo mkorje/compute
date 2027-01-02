@@ -693,6 +693,161 @@ def test_forked_files(executable, root):
         assert message not in log(), log()
 
 
+THREAD = """
+import threading, time
+def work():
+    for i in range(30):
+        with open("numbers", "a") as output:
+            print(i, file=output)
+        time.sleep(0.2)
+threading.Thread(target=work).start()
+"""
+
+
+def test_join(executable, root):
+    """A job that waits for one of its threads ends after a restore."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", THREAD], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    interrupt(executable, job, root / "first")
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    numbers = (job / "work/numbers").read_text().splitlines()
+    assert numbers == list(map(str, range(30))), (numbers, log())
+
+
+WORKERS = """
+import os, socket, time
+def serve(end):
+    while message := end.recv(99):
+        end.send(message)
+workers = []
+for _ in range(2):
+    ours, theirs = socket.socketpair()
+    if os.fork() == 0:
+        ours.close()
+        for earlier in workers:
+            earlier.close()
+        serve(theirs)
+        os._exit(0)
+    theirs.close()
+    workers.append(ours)
+for i in range(30):
+    for worker in workers:
+        worker.send(b"%d\\n" % i)
+    with open("numbers", "ab") as output:
+        for worker in workers:
+            output.write(worker.recv(99))
+    time.sleep(0.2)
+"""
+
+
+def test_forked_workers(executable, root):
+    """A job restores with processes that it forked and that each have a socket."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", WORKERS], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name)
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    numbers = (job / "work/numbers").read_text().split()
+    assert numbers == [str(i // 2) for i in range(60)], (numbers, log())
+
+
+BUSY = """
+import ctypes, os, subprocess, threading, time
+def work(name):
+    for i in range(30):
+        for spare in range(10):
+            open(name, "a").close()
+        with open(name, "a") as output:
+            print(i, file=output, flush=True)
+            last = subprocess.run(["tail", "-n1", name], capture_output=True, text=True).stdout
+            time.sleep(0.1)
+            print(last, end="", file=output)
+def check(name):
+    try:
+        work(name)
+    except BaseException as error:
+        print(name, repr(error), flush=True)
+        os._exit(1)
+# Some libraries start a thread of their own after each fork.
+libc = ctypes.CDLL(None)
+@ctypes.CFUNCTYPE(None)
+def forked():
+    thread = ctypes.c_ulong()
+    libc.pthread_create(ctypes.byref(thread), None, libc.getpid, None)
+    libc.pthread_detach(thread)
+if os.fork() == 0:
+    libc.__register_atfork(None, forked, None, None)
+    for _ in range(20):
+        if os.fork() == 0:
+            os._exit(0)
+        os.wait()
+    os._exit(0)
+if os.wait()[1]:
+    raise SystemExit("a program that starts threads after a fork ended")
+threads = [threading.Thread(target=check, args=[name]) for name in "abcdefgh"]
+for thread in threads:
+    thread.start()
+"""
+
+
+def test_busy_threads(executable, root):
+    """Threads that open files and start programs at once keep what they have open."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", BUSY], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name, "a")
+    subprocess.run([executable, "queue-drain"], check=True, timeout=90)
+    assert (job / "result").read_text() == "completed", log()
+    for name in "abcdefgh":
+        lines = (job / "work" / name).read_text().split()
+        assert lines == [str(i // 2) for i in range(60)], (name, lines, log())
+
+
+COPIED = """
+import os, time
+file = os.open("numbers", os.O_RDWR | os.O_CREAT)
+copy = os.dup(file)
+os.close(file)
+for i in range(30):
+    os.write(copy, b"%d\\n" % i)
+    time.sleep(0.2)
+"""
+
+
+def test_copied_file(executable, root):
+    """A job restores with a file that it only has open through a copy."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", COPIED], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name)
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    numbers = (job / "work/numbers").read_text().split()
+    assert numbers == list(map(str, range(30))), (numbers, log())
+
+
 NAMELESS = """
 import os, time
 file = os.open("nameless", os.O_RDWR | os.O_CREAT)
@@ -721,6 +876,84 @@ def test_deleted_file(executable, root):
     numbers = (job / "work/numbers").read_text().splitlines()
     assert numbers == list(map(str, range(30))), (numbers, log())
     assert not (job / "work/nameless").exists()
+
+
+NEVER_NAMED = """
+import fcntl, mmap, os, select, struct, tempfile, termios, time, tty
+file = tempfile.TemporaryFile(dir=".", buffering=0)
+shared = tempfile.TemporaryFile(dir=".", buffering=0)
+shared.truncate(4096)
+memory = mmap.mmap(shared.fileno(), 4096)
+# Only another process shares memory with this one.
+clock = tempfile.TemporaryFile(dir=".", buffering=0)
+clock.truncate(4096)
+ticker = os.fork()
+if ticker == 0:
+    ticks = mmap.mmap(clock.fileno(), 4096)
+    while True:
+        ticks[0] = (ticks[0] + 1) % 256
+        time.sleep(0.01)
+# Two files that had the same name. After a restore, the kernel can also give a
+# nameless file the made-up name of an earlier one.
+twins = [b"one", b"two"]
+for i, text in enumerate(twins):
+    twins[i] = text, open("twin", "w+b", buffering=0)
+    os.unlink("twin")
+    twins[i][1].write(text)
+# The kernel uses the names of closed terminals again.
+for _ in range(300):
+    for end in os.openpty():
+        os.close(end)
+host, guest = os.openpty()
+tty.setraw(guest)
+fcntl.ioctl(guest, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 77, 0, 0))
+child, shell = os.forkpty()
+if child == 0:
+    script = "stty -echo -onlcr; while read -r line; do echo $line $line; done"
+    os.execvp("sh", ["sh", "-c", script])
+time.sleep(0.5)
+for i in range(30):
+    file.write(b"%d\\n" % i)
+    os.write(host, b"%d\\n" % i)
+    os.write(shell, b"%d\\n" % i)
+    # A checkpoint does not save what is on its way through a terminal.
+    heard = [os.read(fd, 99) for fd in (guest, shell) if select.select([fd], [], [], 2)[0]]
+    size = os.get_terminal_size(host)
+    memory[i] = 1
+    if os.pread(shared.fileno(), i + 2, 0) != b"\\1" * (i + 1) + b"\\0":
+        raise SystemExit("the file differs from the memory shared with it")
+    with open("terminals", "a") as output:
+        print(*heard, *size, file=output)
+    with open("numbers", "wb") as output:
+        output.write(os.pread(file.fileno(), 999, 0))
+    if any(os.pread(twin.fileno(), 9, 0) != text for text, twin in twins):
+        raise SystemExit("two files have become one")
+    before = os.pread(clock.fileno(), 1, 0)
+    time.sleep(0.2)
+    if os.pread(clock.fileno(), 1, 0) == before:
+        raise SystemExit("the file differs from the memory of the other process")
+os.kill(ticker, 9)
+"""
+
+
+def test_never_named(executable, root):
+    """A job restores with files that never had a name and with terminals."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", NEVER_NAMED], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name)
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    numbers = (job / "work/numbers").read_text().splitlines()
+    assert numbers == list(map(str, range(30))), (numbers, log())
+    terminals = (job / "work/terminals").read_text().splitlines()
+    expected = r"b'29\n' b'29 29\n' 77 33"
+    assert len(terminals) == 30 and terminals[-1] == expected, (terminals, log())
 
 
 def test_lost_deleted_file(executable, root):
@@ -940,7 +1173,12 @@ TESTS = [
     test_busy_shell,
     test_replaced_program,
     test_forked_files,
+    test_copied_file,
+    test_forked_workers,
+    test_join,
+    test_busy_threads,
     test_deleted_file,
+    test_never_named,
     test_lost_deleted_file,
     test_lost_child_image,
     test_full_pause_after_gpu_pause,
