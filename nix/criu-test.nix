@@ -425,7 +425,7 @@ pkgs.testers.runNixOSTest {
             f"echo {evil} > {vtask}/pid",
         )
         as_tester("compute worker resume")
-        worker.wait_until_succeeds(f"test -e {queue}/{victim}/result", timeout=60)
+        worker.wait_until_succeeds(f"test -e {queue}/{victim}/result", timeout=180)
         t.assertIn("failed", worker.succeed(f"cat {queue}/{victim}/result"))
         t.assertIn("holds capabilities", worker.succeed(f"cat {queue}/{victim}/log"))
         worker.fail("pgrep -u tester -f time.sleep")
@@ -450,7 +450,7 @@ pkgs.testers.runNixOSTest {
         as_tester(f"sh -c 'echo {secret} > {atask}/pid'")
         as_tester("compute worker resume")
         try:
-            worker.wait_until_succeeds(f"test -e {queue}/{aimed}/result", timeout=60)
+            worker.wait_until_succeeds(f"test -e {queue}/{aimed}/result", timeout=180)
         finally:
             print(worker.execute(f"cat {queue}/{aimed}/log; find {queue}/{aimed} -name '*.img'")[1])
         t.assertIn("failed", worker.succeed(f"cat {queue}/{aimed}/result"))
@@ -491,7 +491,7 @@ pkgs.testers.runNixOSTest {
         for generation in worker.succeed(f"ls -d {ltask}/images/[0-9]*").split():
             as_tester(f"ln -sfn {queue}/secret {generation}/restore.log")
         as_tester("compute worker resume")
-        worker.wait_until_succeeds(f"test -e {queue}/{lured}/result", timeout=60)
+        worker.wait_until_succeeds(f"test -e {queue}/{lured}/result", timeout=180)
         told = worker.succeed(f"cat {queue}/{lured}/log")
         t.assertIn("criu restore failed", told)
         t.assertNotIn("secret", told)
@@ -705,7 +705,7 @@ pkgs.testers.runNixOSTest {
         t.assertEqual(worker.succeed(f"readlink {htask}/current").strip(), stuck)
         as_tester(f"compute worker resume {hung}")
         worker.wait_until_succeeds(
-            f"grep -q 'restored the job from its last CRIU checkpoint' {queue}/{hung}/log", timeout=90
+            f"grep -q 'restored the job from its last CRIU checkpoint' {queue}/{hung}/log", timeout=150
         )
         report = worker.succeed(f"cat {queue}/{hung}/log")
         before, _, after = report.partition("CRIU stopped making progress")
@@ -732,11 +732,12 @@ pkgs.testers.runNixOSTest {
         # worker's private /tmp.
         worker.succeed("systemctl restart compute-queue.service")
         worker.wait_until_succeeds(
-            f"grep -q 'restored the job from its last CRIU checkpoint' {queue}/{lost}/log", timeout=90
+            f"grep -q 'restored the job from its last CRIU checkpoint' {queue}/{lost}/log", timeout=150
         )
         report = worker.succeed(f"cat {queue}/{lost}/log")
         t.assertIn("criu restore failed", report)
         t.assertIn(f"could not be restored, so the job resumes from generation {older.removeprefix('images/')}", report)
+        t.assertEqual(report.count("trying it again"), 1, report)
         t.assertEqual(report.count("trying another"), 1, report)
         t.assertEqual(worker.succeed(f"readlink {ltask}/current").strip(), older)
         worker.fail(f"test -e {ltask}/rejected")

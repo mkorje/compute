@@ -420,14 +420,19 @@ there and out of the repository, which should suit any fleet.
   has a name, and /proc/net/unix lists those in its network namespace. So
   the supervisor answers only processes below its drain, and takes only so
   many connections at a time. Treat any other named socket the same way.
-- A checkpoint that its engine cannot restore is rejected, and the drain
-  starts a new attempt from the one before. DMTCP's process becomes the
-  job, so its exit status cannot say which of them failed. The hook
-  therefore adds a byte to resumed for each restored process before its
-  threads run, and a job that ran again takes the blame for its own
-  failure. Jobs started under a hook from before this have no such file
-  and never fall back this way. CRIU's exit status is enough. The rejection
-  holds until another checkpoint is in place, which can take several attempts.
+- A checkpoint that its engine cannot restore gets a second try half a minute
+  later. If that fails too, it is rejected, and the drain starts a new attempt
+  from the one before. The count starts over once the job is back, and a
+  restore that ends before its engine begins does not count. If the supervisor
+  is killed during a restore, as with the job by its memory limit, the drain
+  records that in the job's own directory and the next supervisor counts it.
+  GPU state that the driver refuses belongs to CRIU's restore. DMTCP's process
+  becomes the job, so its exit status cannot say which of them failed. The
+  hook therefore adds a byte to resumed for each restored process before its
+  threads run, and a job that ran again takes the blame for its own failure.
+  Jobs started under a hook from before this have no such file and never fall
+  back this way. CRIU's exit status is enough. The rejection holds until
+  another checkpoint is in place, which can take several attempts.
 - A restore that fails before its engine begins says nothing about the job or
   its checkpoint. The supervisor then leaves the reason in the unit's runtime
   directory, and the drain tries again later, as after any failed start. Give

@@ -963,10 +963,10 @@ pkgs.testers.runNixOSTest {
         worker.wait_until_succeeds(f"grep -q 'paused after a checkpoint' {queue}/{hung}/log", timeout=90)
         worker.succeed(f"${python} ${shorten} {htask}/current/*.dmtcp")
         as_tester(f"compute worker resume {hung}")
-        worker.wait_until_succeeds(f"test -e {queue}/{hung}/result", timeout=120)
+        worker.wait_until_succeeds(f"test -e {queue}/{hung}/result", timeout=180)
         report = worker.succeed(f"cat {queue}/{hung}/log")
         t.assertEqual(worker.succeed(f"cat {queue}/{hung}/result"), "completed", report)
-        # Only the second restore brings the job back.
+        # Only the third restore brings the job back.
         before, _, after = report.partition("DMTCP stopped reading the checkpoint before its end")
         t.assertNotIn("the job survived a restore", before)
         t.assertIn("the newest checkpoint could not be restored, so the job resumes", after)
@@ -985,11 +985,12 @@ pkgs.testers.runNixOSTest {
         # The stop saves the job with the open file, which goes with the
         # worker's private /tmp.
         worker.succeed("systemctl restart compute-queue.service")
-        worker.wait_until_succeeds(f"test -e {queue}/{lost}/result", timeout=120)
+        worker.wait_until_succeeds(f"test -e {queue}/{lost}/result", timeout=180)
         report = worker.succeed(f"cat {queue}/{lost}/log")
         t.assertEqual(worker.succeed(f"cat {queue}/{lost}/result"), "completed", report)
         t.assertIn("DMTCP could not restore the job", report)
         t.assertIn("the newest checkpoint could not be restored, so the job resumes", report)
+        t.assertEqual(report.count("trying it again"), 1, report)
         t.assertEqual(report.count("trying another"), 1, report)
         worker.fail(f"test -e {ltask}/rejected")
         counted = worker.succeed(f"cat {queue}/{lost}/work/count").split()

@@ -2549,8 +2549,10 @@ fn a_restore_that_cannot_begin_is_tried_again_with_the_same_checkpoint() {
         (
             "dmtcp_restart",
             r#"while [ "$1" != --port-file ]; do shift; done; echo 1 > "$2"
-            while [ "$1" != --ckptdir ]; do shift; done; printf x >> "$2/resumed"
+            while [ "$1" != --ckptdir ]; do shift; done
             for image; do :; done; echo "from ${image#"$2/"}"
+            if test -s ../unready; then kill -9 $PPID; fi
+            if test -e ../unready; then exit 1; fi; printf x >> "$2/resumed"
             while test -e ../hold; do sleep 0.1; done"#,
         ),
     ] {
@@ -2663,6 +2665,56 @@ fn a_restore_that_cannot_begin_is_tried_again_with_the_same_checkpoint() {
     let log = read(&dir.join("log"));
     assert_eq!(read(&dir.join("result")), "completed", "{log}");
     assert!(log.contains("from generation-1/ckpt_sh_1.dmtcp"), "{log}");
+
+    // DMTCP runs, and fails at first. Only a checkpoint that fails twice makes
+    // way for the one before. The kernel can also kill the supervisor with it,
+    // for the job's memory limit.
+    for (killed, tries, last) in [(false, 1, 2), (false, 2, 1), (true, 1, 2), (true, 2, 1)] {
+        let (_, dir, task) = saved(false);
+        let (later, unready) = (dir.join("not_before"), dir.join("unready"));
+        fs::write(dir.join("memory"), "").unwrap();
+        fs::write(&unready, if killed { "killed" } else { "" }).unwrap();
+        let running = drain();
+        for n in 1..=tries {
+            wait_for("a failed restore", || later.exists());
+            let log = read(&dir.join("log"));
+            let count = |text: &str| log.matches(text).count();
+            let again = if killed { ", trying" } else { "trying it" };
+            assert_eq!(count(&format!("{again} again in 30 seconds")), n, "{log}");
+            let another = if killed { 0 } else { n - 1 };
+            assert_eq!(count("trying another"), another, "{log}");
+            let status = String::from_utf8(q.run(&["status"]).stdout).unwrap();
+            assert!(status.contains("trying it once more)"), "{status}");
+            if n == tries {
+                fs::remove_file(&unready).unwrap();
+            }
+            fs::remove_file(&later).unwrap();
+        }
+        exits(running);
+        let log = read(&dir.join("log"));
+        assert_eq!(read(&dir.join("result")), "completed", "{log}");
+        let from = format!("from generation-{last}/ckpt_sh_1.dmtcp\n");
+        assert!(log.ends_with(&from), "{log}");
+        assert_eq!(task.join("generation-2").exists(), last == 2, "{log}");
+        assert!(!dir.join("restore-killed").exists());
+    }
+
+    // The last one left gets a second try too, and then the job fails.
+    for (unready, waits) in [("", 1), ("killed", 2)] {
+        let (_, dir, task) = saved(false);
+        fs::remove_dir_all(task.join("generation-1")).unwrap();
+        fs::write(dir.join("memory"), "").unwrap();
+        fs::write(dir.join("unready"), unready).unwrap();
+        let running = drain();
+        for _ in 0..waits {
+            wait_for("a failed restore", || dir.join("not_before").exists());
+            fs::remove_file(dir.join("not_before")).unwrap();
+        }
+        exits(running);
+        let (result, log) = (read(&dir.join("result")), read(&dir.join("log")));
+        assert!(result.starts_with("failed (restore preflight"), "{result}");
+        assert_eq!(log.matches("from generation-2").count(), 2, "{log}");
+    }
 
     // No later attempt could do better with damaged checkpoints.
     let (_, dir, _) = saved(true);

@@ -235,12 +235,8 @@ pub fn resume(dir: &Path) -> Result<ExitStatus> {
         restore(dir, &image).inspect_err(|err| crate::snapshot::postpone(&**err))?;
     if let Err(err) = explain(status, &stderr, &image, "restore") {
         // CRIU kills what it restored if it fails, so the job never ran.
-        if !shutdown::stopping()
-            && let Ok(newest) = current(dir)
-            && (previous(&dir.join("images"), newest)?.is_some()
-                || !crate::rollback::aside(dir)?.is_empty())
-        {
-            crate::snapshot::reject(dir, &newest.to_string())?;
+        if !shutdown::stopping() {
+            blame(dir).inspect_err(|err| crate::snapshot::postpone(err))?;
         }
         return Err(err);
     }
@@ -250,7 +246,28 @@ pub fn resume(dir: &Path) -> Result<ExitStatus> {
         .filter(|pid| tree.contains(pid))
         .collect();
     eprintln!("compute: restored the job from its last CRIU checkpoint");
-    Supervisor::new(dir, suspended)?.run()
+    Supervisor::new(dir, suspended)?.run().inspect_err(|_| {
+        // The driver refused the job's GPU state, for example because it
+        // is not ready yet after a boot.
+        if crate::snapshot::restoring(dir)
+            && !shutdown::stopping()
+            && let Err(err) = blame(dir)
+        {
+            crate::snapshot::postpone(&err);
+            eprintln!("compute: cannot record that the restore failed: {err}");
+        }
+    })
+}
+
+/// Note that the checkpoint that `current` names did not bring the job in DIR
+/// back. Returns whether there is anything left to try.
+pub fn blame(dir: &Path) -> io::Result<bool> {
+    let Ok(newest) = current(dir) else {
+        return Ok(false);
+    };
+    let others = previous(&dir.join("images"), newest)?.is_some()
+        || !crate::rollback::aside(dir)?.is_empty();
+    crate::snapshot::failed(dir, &newest.to_string(), others)
 }
 
 /// Ask the job's supervisor to save the job and stop it. Used by ExecStop
