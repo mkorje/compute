@@ -164,6 +164,7 @@ codeql database analyze /tmp/compute-db --rerun \
 | `src/reboot.rs` | Rebooting a worker for an update once its jobs allow it |
 | `.github/codeql/extensions/` | Which input CodeQL distrusts, and what makes it safe |
 | `extensions/` | Programs for one kind of job, which only use what every job can |
+| `nix/dmtcp-exited.patch` | A fix to DMTCP for jobs that have not waited for a child yet |
 | `nix/nixos.nix`, `nix/scheduler.nix`, `nix/home-manager.nix` | Modules |
 | `nix/dmtcp-fork.patch`, `nix/dmtcp-exec.patch`, `nix/dmtcp-files.patch` | Fixes to DMTCP for jobs with several processes or programs |
 | `nix/dmtcp-join.patch` | A fix to DMTCP for jobs that wait for a thread after a restore |

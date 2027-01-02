@@ -1054,6 +1054,48 @@ def test_full_pause_after_gpu_pause(executable, root):
     assert lines() == list(map(str, range(50))), log()
 
 
+EXITED = """
+import multiprocessing, os, subprocess, time
+open("numbers", "w").close()
+children = [
+    subprocess.Popen(["sh", "-c", "exit 3"]),
+    subprocess.Popen(["sleep", "99"], start_new_session=True),
+    subprocess.Popen(["false"]),
+]
+children[1].kill()
+worker = multiprocessing.get_context("fork").Process(target=os._exit, args=(4,))
+worker.start()
+for i in range(30):
+    with open("numbers", "a") as output:
+        print(i, file=output)
+    time.sleep(0.2)
+# This one must not get the process ID of another.
+children.append(subprocess.Popen(["sh", "-c", "exit 5"]))
+print("statuses", [child.wait() for child in children])
+worker.join(10)
+print("worker", worker.is_alive(), worker.exitcode)
+"""
+
+
+def test_exited_children(executable, root):
+    """A job learns after a restore how children ended that it had not waited for."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", EXITED], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name)
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    assert "statuses [3, -9, 1, 5]" in log(), log()
+    assert "worker False 4" in log(), log()
+    numbers = (job / "work/numbers").read_text().split()
+    assert numbers == list(map(str, range(30))), (numbers, log())
+
+
 def test_memory_eviction(executable, root):
     """A pause for memory alone checkpoints only the job chosen to free it."""
     monitor = root / "monitor"
@@ -1155,6 +1197,7 @@ TESTS = [
     test_lost_child_image,
     test_lost_name,
     test_full_pause_after_gpu_pause,
+    test_exited_children,
     test_memory_eviction,
 ]
 

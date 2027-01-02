@@ -1,0 +1,327 @@
+Keep the exit status of children that were not waited for.
+
+If a child had exited at a checkpoint, but its parent had not waited for it yet,
+a restart forgot the child, as no process was left that could write an image.
+The parent now saves how such children ended, and starts processes in a restart
+that end in the same way, so that it can wait for them.
+
+The coordinator of a restart does not know the IDs of these children, and could
+give one to a new process. A process that forks now asks for another ID if it has
+a child with the one that it got.
+
+waitid() with WNOWAIT also no longer forgets the ID of a child.
+
+diff --git a/include/dmtcp.h b/include/dmtcp.h
+index 392a195..cdc8a1d 100644
+--- a/include/dmtcp.h
++++ b/include/dmtcp.h
+@@ -496,6 +496,10 @@ int dmtcp_protected_environ_fd(void);
+ pid_t dmtcp_real_to_virtual_pid(pid_t realPid) __attribute((weak));
+ pid_t dmtcp_virtual_to_real_pid(pid_t virtualPid) __attribute((weak));
+ 
++// Whether virtualPid is a child of this process, which may have exited.
++int dmtcp_has_child(pid_t virtualPid) __attribute((weak));
++void dmtcp_restore_exited_children(void) __attribute((weak));
++
+ // bq_file -> "batch queue file"; used only by batch-queue plugin
+ int dmtcp_is_bq_file(const char *path) __attribute((weak));
+ int dmtcp_bq_should_ckpt_file(const char *path, int *type) __attribute((weak));
+diff --git a/src/coordinatorapi.cpp b/src/coordinatorapi.cpp
+index 46c4a7e..e791ac4 100644
+--- a/src/coordinatorapi.cpp
++++ b/src/coordinatorapi.cpp
+@@ -670,12 +670,28 @@ createNewConnectionBeforeFork(string& progname)
+   uint32_t len;
+   SharedData::getCoordAddr((struct sockaddr *)&addr, &len);
+   socklen_t addrlen = len;
+-  int sock = jalib::JClientSocket((struct sockaddr *)&addr, addrlen);
+-  JASSERT(sock != -1);
+-
+-  DmtcpMessage hello_local(DMT_NEW_WORKER);
+-  DmtcpMessage hello_remote = sendRecvHandshake(sock, hello_local, progname);
+-  JASSERT(hello_remote.virtualPid != -1);
++  int sock;
++  DmtcpMessage hello_remote;
++  // A coordinator that was started for a restart doesn't know which IDs belong
++  // to children that have exited. Ask until it gives out another, or has gone
++  // through all of them.
++  pid_t first = -1;
++  while (true) {
++    sock = jalib::JClientSocket((struct sockaddr *)&addr, addrlen);
++    JASSERT(sock != -1);
++
++    DmtcpMessage hello_local(DMT_NEW_WORKER);
++    hello_remote = sendRecvHandshake(sock, hello_local, progname);
++    JASSERT(hello_remote.virtualPid != -1);
++    if (!dmtcp_has_child || hello_remote.virtualPid == first ||
++        !dmtcp_has_child(hello_remote.virtualPid)) {
++      break;
++    }
++    if (first == -1) {
++      first = hello_remote.virtualPid;
++    }
++    _real_close(sock);
++  }
+ 
+   if (dmtcp_virtual_to_real_pid) {
+     JTRACE("Got virtual pid from coordinator") (hello_remote.virtualPid);
+diff --git a/src/dmtcpworker.cpp b/src/dmtcpworker.cpp
+index 28ef2f0..ccf1578 100644
+--- a/src/dmtcpworker.cpp
++++ b/src/dmtcpworker.cpp
+@@ -532,6 +532,13 @@ DmtcpWorker::postRestart(double ckptReadTime)
+ 
+   PluginManager::eventHook(DMTCP_EVENT_RESTART);
+ 
++  if (dmtcp_restore_exited_children) {
++    dmtcp_local_barrier("DMT:ProcessGroups");
++    dmtcp_restore_exited_children();
++    // No child may run and exit before its parent has SIGCHLD back.
++    dmtcp_local_barrier("DMT:ExitedChildren");
++  }
++
+   JTRACE("got resume message after restart");
+ 
+   {
+diff --git a/src/plugin/pid/pid.cpp b/src/plugin/pid/pid.cpp
+index fb1dd6b..0f48013 100644
+--- a/src/plugin/pid/pid.cpp
++++ b/src/plugin/pid/pid.cpp
+@@ -19,7 +19,18 @@
+  *  <http://www.gnu.org/licenses/>.                                         *
+  ****************************************************************************/
+ 
++#include <algorithm>
++#include <dirent.h>
++#include <fcntl.h>
++#include <sched.h>
++#include <signal.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/resource.h>
++#include <sys/syscall.h>
+ #include <sys/types.h>
++#include <sys/wait.h>
++#include <time.h>
+ #include "jalloc.h"
+ #include "jassert.h"
+ #include "jconvert.h"
+@@ -257,6 +268,188 @@ openSharedFile(string const& name, int flags)
+   return -1;
+ }
+ 
++// A child that has exited, but that this process has not waited for yet.
++struct ExitedChild {
++  pid_t pid;
++  pid_t group;
++  int code;    // as in siginfo_t
++  int status;
++};
++
++static vector<ExitedChild> *exitedChildren = NULL;
++static bool sigchldPending = false;
++
++// Whether all threads of the process are about to exit. It can have left the
++// coordinator by then, so that no image will hold it, but not be waitable yet.
++static bool
++isExiting(pid_t realPid)
++{
++  char tasks[32];
++  snprintf(tasks, sizeof tasks, "/proc/%d/task", realPid);
++  int fd = _real_syscall(SYS_openat, AT_FDCWD, tasks, O_RDONLY | O_DIRECTORY, 0);
++  if (fd == -1) {
++    return false;
++  }
++
++  bool exiting = true;
++  char entries[4096] __attribute__((aligned(8)));
++  long size;
++  while (exiting && (size = _real_syscall(SYS_getdents64, fd, entries,
++                                          sizeof entries)) > 0) {
++    for (long at = 0; at < size;) {
++      struct dirent64 *entry = (struct dirent64 *)(entries + at);
++      at += entry->d_reclen;
++      if (entry->d_name[0] == '.') {
++        continue;
++      }
++      char path[64];
++      snprintf(path, sizeof path, "%s/%.20s/stat", tasks, entry->d_name);
++      int statFd = _real_syscall(SYS_openat, AT_FDCWD, path, O_RDONLY, 0);
++      if (statFd == -1) {
++        continue;  // gone by now
++      }
++      char stat[1024] = { 0 };
++      _real_syscall(SYS_read, statFd, stat, sizeof stat - 1);
++      _real_syscall(SYS_close, statFd);
++      const char *name = strrchr(stat, ')');
++      unsigned int flags = 0;
++      const unsigned int PF_EXITING = 0x4;  // as in the kernel
++      if (name == NULL ||
++          sscanf(name + 1, " %*c %*d %*d %*d %*d %*d %u", &flags) != 1 ||
++          !(flags & PF_EXITING)) {
++        exiting = false;
++        break;
++      }
++    }
++  }
++  _real_syscall(SYS_close, fd);
++  return exiting;
++}
++
++// No image holds such children, so remember how they ended.
++static void
++saveExitedChildren()
++{
++  exitedChildren->clear();
++  vector<pid_t> seen;
++  vector<pid_t> pids = VirtualPidTable::instance().getIdVector();
++  for (size_t i = 0; i < pids.size(); i++) {
++    pid_t realPid = VIRTUAL_TO_REAL_PID(pids[i]);
++    siginfo_t info;
++    // Closing its files can take a while. Don't wait forever.
++    for (int tries = 0; tries < 10 * 1000; tries++) {
++      memset(&info, 0, sizeof info);
++      // This fails if it is not a child of this process.
++      if (_real_waitid(P_PID, realPid, &info,
++                       WEXITED | WNOHANG | WNOWAIT) == -1 ||
++          info.si_pid != 0 || !isExiting(realPid)) {
++        break;
++      }
++      struct timespec ms = { 0, 1000 * 1000 };
++      nanosleep(&ms, NULL);
++    }
++
++    // The table can also hold an old ID that stands for the same process.
++    if (info.si_pid == realPid &&
++        std::find(seen.begin(), seen.end(), realPid) == seen.end()) {
++      seen.push_back(realPid);
++      pid_t group = REAL_TO_VIRTUAL_PID(_real_getpgid(realPid));
++      ExitedChild child = { pids[i], group, info.si_code, info.si_status };
++      exitedChildren->push_back(child);
++    }
++  }
++
++  // A child can have ended after DMTCP noted which signals are pending.
++  unsigned long pending = 0;
++  _real_syscall(SYS_rt_sigpending, &pending, 8);
++  sigchldPending = pending & (1UL << (SIGCHLD - 1));
++}
++
++// Runs in a child that takes the place of one that had exited. It may share its
++// memory with this process, so it makes nothing but system calls.
++static int
++endLikeChild(void *arg)
++{
++  const ExitedChild *child = (const ExitedChild *)arg;
++  _real_syscall(SYS_setpgid, 0, child->group);
++  if (child->code == CLD_EXITED) {
++    return child->status;
++  }
++
++  // 1 stands for no core dump at all, also where a program takes them.
++  struct rlimit noCore = { 1, 1 };
++  _real_syscall(SYS_prlimit64, 0, RLIMIT_CORE, &noCore, NULL);
++  // The kernel's own struct sigaction and signal mask. Zeros are the default
++  // action and no signal.
++  unsigned long zeros[8] = { 0 };
++  _real_syscall(SYS_rt_sigaction, child->status, zeros, NULL, 8);
++  _real_syscall(SYS_rt_sigprocmask, SIG_SETMASK, zeros, NULL, 8);
++  _real_syscall(SYS_kill, _real_syscall(SYS_getpid), child->status);
++  return 128 + child->status;
++}
++
++// Let this process wait for the children of before once more. It and the others
++// must have their process groups back.
++extern "C" void
++dmtcp_restore_exited_children()
++{
++  static char stack[64 * 1024] __attribute__((aligned(16)));
++
++  if (exitedChildren->empty()) {
++    return;
++  }
++
++  // While SIGCHLD has its default action, no child goes without a wait. Setting
++  // that action also drops the signals that come from here.
++  unsigned long defaultAction[8] = { 0 };
++  unsigned long action[8] = { 0 };
++  _real_syscall(SYS_rt_sigaction, SIGCHLD, defaultAction, action, 8);
++
++  // One that led a process group comes before the others in it.
++  for (int leaders = 1; leaders >= 0; leaders--) {
++    for (size_t i = 0; i < exitedChildren->size(); i++) {
++      ExitedChild child = (*exitedChildren)[i];
++      if ((child.pid == child.group) != (leaders == 1)) {
++        continue;
++      }
++      pid_t pid = child.pid;
++      child.group = leaders ? 0 : VIRTUAL_TO_REAL_PID(child.group);
++
++      // Without a copy of the memory, this is fast for a large process too. But
++      // a core dump would end every process with the same memory.
++      int flags = SIGCHLD;
++      if (child.code == CLD_EXITED) {
++        flags |= CLONE_VM | CLONE_VFORK;
++      }
++      pid_t realPid = _real_clone(endLikeChild, stack + sizeof stack, flags,
++                                  &child, NULL, NULL, NULL);
++      JWARNING(realPid > 0) (pid) (JASSERT_ERRNO)
++      .Text("Cannot restore the exit status of a child");
++      if (realPid > 0) {
++        VirtualPidTable::instance().updateMapping(pid, realPid);
++        siginfo_t info;
++        while (_real_waitid(P_PID, realPid, &info, WEXITED | WNOWAIT) == -1 &&
++               errno == EINTR) {}
++      }
++    }
++  }
++
++  _real_syscall(SYS_rt_sigaction, SIGCHLD, defaultAction, NULL, 8);
++  _real_syscall(SYS_rt_sigaction, SIGCHLD, action, NULL, 8);
++  if (sigchldPending) {
++    _real_syscall(SYS_kill, _real_getpid(), SIGCHLD);
++  }
++}
++
++// Whether PID stands for a child of this process, which may have exited.
++extern "C" int
++dmtcp_has_child(pid_t pid)
++{
++  siginfo_t info;
++  return _real_waitid(P_PID, VIRTUAL_TO_REAL_PID(pid), &info,
++                      WEXITED | WNOHANG | WNOWAIT) == 0;
++}
++
+ static void
+ pidVirt_PostRestart()
+ {
+@@ -314,6 +507,7 @@ pid_event_hook(DmtcpEvent_t event, DmtcpEventData_t *data)
+   case DMTCP_EVENT_INIT:
+     SharedData::setPidMap(getpid(), _real_getpid());
+     exitedChildTids = new vector<pid_t>();
++    exitedChildren = new vector<ExitedChild>();
+     dmtcp_pthread_set_tid(pthread_self(), getpid());
+     break;
+ 
+@@ -356,6 +550,7 @@ pid_event_hook(DmtcpEvent_t event, DmtcpEventData_t *data)
+ 
+   case DMTCP_EVENT_PRECHECKPOINT:
+     removeExitedChildTids();
++    saveExitedChildren();
+     break;
+ 
+   case DMTCP_EVENT_RESUME:
+diff --git a/src/plugin/pid/pidwrappers.cpp b/src/plugin/pid/pidwrappers.cpp
+index 98a299d..b94b843 100644
+--- a/src/plugin/pid/pidwrappers.cpp
++++ b/src/plugin/pid/pidwrappers.cpp
+@@ -421,7 +421,8 @@ waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options)
+       pid_t virtualPid = REAL_TO_VIRTUAL_PID(siginfop.si_pid);
+       siginfop.si_pid = virtualPid;
+ 
+-      if (siginfop.si_code == CLD_EXITED || siginfop.si_code == CLD_KILLED) {
++      if (!(options & WNOWAIT) &&
++          (siginfop.si_code == CLD_EXITED || siginfop.si_code == CLD_KILLED)) {
+         VirtualPidTable::instance().erase(virtualPid);
+       }
+     }
