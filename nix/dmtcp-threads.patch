@@ -1,0 +1,371 @@
+Keep threads that open files or start programs apart.
+
+Races in DMTCP 4.1.1 could hang a checkpoint or a restart of a program with
+several threads, end one of its processes, or lose an open file at a restart:
+
+- To fork, a thread takes a lock for itself alone. One that began to wait just as
+  another unlocked, or was suspended for a checkpoint while it waited, took the
+  lock as its own although a third thread had it. The two then mixed up the
+  sockets of their new processes. A thread now has the lock only once it has said
+  so in the lock's state.
+- DMTCP forgot a file only after it had closed it. Another thread could open one
+  with the same number in between, and DMTCP forgot that one. It now forgets a
+  file before it closes it.
+- Two threads that opened files at once could get the same ID for both, and DMTCP
+  kept only one of them.
+- A thread that waited for the lock at the checkpoint to run another program was
+  the one that restored the others if it was its process's first. It then waited
+  for itself.
+- A thread that was ending waited for the lock behind one that was suspended, and
+  the checkpoint waited for the thread to end.
+
+A program can also create a thread in a function that it runs after each fork
+(pthread_atfork), while its own thread has the lock. That ended the program.
+
+If a file that DMTCP did not know was the end of a pipe, a checkpoint waited for
+it without end.
+
+diff --git a/include/dmtcp.h b/include/dmtcp.h
+index 392a195..04ae830 100644
+--- a/include/dmtcp.h
++++ b/include/dmtcp.h
+@@ -195,9 +195,9 @@ typedef struct
+ typedef struct
+ {
+   int32_t nReaders: 10;
+-  int32_t nWriters: 10;
+-  int32_t nReadersQueued: 10;
+-  int32_t unused: 2;
++  int32_t nWriters: 10; // That hold the lock or wait for it.
++  int32_t writing: 2;   // Whether one of them holds it.
++  int32_t unused: 10;
+ } DmtcpRWLockStatus;
+ 
+ typedef struct {
+@@ -217,6 +217,7 @@ int DmtcpRWLockRdLock(DmtcpRWLock *rwlock);
+ int DmtcpRWLockRdLockIgnoreQueuedWriter(DmtcpRWLock *rwlock);
+ int DmtcpRWLockTryRdLock(DmtcpRWLock *rwlock);
+ int DmtcpRWLockWrLock(DmtcpRWLock *rwlock);
++int DmtcpRWLockRdUnlock(DmtcpRWLock *rwlock);
+ int DmtcpRWLockUnlock(DmtcpRWLock *rwlock);
+ 
+ 
+diff --git a/src/plugin/ipc/connectionidentifier.cpp b/src/plugin/ipc/connectionidentifier.cpp
+index b8c7653..21f758c 100644
+--- a/src/plugin/ipc/connectionidentifier.cpp
++++ b/src/plugin/ipc/connectionidentifier.cpp
+@@ -29,8 +29,8 @@ static int _nextConId = CONNECTION_ID_START;
+ static int
+ _nextConnectionId()
+ {
+-  // static int id = CONNECTION_ID_START;
+-  return _nextConId++;
++  // Threads can open files at once.
++  return __atomic_fetch_add(&_nextConId, 1, __ATOMIC_RELAXED);
+ }
+ 
+ ConnectionIdentifier::ConnectionIdentifier(int id)
+diff --git a/src/rwlock.cpp b/src/rwlock.cpp
+index 907658a..b8cd990 100644
+--- a/src/rwlock.cpp
++++ b/src/rwlock.cpp
+@@ -14,40 +14,61 @@ void DmtcpRWLockInit(DmtcpRWLock *rwlock)
+ }
+ 
+ 
+-extern "C"
+-int DmtcpRWLockRdLock(DmtcpRWLock *rwlock)
++/*
++ * A thread has the lock only once it has changed the status to say so. To be
++ * woken, or to find that the futex has changed, only means that it should try
++ * again: several threads can learn that from a single unlock. Each reads the
++ * futex before the status, so that it does not miss an unlock in between.
++ */
++static void
++waitForUnlock(uint32_t *futex, uint32_t waitVal)
+ {
+-  // Detect deadlock.
+-  if (rwlock->writerTid == gettid()) {
+-    return EDEADLK;
+-  }
++  int ret = futex_wait(futex, waitVal);
++  JASSERT(ret == 0 || errno == EAGAIN || errno == EINTR) (JASSERT_ERRNO);
++}
+ 
++static void
++acquireForReading(DmtcpRWLock *rwlock, bool ignoreQueuedWriters)
++{
++  // A thread can hold the lock to write and get it for one that it creates, for
++  // example in a function that the program runs after each fork.
++  bool ownWriter = ignoreQueuedWriters && rwlock->writerTid == gettid();
+   DmtcpRWLockStatus oldStatus;
+   DmtcpRWLockStatus newStatus;
+-  int ret;
+-
+-  __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_RELAXED);
+ 
+-  uint32_t waitVal;
+-  do {
+-    newStatus = oldStatus;
+-    if (oldStatus.nWriters > 0) {
+-      newStatus.nReadersQueued++;
+-    } else {
++  while (1) {
++    uint32_t waitVal = __atomic_load_n(&rwlock->readerFutex, __ATOMIC_SEQ_CST);
++    __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_SEQ_CST);
++    while (ownWriter || (ignoreQueuedWriters ? !oldStatus.writing
++                                             : oldStatus.nWriters == 0)) {
++      newStatus = oldStatus;
+       newStatus.nReaders++;
++      if (__atomic_compare_exchange(&rwlock->status, &oldStatus, &newStatus,
++                                    false, __ATOMIC_SEQ_CST,
++                                    __ATOMIC_SEQ_CST)) {
++        return;
++      }
+     }
+-    waitVal = rwlock->readerFutex;
+-  } while (!__atomic_compare_exchange(&rwlock->status,  &oldStatus, &newStatus,
+-                                     false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+-
+-  if (oldStatus.nWriters > 0) {
+-    do {
+-      ret = futex_wait(&rwlock->readerFutex, waitVal);
+-    } while (ret != 0 && errno == EINTR);
+-    
+-    JASSERT(ret == 0 || errno == EAGAIN);
++    waitForUnlock(&rwlock->readerFutex, waitVal);
+   }
++}
+ 
++static void
++wakeWriter(DmtcpRWLock *rwlock)
++{
++  __atomic_add_fetch(&rwlock->writerFutex, 1, __ATOMIC_SEQ_CST);
++  JASSERT(futex_wake(&rwlock->writerFutex, 1) != -1) (JASSERT_ERRNO);
++}
++
++extern "C"
++int DmtcpRWLockRdLock(DmtcpRWLock *rwlock)
++{
++  // Detect deadlock.
++  if (rwlock->writerTid == gettid()) {
++    return EDEADLK;
++  }
++
++  acquireForReading(rwlock, false);
+   return 0;
+ }
+ 
+@@ -57,17 +78,17 @@ int DmtcpRWLockRdUnlock(DmtcpRWLock *rwlock)
+   DmtcpRWLockStatus oldStatus;
+   DmtcpRWLockStatus newStatus;
+ 
+-  __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_RELAXED);
++  __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_SEQ_CST);
+   do {
+     newStatus = oldStatus;
+     ASSERT_NE(0, newStatus.nReaders);
+     newStatus.nReaders--;
+-  } while (!__atomic_compare_exchange(&rwlock->status,  &oldStatus, &newStatus,
+-                                     false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
++  } while (!__atomic_compare_exchange(&rwlock->status, &oldStatus, &newStatus,
++                                      false, __ATOMIC_SEQ_CST,
++                                      __ATOMIC_SEQ_CST));
+ 
+   if (newStatus.nReaders == 0 && newStatus.nWriters > 0) {
+-    rwlock->writerFutex++;
+-    JASSERT(futex_wake(&rwlock->writerFutex, 1) != -1) (JASSERT_ERRNO);
++    wakeWriter(rwlock);
+   }
+ 
+   return 0;
+@@ -83,29 +104,31 @@ int DmtcpRWLockWrLock(DmtcpRWLock *rwlock)
+ 
+   DmtcpRWLockStatus oldStatus;
+   DmtcpRWLockStatus newStatus;
+-  int ret;
+ 
+-  __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_RELAXED);
+-
+-  uint32_t waitVal;
++  // Keep new readers out.
++  __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_SEQ_CST);
+   do {
+     newStatus = oldStatus;
+     newStatus.nWriters++;
+-    waitVal = rwlock->writerFutex;
+-  } while (!__atomic_compare_exchange(
+-    &rwlock->status, &oldStatus, &newStatus, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+-
+-  if (newStatus.nWriters > 1 || newStatus.nReaders > 0) {
+-    do {
+-      ret = futex_wait(&rwlock->writerFutex, waitVal);
+-    } while (ret != 0 && errno == EINTR);
+-
+-    JASSERT(ret == 0 || errno == EAGAIN);
++  } while (!__atomic_compare_exchange(&rwlock->status, &oldStatus, &newStatus,
++                                      false, __ATOMIC_SEQ_CST,
++                                      __ATOMIC_SEQ_CST));
++
++  while (1) {
++    uint32_t waitVal = __atomic_load_n(&rwlock->writerFutex, __ATOMIC_SEQ_CST);
++    __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_SEQ_CST);
++    while (!oldStatus.writing && oldStatus.nReaders == 0) {
++      newStatus = oldStatus;
++      newStatus.writing = 1;
++      if (__atomic_compare_exchange(&rwlock->status, &oldStatus, &newStatus,
++                                    false, __ATOMIC_SEQ_CST,
++                                    __ATOMIC_SEQ_CST)) {
++        rwlock->writerTid = gettid();
++        return 0;
++      }
++    }
++    waitForUnlock(&rwlock->writerFutex, waitVal);
+   }
+-
+-  rwlock->writerTid = gettid();
+-
+-  return 0;
+ }
+ 
+ extern "C"
+@@ -115,30 +138,26 @@ int DmtcpRWLockWrUnlock(DmtcpRWLock *rwlock)
+   DmtcpRWLockStatus newStatus;
+ 
+   ASSERT_EQ(gettid(), rwlock->writerTid);
+-  ASSERT_EQ(0, rwlock->status.nReaders);
+ 
+   rwlock->writerTid = 0;
+ 
+-  __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_RELAXED);
+-
++  __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_SEQ_CST);
+   do {
+     newStatus = oldStatus;
++    newStatus.writing = 0;
+     newStatus.nWriters--;
+-    if (newStatus.nWriters == 0) {
+-      newStatus.nReaders = newStatus.nReadersQueued;
+-      newStatus.nReadersQueued = 0;
+-    }
+   } while (!__atomic_compare_exchange(&rwlock->status, &oldStatus, &newStatus,
+-                                     false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
++                                      false, __ATOMIC_SEQ_CST,
++                                      __ATOMIC_SEQ_CST));
+ 
+   if (newStatus.nWriters > 0) {
+-    rwlock->writerFutex++;
+-    JASSERT(futex_wake(&rwlock->writerFutex, 1) != -1) (JASSERT_ERRNO);
+-  } else {
+-    rwlock->readerFutex++;
+-    JASSERT(futex_wake(&rwlock->readerFutex, newStatus.nReaders) != -1) (JASSERT_ERRNO);
++    wakeWriter(rwlock);
+   }
+ 
++  // Even if a writer is next, there may be readers that need not wait for it.
++  __atomic_add_fetch(&rwlock->readerFutex, 1, __ATOMIC_SEQ_CST);
++  JASSERT(futex_wake(&rwlock->readerFutex, INT_MAX) != -1) (JASSERT_ERRNO);
++
+   return 0;
+ }
+ 
+@@ -153,15 +172,6 @@ int DmtcpRWLockUnlock(DmtcpRWLock *rwlock)
+ 
+ int DmtcpRWLockRdLockIgnoreQueuedWriter(DmtcpRWLock *rwlock)
+ {
+-  DmtcpRWLockStatus oldStatus;
+-  DmtcpRWLockStatus newStatus;
+-
+-  __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_RELAXED);
+-  do {
+-    newStatus = oldStatus;
+-    newStatus.nReaders++;
+-  } while (!__atomic_compare_exchange(&rwlock->status,  &oldStatus, &newStatus,
+-                                     false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+-
++  acquireForReading(rwlock, true);
+   return 0;
+ }
+diff --git a/src/threadsync.cpp b/src/threadsync.cpp
+index 6c69f0c..b546d5b 100644
+--- a/src/threadsync.cpp
++++ b/src/threadsync.cpp
+@@ -171,11 +171,14 @@ ThreadSync::wrapperExecutionLockLock()
+   if (thread->wrapperLockCount == 0) {
+     // If we don't have a lock, acquire it now. While user threads are suspended,
+     // one that waits to fork or exec may be next to get the lock, so the ckpt
+-    // thread must not wait for it.
+-    bool suspended = dmtcp_is_ckpt_thread() &&
+-                     WorkerState::currentState() >= WorkerState::SUSPENDED;
+-    if ((suspended ? DmtcpRWLockRdLockIgnoreQueuedWriter(&_wrapperExecutionLock)
+-                   : DmtcpRWLockRdLock(&_wrapperExecutionLock)) != 0) {
++    // thread must not wait for it. Nor must the first thread as it restores the
++    // others, which can be the one that waits, or a thread that is ending, for
++    // which the ckpt thread waits.
++    bool passWriters = thread->exiting ||
++                       WorkerState::currentState() >= WorkerState::SUSPENDED;
++    if ((passWriters
++           ? DmtcpRWLockRdLockIgnoreQueuedWriter(&_wrapperExecutionLock)
++           : DmtcpRWLockRdLock(&_wrapperExecutionLock)) != 0) {
+       fprintf(stderr, "ERROR %d at %s:%d %s: Failed to acquire lock\n",
+               errno, __FILE__, __LINE__, __PRETTY_FUNCTION__);
+       _exit(DMTCP_FAIL_RC);
+@@ -207,7 +210,7 @@ ThreadSync::wrapperExecutionLockUnlockForNewThread(Thread *thread)
+   JASSERT(thread != nullptr);
+   JASSERT(thread->wrapperLockCount == 1);
+ 
+-  if (DmtcpRWLockUnlock(&_wrapperExecutionLock) != 0) {
++  if (DmtcpRWLockRdUnlock(&_wrapperExecutionLock) != 0) {
+     fprintf(stderr, "ERROR %d at %s:%d %s: Failed to release lock\n",
+             errno, __FILE__, __LINE__, __PRETTY_FUNCTION__);
+     _exit(DMTCP_FAIL_RC);
+diff --git a/src/wrappers.cpp b/src/wrappers.cpp
+index 444df65..546a622 100644
+--- a/src/wrappers.cpp
++++ b/src/wrappers.cpp
+@@ -369,12 +369,10 @@ close(int fd)
+     return -1;
+   }
+ 
+-  int ret = _real_close(fd);
+-  if (ret != -1) {
+-    processCloseFd(fd);
+-  }
++  // Do this first. Another thread can get the same number as soon as it is free.
++  processCloseFd(fd);
+ 
+-  return ret;
++  return _real_close(fd);
+ }
+ 
+ extern "C" int
+@@ -424,12 +422,9 @@ fclose(FILE *fp)
+     return -1;
+   }
+ 
+-  int ret = _real_fclose(fp);
+-  if (ret != -1) {
+-    processCloseFd(fd);
+-  }
++  processCloseFd(fd);
+ 
+-  return ret;
++  return _real_fclose(fp);
+ }
+ 
+ extern "C" int
+@@ -445,12 +440,9 @@ closedir(DIR *dir)
+     return -1;
+   }
+ 
+-  int ret = _real_closedir(dir);
+-  if (ret != -1) {
+-    processCloseFd(fd);
+-  }
++  processCloseFd(fd);
+ 
+-  return ret;
++  return _real_closedir(dir);
+ }
+ 
+ extern "C" int
