@@ -375,7 +375,7 @@ pub(super) fn explain_vram(dir: &Path, explained: &mut bool) {
 fn may_give_up(dir: &Path) -> Result<Option<Duration>> {
     let minutes = |name| crate::resources::policy(name)?.parse::<u64>().ok();
     let most = Duration::from_secs(60 * minutes("gpuMaxLoss").unwrap_or(0));
-    let written = crate::jobs::checkpoint(dir).1;
+    let written = crate::jobs::checkpoint_time(dir);
     let Some(age) = written
         .and_then(|at| at.elapsed().ok())
         .filter(|&age| age < most)

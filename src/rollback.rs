@@ -42,6 +42,7 @@ pub struct Checkpoint {
     pub number: u64,
     dir: PathBuf,
     pub taken: Option<SystemTime>,
+    /// The size of its images, with the files that DMTCP saved with them.
     pub bytes: u64,
     /// Whether it holds the job's files.
     pub files: bool,
@@ -51,7 +52,7 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     fn read(number: u64, dir: &Path, aside: bool) -> io::Result<Self> {
-        let (mut taken, mut bytes) = (None, 0u64);
+        let (mut taken, mut images) = (None, Vec::new());
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -60,8 +61,8 @@ impl Checkpoint {
             }
             let metadata = entry.metadata()?;
             if metadata.is_file() {
-                bytes = bytes.saturating_add(metadata.len());
                 taken = taken.max(metadata.modified().ok());
+                images.push(path);
             }
         }
         let files = dir.join("work").symlink_metadata();
@@ -69,7 +70,7 @@ impl Checkpoint {
             number,
             dir: dir.to_owned(),
             taken,
-            bytes,
+            bytes: crate::snapshot::bytes(dir, &images),
             files: files.is_ok_and(|m| m.is_dir()),
             aside,
         })

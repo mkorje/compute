@@ -313,7 +313,7 @@ fn execute(root: &Path, dir: &Path, cores: &[usize]) -> Result<Outcome> {
     let pace = (interval != 0).then(|| {
         let mut pace = crate::pace::Pace::new(&dir.join("compute/jobs/task"), interval, fixed);
         // What failed the dump that ended the job's last run may still be so.
-        let image = crate::jobs::checkpoint(dir).1;
+        let image = crate::jobs::checkpoint_time(dir);
         if image.is_some_and(|written| failed_dumps(dir, written) > 0) {
             pace.done(false);
         }
@@ -1018,7 +1018,7 @@ pub(super) fn failed_dumps(dir: &Path, written: SystemTime) -> u32 {
 // full disk. Its last complete image survives, so resume from that once the
 // disk has room again, unless dumps keep failing without a newer image.
 pub(super) fn failed_dump(dir: &Path, status: ExitStatus) -> Outcome {
-    let Some(written) = crate::jobs::checkpoint(dir).1 else {
+    let Some(written) = crate::jobs::checkpoint_time(dir) else {
         return Outcome::Finished(format!(
             "failed (its first checkpoint could not be written, {status})"
         ));

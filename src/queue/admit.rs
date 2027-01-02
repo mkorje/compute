@@ -300,7 +300,7 @@ fn disk_beside(dir: &Path, job: &Submission, saved: usize) -> Space {
 // could keep taking the place of a guess. A dump that has failed since shows
 // that this is too little, but one image of the expected size will do.
 fn disk_to_start(dir: &Path, job: &Submission) -> Space {
-    match crate::jobs::checkpoint(dir).1 {
+    match crate::jobs::checkpoint_time(dir) {
         Some(written) if begun(dir) => {
             let needed = disk_beside(dir, job, 2);
             if failed_dumps(dir, written) == 0 {
