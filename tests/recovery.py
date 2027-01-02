@@ -820,6 +820,43 @@ def test_busy_threads(executable, root):
         assert lines == [str(i // 2) for i in range(60)], (name, lines, log())
 
 
+FORK_HANDLERS = """
+import ctypes, os, time
+# Some libraries end their threads before each fork and start them again after it.
+libc = ctypes.CDLL(None)
+@ctypes.CFUNCTYPE(None)
+def handler():
+    thread = ctypes.c_ulong()
+    libc.pthread_create(ctypes.byref(thread), None, libc.getpid, None)
+    libc.pthread_join(thread, None)
+libc.__register_atfork(handler, handler, None, None)
+for i in range(30):
+    if os.fork() == 0:
+        with open("numbers", "a") as output:
+            print(i, file=output)
+        os._exit(0)
+    os.wait()
+    time.sleep(0.2)
+"""
+
+
+def test_fork_handlers(executable, root):
+    """A job can wait for its threads in what it runs before and after each fork."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", FORK_HANDLERS], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name)
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    numbers = (job / "work/numbers").read_text().split()
+    assert numbers == list(map(str, range(30))), (numbers, log())
+
+
 NAMELESS = """
 import os, time
 file = os.open("nameless", os.O_RDWR | os.O_CREAT)
@@ -1148,6 +1185,7 @@ TESTS = [
     test_forked_workers,
     test_join,
     test_busy_threads,
+    test_fork_handlers,
     test_deleted_file,
     test_never_named,
     test_lost_deleted_file,

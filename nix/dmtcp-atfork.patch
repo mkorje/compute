@@ -1,0 +1,194 @@
+Let the functions that a program runs around a fork wait for its threads.
+
+DMTCP took its lock for a fork before the functions that a program has set with
+pthread_atfork() and kept it until after them. A thread needs the lock to end, so
+a function that waited for one hung the program, and one that created a thread
+ended it. DMTCP's own function runs last before the fork and first after it. It
+now takes the lock there, and from then on shares it, so that only a checkpoint
+or another fork waits for the program's functions after the fork.
+
+diff --git b/include/dmtcp.h a/include/dmtcp.h
+index 04ae830..d919dc7 100644
+--- b/include/dmtcp.h
++++ a/include/dmtcp.h
+@@ -217,6 +217,7 @@ int DmtcpRWLockRdLock(DmtcpRWLock *rwlock);
+ int DmtcpRWLockRdLockIgnoreQueuedWriter(DmtcpRWLock *rwlock);
+ int DmtcpRWLockTryRdLock(DmtcpRWLock *rwlock);
+ int DmtcpRWLockWrLock(DmtcpRWLock *rwlock);
++int DmtcpRWLockWrToRdLock(DmtcpRWLock *rwlock);
+ int DmtcpRWLockRdUnlock(DmtcpRWLock *rwlock);
+ int DmtcpRWLockUnlock(DmtcpRWLock *rwlock);
+ 
+diff --git b/src/execwrappers.cpp a/src/execwrappers.cpp
+index 87c81c5..2cb5543 100644
+--- b/src/execwrappers.cpp
++++ a/src/execwrappers.cpp
+@@ -82,22 +82,25 @@ isPerformingCkptRestart()
+   return state != WorkerState::UNKNOWN && state != WorkerState::RUNNING;
+ }
+ 
++// Whether this thread is in our fork(), and not in one of libc's own.
++static __thread bool inForkWrapper = false;
++
+ LIB_PRIVATE void
+ dmtcp_atfork_prepare()
+ {
+-  /* FIXME: The user process might register a fork prepare handler with
+-   * pthread_atfork. That handler will be called _after_ we have acquired the
+-   * wrapper-exec lock in exclusive mode. This can lead to a deadlock situation
+-   * if the user process decides to do some operations that require calling a
+-   * dmtcp wrapper that require the wrapper-exec lock.
+-   *
+-   * Also, the preparation that dmtcp needs to do for fork() should be done
++  /* The preparation that dmtcp needs to do for fork() should be done
+    * right before the child process is created, i.e. after all the user
+    * handlers have been invoked. Fortunately, pthread_atfork prepare handlers
+    * are called in reverse order or registration (as opposed to parent and
+    * child handlers which are called in the order of registration), thus our
+    * prepare handle will be called at the very last.
++   *
++   * Only then do we acquire the wrapper-exec lock, which keeps other threads
++   * and a checkpoint out. A user handler may wait for a thread that needs it.
+    */
++  if (inForkWrapper) {
++    ThreadSync::wrapperExecutionLockLockExcl();
++  }
+ 
+   PluginManager::eventHook(DMTCP_EVENT_ATFORK_PREPARE, NULL);
+ }
+@@ -106,11 +109,18 @@ LIB_PRIVATE void
+ dmtcp_atfork_parent()
+ {
+   PluginManager::eventHook(DMTCP_EVENT_ATFORK_PARENT, NULL);
++
++  // The user's handlers come next, before fork() returns. Only a checkpoint and
++  // another fork must wait for that.
++  if (inForkWrapper) {
++    ThreadSync::wrapperExecutionLockShare();
++  }
+ }
+ 
+ LIB_PRIVATE void
+ dmtcp_atfork_child()
+ {
++  inForkWrapper = false;
+   ThreadSync::resetLocks();
+ 
+   // Some plugins might make calls that require wrapper locks, etc.
+@@ -187,11 +197,9 @@ fork()
+ #endif
+   }
+ 
+-  /* Acquire the wrapperExeution lock to prevent checkpoint to happen while
+-   * processing this system call.
+-   */
+-  WrapperLockExcl *wrapperLockExcl = new WrapperLockExcl();
+-
++  // dmtcp_atfork_prepare() acquires the wrapper-exec lock to prevent a
++  // checkpoint while processing this system call.
++  inForkWrapper = true;
+   pid_t childPid = _real_fork();
+ 
+   if (childPid == -1) {
+@@ -223,7 +231,8 @@ fork()
+   }
+ 
+   if (childPid != 0) {
+-    delete wrapperLockExcl;
++    inForkWrapper = false;
++    ThreadSync::wrapperExecutionLockUnlock();
+   }
+ 
+   return childPid;
+diff --git b/src/rwlock.cpp a/src/rwlock.cpp
+index b00f1e8..2f6780f 100644
+--- b/src/rwlock.cpp
++++ a/src/rwlock.cpp
+@@ -56,6 +56,14 @@ wakeWriter(DmtcpRWLock *rwlock)
+   JASSERT(futex_wake(&rwlock->writerFutex, 1) != -1) (JASSERT_ERRNO);
+ }
+ 
++// Even if a writer is next, there may be readers that need not wait for it.
++static void
++wakeReaders(DmtcpRWLock *rwlock)
++{
++  __atomic_add_fetch(&rwlock->readerFutex, 1, __ATOMIC_SEQ_CST);
++  JASSERT(futex_wake(&rwlock->readerFutex, INT_MAX) != -1) (JASSERT_ERRNO);
++}
++
+ extern "C"
+ int DmtcpRWLockRdLock(DmtcpRWLock *rwlock)
+ {
+@@ -151,9 +159,33 @@ int DmtcpRWLockWrUnlock(DmtcpRWLock *rwlock)
+     wakeWriter(rwlock);
+   }
+ 
+-  // Even if a writer is next, there may be readers that need not wait for it.
+-  __atomic_add_fetch(&rwlock->readerFutex, 1, __ATOMIC_SEQ_CST);
+-  JASSERT(futex_wake(&rwlock->readerFutex, INT_MAX) != -1) (JASSERT_ERRNO);
++  wakeReaders(rwlock);
++
++  return 0;
++}
++
++// Keep the lock, but only to read.
++extern "C"
++int DmtcpRWLockWrToRdLock(DmtcpRWLock *rwlock)
++{
++  DmtcpRWLockStatus oldStatus;
++  DmtcpRWLockStatus newStatus;
++
++  ASSERT_EQ(gettid(), rwlock->writerTid);
++
++  rwlock->writerTid = 0;
++
++  __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_SEQ_CST);
++  do {
++    newStatus = oldStatus;
++    newStatus.writing = 0;
++    newStatus.nWriters--;
++    newStatus.nReaders++;
++  } while (!__atomic_compare_exchange(&rwlock->status, &oldStatus, &newStatus,
++                                      false, __ATOMIC_SEQ_CST,
++                                      __ATOMIC_SEQ_CST));
++
++  wakeReaders(rwlock);
+ 
+   return 0;
+ }
+diff --git b/src/threadsync.cpp a/src/threadsync.cpp
+index b546d5b..28db0f4 100644
+--- b/src/threadsync.cpp
++++ a/src/threadsync.cpp
+@@ -275,6 +275,19 @@ ThreadSync::wrapperExecutionLockLockExcl()
+   errno = saved_errno;
+ }
+ 
++// Go on with the lock in shared mode.
++void
++ThreadSync::wrapperExecutionLockShare()
++{
++  if (WorkerState::currentState() == WorkerState::UNKNOWN) {
++    return;
++  }
++
++  int saved_errno = errno;
++  JASSERT(DmtcpRWLockWrToRdLock(&_wrapperExecutionLock) == 0);
++  errno = saved_errno;
++}
++
+ // NOTE: Don't do any fancy stuff in this wrapper which can cause the process
+ // to go into DEADLOCK
+ void
+diff --git b/src/threadsync.h a/src/threadsync.h
+index 52e38a4..12c534c 100644
+--- b/src/threadsync.h
++++ a/src/threadsync.h
+@@ -40,6 +40,7 @@ void initMotherOfAll();
+ void wrapperExecutionLockLock();
+ void wrapperExecutionLockUnlock();
+ void wrapperExecutionLockLockExcl();
++void wrapperExecutionLockShare();
+ void wrapperExecutionLockLockForNewThread(Thread *thread);
+ void wrapperExecutionLockUnlockForNewThread(Thread *thread);
+ 

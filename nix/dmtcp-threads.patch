@@ -19,9 +19,6 @@ several threads, end one of its processes, or lose an open file at a restart:
 - A thread that was ending waited for the lock behind one that was suspended, and
   the checkpoint waited for the thread to end.
 
-A program can also create a thread in a function that it runs after each fork
-(pthread_atfork), while its own thread has the lock. That ended the program.
-
 If a file that DMTCP did not know was the end of a pipe, a checkpoint waited for
 it without end.
 
@@ -66,10 +63,10 @@ index b8c7653..21f758c 100644
  
  ConnectionIdentifier::ConnectionIdentifier(int id)
 diff --git a/src/rwlock.cpp b/src/rwlock.cpp
-index 907658a..b8cd990 100644
+index 907658a..b00f1e8 100644
 --- a/src/rwlock.cpp
 +++ b/src/rwlock.cpp
-@@ -14,40 +14,61 @@ void DmtcpRWLockInit(DmtcpRWLock *rwlock)
+@@ -14,40 +14,57 @@ void DmtcpRWLockInit(DmtcpRWLock *rwlock)
  }
  
  
@@ -95,9 +92,6 @@ index 907658a..b8cd990 100644
 +static void
 +acquireForReading(DmtcpRWLock *rwlock, bool ignoreQueuedWriters)
 +{
-+  // A thread can hold the lock to write and get it for one that it creates, for
-+  // example in a function that the program runs after each fork.
-+  bool ownWriter = ignoreQueuedWriters && rwlock->writerTid == gettid();
    DmtcpRWLockStatus oldStatus;
    DmtcpRWLockStatus newStatus;
 -  int ret;
@@ -113,8 +107,7 @@ index 907658a..b8cd990 100644
 +  while (1) {
 +    uint32_t waitVal = __atomic_load_n(&rwlock->readerFutex, __ATOMIC_SEQ_CST);
 +    __atomic_load(&rwlock->status, &oldStatus, __ATOMIC_SEQ_CST);
-+    while (ownWriter || (ignoreQueuedWriters ? !oldStatus.writing
-+                                             : oldStatus.nWriters == 0)) {
++    while (ignoreQueuedWriters ? !oldStatus.writing : oldStatus.nWriters == 0) {
 +      newStatus = oldStatus;
        newStatus.nReaders++;
 +      if (__atomic_compare_exchange(&rwlock->status, &oldStatus, &newStatus,
@@ -156,7 +149,7 @@ index 907658a..b8cd990 100644
    return 0;
  }
  
-@@ -57,17 +78,17 @@ int DmtcpRWLockRdUnlock(DmtcpRWLock *rwlock)
+@@ -57,17 +74,17 @@ int DmtcpRWLockRdUnlock(DmtcpRWLock *rwlock)
    DmtcpRWLockStatus oldStatus;
    DmtcpRWLockStatus newStatus;
  
@@ -179,7 +172,7 @@ index 907658a..b8cd990 100644
    }
  
    return 0;
-@@ -83,29 +104,31 @@ int DmtcpRWLockWrLock(DmtcpRWLock *rwlock)
+@@ -83,29 +100,31 @@ int DmtcpRWLockWrLock(DmtcpRWLock *rwlock)
  
    DmtcpRWLockStatus oldStatus;
    DmtcpRWLockStatus newStatus;
@@ -229,11 +222,7 @@ index 907658a..b8cd990 100644
  }
  
  extern "C"
-@@ -115,30 +138,26 @@ int DmtcpRWLockWrUnlock(DmtcpRWLock *rwlock)
-   DmtcpRWLockStatus newStatus;
- 
-   ASSERT_EQ(gettid(), rwlock->writerTid);
--  ASSERT_EQ(0, rwlock->status.nReaders);
+@@ -119,26 +138,23 @@ int DmtcpRWLockWrUnlock(DmtcpRWLock *rwlock)
  
    rwlock->writerTid = 0;
  
@@ -269,7 +258,7 @@ index 907658a..b8cd990 100644
    return 0;
  }
  
-@@ -153,15 +172,6 @@ int DmtcpRWLockUnlock(DmtcpRWLock *rwlock)
+@@ -153,15 +169,6 @@ int DmtcpRWLockUnlock(DmtcpRWLock *rwlock)
  
  int DmtcpRWLockRdLockIgnoreQueuedWriter(DmtcpRWLock *rwlock)
  {
