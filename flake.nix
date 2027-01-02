@@ -39,6 +39,7 @@
           ./nix/dmtcp-fork.patch
           ./nix/dmtcp-exec.patch
           ./nix/dmtcp-files.patch
+          ./nix/dmtcp-fcntl.patch
           ./nix/dmtcp-tmpfile.patch
           ./nix/dmtcp-pty.patch
           ./nix/dmtcp-join.patch

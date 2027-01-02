@@ -820,6 +820,34 @@ def test_busy_threads(executable, root):
         assert lines == [str(i // 2) for i in range(60)], (name, lines, log())
 
 
+COPIED = """
+import os, time
+file = os.open("numbers", os.O_RDWR | os.O_CREAT)
+copy = os.dup(file)
+os.close(file)
+for i in range(30):
+    os.write(copy, b"%d\\n" % i)
+    time.sleep(0.2)
+"""
+
+
+def test_copied_file(executable, root):
+    """A job restores with a file that it only has open through a copy."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", COPIED], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name)
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    numbers = (job / "work/numbers").read_text().split()
+    assert numbers == list(map(str, range(30))), (numbers, log())
+
+
 NAMELESS = """
 import os, time
 file = os.open("nameless", os.O_RDWR | os.O_CREAT)
@@ -1145,6 +1173,7 @@ TESTS = [
     test_busy_shell,
     test_replaced_program,
     test_forked_files,
+    test_copied_file,
     test_forked_workers,
     test_join,
     test_busy_threads,

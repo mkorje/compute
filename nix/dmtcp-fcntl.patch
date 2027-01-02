@@ -1,0 +1,80 @@
+Follow copies of files that a program makes with fcntl64().
+
+Since glibc 2.28, a program built with 64-bit file offsets, such as Python, calls
+fcntl64() and not fcntl(). DMTCP had its own version only of the latter, so it
+did not learn of a copy. If the program then closed the first descriptor, a
+restart did not bring the copy back.
+
+diff --git a/src/syscallsreal.c b/src/syscallsreal.c
+index 55e5c67..f8a9bb0 100644
+--- a/src/syscallsreal.c
++++ b/src/syscallsreal.c
+@@ -503,6 +503,13 @@ _real_fcntl(int fd, int cmd, ...)
+   REAL_FUNC_PASSTHROUGH(fcntl) (fd, cmd, arg);
+ }
+ 
++LIB_PRIVATE
++int
++_real_fcntl64(int fd, int cmd, void *arg)
++{
++  REAL_FUNC_PASSTHROUGH(fcntl64) (fd, cmd, arg);
++}
++
+ 
+ LIB_PRIVATE
+  FILE *
+diff --git a/src/syscallwrappers.h b/src/syscallwrappers.h
+index 1017904..fe03c8e 100644
+--- a/src/syscallwrappers.h
++++ b/src/syscallwrappers.h
+@@ -170,6 +170,7 @@ extern int dmtcp_wrappers_initializing;
+   MACRO(wait4)                        \
+   MACRO(ioctl)                        \
+   MACRO(fcntl)                        \
++  MACRO(fcntl64)                      \
+                                       \
+   MACRO(socket)                       \
+   MACRO(connect)                      \
+@@ -361,6 +362,7 @@ int _real_dup(int oldfd);
+ int _real_dup2(int oldfd, int newfd);
+ int _real_dup3(int oldfd, int newfd, int flags);
+ int _real_fcntl(int fd, int cmd, ...);
++int _real_fcntl64(int fd, int cmd, void *arg);
+ 
+ ssize_t _real_readlink(const char *path, char *buf, size_t bufsiz);
+ char * _real_realpath(const char *path, char *resolved_path);
+diff --git a/src/wrappers.cpp b/src/wrappers.cpp
+index 546a622..ffa4efd 100644
+--- a/src/wrappers.cpp
++++ b/src/wrappers.cpp
+@@ -527,6 +527,30 @@ fcntl(int fd, int cmd, ...)
+   return res;
+ }
+ 
++// What programs built with 64-bit file offsets call, since glibc 2.28.
++extern "C" int
++fcntl64(int fd, int cmd, ...)
++{
++  void *arg = NULL;
++  va_list ap;
++
++  va_start(ap, cmd);
++  arg = va_arg(ap, void *);
++  va_end(ap);
++
++  switch (cmd) {
++  case F_DUPFD:
++  case F_DUPFD_CLOEXEC:
++  case F_GETOWN:
++  case F_SETOWN:
++    return fcntl(fd, cmd, arg);
++  }
++
++  // fcntl() does nothing more for the others, but it holds off a checkpoint. One
++  // that waits for a file lock must not.
++  return _real_fcntl64(fd, cmd, arg);
++}
++
+ extern "C" FILE *
+ tmpfile()
+ {

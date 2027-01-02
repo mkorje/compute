@@ -168,7 +168,7 @@ codeql database analyze /tmp/compute-db --rerun \
 | `nix/dmtcp-fork.patch`, `nix/dmtcp-exec.patch`, `nix/dmtcp-files.patch` | Fixes to DMTCP for jobs with several processes or programs |
 | `nix/dmtcp-join.patch` | A fix to DMTCP for jobs that wait for a thread after a restore |
 | `nix/dmtcp-threads.patch` | Fixes to DMTCP for jobs whose threads open files or start programs |
-| `nix/dmtcp-tmpfile.patch`, `nix/dmtcp-pty.patch` | Fixes to DMTCP for temporary files without a name and for pseudo-terminals |
+| `nix/dmtcp-fcntl.patch`, `nix/dmtcp-tmpfile.patch`, `nix/dmtcp-pty.patch` | Fixes to DMTCP for copied file descriptors, temporary files without a name and pseudo-terminals |
 | `nix/*-test.nix`, `nix/check.nix` | NixOS virtual machine tests and the module check |
 | `tests/control.rs`, `tests/queue.rs`, `tests/keeper.rs`, `tests/parking.rs`, `tests/cuda.rs`, `tests/events.rs`, `tests/counts.rs`, `tests/top.rs` | Local scheduling, queue, keeper, GPU parking, CUDA helper, event, count and live view tests |
 
