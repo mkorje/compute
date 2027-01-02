@@ -200,12 +200,12 @@ monitor holds them.
   it interrupts jobs repeatedly, restores one after a simulated reboot with
   its clocks continued, and checks a job with a child process, one that
   keeps starting programs, one that replaces its program, one whose
-  processes each write a file, a failed image, a child's lost image, an
-  image that takes long, a job without paired files, a checkpoint that
-  cannot be restored, going back to a chosen one, restores that hang while
-  loading an image and after it, a restored job that cannot report itself, a
-  pause of the GPU that becomes a full one and a memory hold that
-  checkpoints only the chosen job.
+  processes each write a file, one that has deleted an open file, a failed
+  image, a child's lost image, an image that takes long, a job without
+  paired files, a checkpoint that cannot be restored, going back to a
+  chosen one, restores that hang while loading an image and after it, a
+  restored job that cannot report itself, a pause of the GPU that becomes a
+  full one and a memory hold that checkpoints only the chosen job.
   `--only test_clocks` runs just that part. `nix develop` turns off address
   randomization, which workers keep, so the test turns it back on. Given an
   earlier build as a second argument, it interrupts a job under that build

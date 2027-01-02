@@ -49,7 +49,7 @@ fn patience() -> Duration {
 }
 
 /// How much DMTCP has written of the images that it has yet to finish for
-/// the job in DIR.
+/// the job in DIR, and of deleted files for them.
 fn written(dir: &Path) -> u64 {
     let partial = crate::snapshot::partial_images(dir).unwrap_or_default();
     let size = |path: &PathBuf| path.symlink_metadata().map_or(0, |m| m.len());

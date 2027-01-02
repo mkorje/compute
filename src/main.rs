@@ -529,6 +529,7 @@ fn restore_dmtcp(
         compat::compare(checkpoint);
     }
     if paired {
+        snapshot::return_deleted_files(dir, &dir.join("current"))?;
         snapshot::restore_work(dir, &root.join("work"))?;
     }
     use std::os::unix::ffi::OsStringExt;

@@ -162,16 +162,18 @@ and `--no-preflight` skips it. Inspect reports the outcome as `preflight`.
 
 ## Keeping older checkpoints
 
-Each checkpoint is written beside the previous one and replaces it only
-once it is complete and synced. The worker keeps the newest checkpoint
-and the one before. Before a restore it checks the newest: gzip's
-checksum covers DMTCP's compressed images, and CRIU's images carry BLAKE2
-checksums recorded when they were written. If they are damaged, the job
-resumes from the checkpoint before, with its files, and the job's log
-says so. The same happens if DMTCP or CRIU cannot restore the newest,
-for example because a file that the job had open in `/tmp` is gone. A job
-that runs again after a restore and then fails has failed by itself, so
-it does not go back to an older checkpoint.
+Each checkpoint is written beside the previous one and replaces it only once
+it is complete and synced. The worker keeps the newest checkpoint and the one
+before. Each also holds what the job had in files that it has deleted but
+still has open, and with DMTCP in files that it maps to share its changes,
+such as a writable `numpy.memmap`. Before a restore it checks the newest:
+gzip's checksum covers DMTCP's compressed images, and CRIU's images carry
+BLAKE2 checksums recorded when they were written. If they are damaged, the
+job resumes from the checkpoint before, with its files, and the job's log
+says so. The same happens if DMTCP or CRIU cannot restore the newest, for
+example because a file that the job had open in `/tmp` is gone. A job that
+runs again after a restore and then fails has failed by itself, so it does
+not go back to an older checkpoint.
 
 A restore can also hang, for example on a DMTCP image that was cut short
 before it was compressed. If DMTCP or CRIU makes no progress for five

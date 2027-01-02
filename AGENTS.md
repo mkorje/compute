@@ -407,11 +407,15 @@ there and out of the repository, which should suit any fleet.
   what is left could pass for a whole checkpoint of fewer processes.
 - With worker.snapshotWork, on by default, it also pairs each image with a
   copy of the working tree, using a DMTCP RESUME hook, a Unix socket and
-  reflinks or Btrfs snapshots. Roll back only managed work directories.
-  Preserve the last complete pair on failure. Logs and external effects
-  can repeat. The pair before the current one is kept as previous, but a
-  stop can end the supervisor before it renames that pair, so a restore
-  first adopts a free slot marked whole.
+  reflinks or Btrfs snapshots. Roll back only managed work directories. DMTCP
+  copies files that the job has deleted and still has open, or maps to share
+  changes, beside its images, which look for them there again. So a pair
+  keeps those copies and a restore puts them back. DMTCP writes them before
+  it begins an image, so a full disk can leave them without one. Preserve the
+  last complete pair on failure. Logs and external effects can repeat. The
+  pair before the current one is kept as previous, but a stop can end the
+  supervisor before it renames that pair, so a restore first adopts a free
+  slot marked whole.
 - Landlock does not keep a job from connecting to another's Unix socket that
   has a name, and /proc/net/unix lists those in its network namespace. So
   the supervisor answers only processes below its drain, and takes only so
