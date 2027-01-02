@@ -68,6 +68,10 @@ services stay responsive:
 - **The scheduler and a worker each budget their own storage.** Where they
   share a filesystem, each leaves alone what the other's transfers still need
   ([#215]).
+- **The scheduler keeps its copy of a job's inputs until the job is cleaned.**
+  A retry can then use any worker, also while the one that ran the job sleeps
+  or is short of space, and results leave out inputs that the job did not
+  change. `--release-input` gives the space back earlier ([#160]).
 - **rsync is the only way to copy trees between hosts.** Incremental Btrfs
   send and receive would save little, and needs a helper on every host that is
   close to root and reads streams from the network ([#274]).
@@ -100,6 +104,7 @@ services stay responsive:
 [#117]: https://github.com/mkorje/compute/issues/117
 [#133]: https://github.com/mkorje/compute/issues/133
 [#152]: https://github.com/mkorje/compute/issues/152
+[#160]: https://github.com/mkorje/compute/issues/160
 [#173]: https://github.com/mkorje/compute/issues/173
 [#188]: https://github.com/mkorje/compute/issues/188
 [#215]: https://github.com/mkorje/compute/issues/215
