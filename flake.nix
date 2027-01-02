@@ -37,6 +37,7 @@
       dmtcp = pkgs.dmtcp.overrideAttrs (old: {
         patches = (old.patches or [ ]) ++ [
           ./nix/dmtcp-fork.patch
+          ./nix/dmtcp-exited.patch
           ./nix/dmtcp-exec.patch
           ./nix/dmtcp-files.patch
           ./nix/dmtcp-tmpfile.patch
