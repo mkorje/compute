@@ -723,6 +723,84 @@ def test_deleted_file(executable, root):
     assert not (job / "work/nameless").exists()
 
 
+NEVER_NAMED = """
+import fcntl, mmap, os, select, struct, tempfile, termios, time, tty
+file = tempfile.TemporaryFile(dir=".", buffering=0)
+shared = tempfile.TemporaryFile(dir=".", buffering=0)
+shared.truncate(4096)
+memory = mmap.mmap(shared.fileno(), 4096)
+# Only another process shares memory with this one.
+clock = tempfile.TemporaryFile(dir=".", buffering=0)
+clock.truncate(4096)
+ticker = os.fork()
+if ticker == 0:
+    ticks = mmap.mmap(clock.fileno(), 4096)
+    while True:
+        ticks[0] = (ticks[0] + 1) % 256
+        time.sleep(0.01)
+# Two files that had the same name. After a restore, the kernel can also give a
+# nameless file the made-up name of an earlier one.
+twins = [b"one", b"two"]
+for i, text in enumerate(twins):
+    twins[i] = text, open("twin", "w+b", buffering=0)
+    os.unlink("twin")
+    twins[i][1].write(text)
+# The kernel uses the names of closed terminals again.
+for _ in range(300):
+    for end in os.openpty():
+        os.close(end)
+host, guest = os.openpty()
+tty.setraw(guest)
+fcntl.ioctl(guest, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 77, 0, 0))
+child, shell = os.forkpty()
+if child == 0:
+    script = "stty -echo -onlcr; while read -r line; do echo $line $line; done"
+    os.execvp("sh", ["sh", "-c", script])
+time.sleep(0.5)
+for i in range(30):
+    file.write(b"%d\\n" % i)
+    os.write(host, b"%d\\n" % i)
+    os.write(shell, b"%d\\n" % i)
+    # A checkpoint does not save what is on its way through a terminal.
+    heard = [os.read(fd, 99) for fd in (guest, shell) if select.select([fd], [], [], 2)[0]]
+    size = os.get_terminal_size(host)
+    memory[i] = 1
+    if os.pread(shared.fileno(), i + 2, 0) != b"\\1" * (i + 1) + b"\\0":
+        raise SystemExit("the file differs from the memory shared with it")
+    with open("terminals", "a") as output:
+        print(*heard, *size, file=output)
+    with open("numbers", "wb") as output:
+        output.write(os.pread(file.fileno(), 999, 0))
+    if any(os.pread(twin.fileno(), 9, 0) != text for text, twin in twins):
+        raise SystemExit("two files have become one")
+    before = os.pread(clock.fileno(), 1, 0)
+    time.sleep(0.2)
+    if os.pread(clock.fileno(), 1, 0) == before:
+        raise SystemExit("the file differs from the memory of the other process")
+os.kill(ticker, 9)
+"""
+
+
+def test_never_named(executable, root):
+    """A job restores with files that never had a name and with terminals."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", NEVER_NAMED], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name)
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    numbers = (job / "work/numbers").read_text().splitlines()
+    assert numbers == list(map(str, range(30))), (numbers, log())
+    terminals = (job / "work/terminals").read_text().splitlines()
+    expected = r"b'29\n' b'29 29\n' 77 33"
+    assert len(terminals) == 30 and terminals[-1] == expected, (terminals, log())
+
+
 def test_lost_deleted_file(executable, root):
     """A job that cannot save a file that it has deleted resumes from before."""
     os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
@@ -941,6 +1019,7 @@ TESTS = [
     test_replaced_program,
     test_forked_files,
     test_deleted_file,
+    test_never_named,
     test_lost_deleted_file,
     test_lost_child_image,
     test_full_pause_after_gpu_pause,
