@@ -73,6 +73,14 @@ such as a static program in a shell script. DMTCP takes no checkpoint until
 that has ended. If that takes longer than a minute, the checkpoint fails
 with an error that names it. Submit such a job with `--criu`.
 
+A pseudo-terminal that a job opens itself comes back after a restore, but not
+what was on its way through it at the checkpoint. If several processes have
+opened its controlling end, as after a fork, each gets a terminal of its own.
+
+A file that a job opens without a name, as with `tempfile.TemporaryFile`, also
+comes back. If the job names it later with `linkat()` but keeps it open, the
+open file and the named one are two files after a restore.
+
 ## Jobs that need a checkpoint
 
 ```sh
