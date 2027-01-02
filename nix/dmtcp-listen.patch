@@ -1,0 +1,139 @@
+Let a restored job listen on its ports again.
+
+While a program listens on a TCP port and also has connections to it open, those
+connections keep the port for a minute after the program has ended. A restart
+then could not bind() to the port, only warned of that, and went on to listen on
+another one that nobody knew. It now sets SO_REUSEADDR first, which the sockets
+of those connections also need, so a socket that starts to listen gets it too.
+
+A restart also set SO_REUSEPORT only after bind(), so of several sockets that
+share a port it restored one.
+
+If a process had only called bind() on a socket, and a child of it listen(), the
+socket did not listen after a restart if DMTCP chose the first to restore it.
+
+A second listen() on a socket, which changes its backlog, ended the program.
+
+diff --git a/src/plugin/ipc/socket/socketconnection.cpp b/src/plugin/ipc/socket/socketconnection.cpp
+index 8580210..747c138 100644
+--- a/src/plugin/ipc/socket/socketconnection.cpp
++++ b/src/plugin/ipc/socket/socketconnection.cpp
+@@ -375,7 +375,8 @@ TcpConnection::onListen(int backlog)
+   if (really_verbose) {
+     JTRACE("Listening.") (id()) (backlog);
+   }
+-  JASSERT(_type == TCP_BIND) (_type) (id())
++  // A program may call listen() again to change the backlog.
++  JASSERT(_type == TCP_BIND || _type == TCP_LISTEN) (_type) (id())
+   .Text("Listening on a non-bind()ed socket????");
+ 
+   // A -1 backlog is not an error.
+@@ -384,6 +385,7 @@ TcpConnection::onListen(int backlog)
+ 
+   _type = TCP_LISTEN;
+   _listenBacklog = backlog;
++  allowReuse();
+ }
+ 
+ void
+@@ -532,6 +534,19 @@ TcpConnection::drain()
+       (JASSERT_ERRNO) (_fds[0]) (id());
+   }
+ 
++  // Another process that has the socket may have called listen().
++  int listening = 0;
++  socklen_t size = sizeof listening;
++  if ((_type == TCP_CREATED || _type == TCP_BIND) &&
++      getsockopt(_fds[0], SOL_SOCKET, SO_ACCEPTCONN, &listening, &size) == 0 &&
++      listening) {
++    if (_type == TCP_CREATED) {
++      onBind(NULL, 0);
++    }
++    _type = TCP_LISTEN;
++    _listenBacklog = SOMAXCONN;
++  }
++
+   // Non blocking connect; need to hang around until it is writable.
+   if (_type == TCP_CONNECT_IN_PROGRESS) {
+     int retval;
+@@ -625,6 +640,48 @@ TcpConnection::refill(bool isRestart)
+              _type != TCP_EXTERNAL_CONNECT) {
+     restoreSocketOptions(_fds);
+   }
++
++  // The program may have switched SO_REUSEADDR off.
++  if (_type == TCP_LISTEN) {
++    allowReuse();
++  }
++}
++
++// Once a program has ended, a connection of it can keep its address for a minute
++// (TIME_WAIT). For a restart to bind() to that address before, both that connection
++// and the new socket need SO_REUSEADDR. A connection takes it over from the socket
++// that listens. Another program still can't take the port of a socket that listens.
++void
++TcpConnection::allowReuse()
++{
++  if ((_sockDomain == AF_INET || _sockDomain == AF_INET6) &&
++      baseType() == SOCK_STREAM) {
++    setOption(SO_REUSEADDR, 1);
++  }
++}
++
++// Whether the program has set OPTION of the socket.
++bool
++TcpConnection::isSet(int option)
++{
++  map<int64_t, map<int64_t, jalib::JBuffer> >::iterator options =
++    _sockOptions.find(SOL_SOCKET);
++  if (options == _sockOptions.end()) {
++    return false;
++  }
++  map<int64_t, jalib::JBuffer>::iterator i = options->second.find(option);
++  int value = 0;
++  if (i != options->second.end() && i->second.size() >= (int)sizeof value) {
++    memcpy(&value, i->second.buffer(), sizeof value);
++  }
++  return value != 0;
++}
++
++void
++TcpConnection::setOption(int option, int value)
++{
++  JWARNING(_real_setsockopt(_fds[0], SOL_SOCKET, option, &value,
++                            sizeof value) == 0) (JASSERT_ERRNO) (id()) (option);
+ }
+ 
+ void
+@@ -731,10 +788,17 @@ TcpConnection::postRestart()
+     if (really_verbose) {
+       JTRACE("Binding socket.") (id());
+     }
++    allowReuse();
++    // Several sockets can only share a port if each says so first.
++    if (isSet(SO_REUSEPORT)) {
++      setOption(SO_REUSEPORT, 1);
++    }
+     errno = 0;
+     JWARNING(_real_bind(_fds[0], (sockaddr *)&_bindAddr, _bindAddrlen) == 0)
+       (JASSERT_ERRNO) (id()).Text("Bind failed.");
+     if (_type == TCP_BIND) {
++      // Without a connection of its own, it keeps the port to itself.
++      setOption(SO_REUSEADDR, isSet(SO_REUSEADDR));
+       break;
+     }
+ 
+diff --git a/src/plugin/ipc/socket/socketconnection.h b/src/plugin/ipc/socket/socketconnection.h
+index 3bbd26c..9b7ff04 100644
+--- a/src/plugin/ipc/socket/socketconnection.h
++++ b/src/plugin/ipc/socket/socketconnection.h
+@@ -138,6 +138,9 @@ class TcpConnection : public Connection, public SocketConnection
+     virtual void drain() override;
+     virtual void refill(bool isRestart) override;
+     virtual void postRestart() override;
++    void allowReuse();
++    bool isSet(int option);
++    void setOption(int option, int value);
+ 
+     void doSendHandshakes(const ConnectionIdentifier &coordId);
+     void doRecvHandshakes(const ConnectionIdentifier &coordId);

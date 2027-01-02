@@ -868,6 +868,68 @@ def test_lost_deleted_file(executable, root):
     assert not list(task.glob("**/*.temp")), log()
 
 
+LISTENING = """
+import os, signal, socket, time
+def connect(server):
+    client = socket.create_connection(server.getsockname(), timeout=5)
+    return client, server.accept()[0]
+servers = [socket.create_server(("127.0.0.1", 0))]
+# Two sockets that share a port.
+for port in (0, None):
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    server.bind(("127.0.0.1", servers[-1].getsockname()[1] if port is None else port))
+    servers.append(server)
+servers[1].listen()
+# A program may call it again, with another backlog.
+servers[1].listen(50)
+# One on which only a child listens.
+servers.append(socket.socket())
+servers[3].bind(("127.0.0.1", 0))
+child = os.fork()
+if child == 0:
+    servers[3].listen()
+    while True:
+        end = servers[3].accept()[0]
+        end.send(end.recv(99))
+while not servers[3].getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+    time.sleep(0.01)
+names = [server.getsockname() for server in servers]
+for i in range(30):
+    # These stay open during a checkpoint. Once they close, their port stays busy
+    # for a minute.
+    ends = [connect(servers[0]), connect(servers[1])]
+    client = socket.create_connection(names[3], timeout=5)
+    ends.append((client, client))
+    for client, server in ends:
+        client.send(b"%d\\n" % i)
+    with open("numbers", "ab") as output:
+        for client, server in ends:
+            output.write(server.recv(99))
+    if [server.getsockname() for server in servers] != names:
+        raise SystemExit("a socket has lost its port")
+    time.sleep(0.2)
+os.kill(child, signal.SIGKILL)
+"""
+
+
+def test_listening(executable, root):
+    """A job listens on the same ports after a restore as before."""
+    os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
+    (root / "pending").mkdir()
+    job_id = subprocess.check_output(
+        [executable, "worker", "submit", "--", sys.executable, "-c", LISTENING], text=True
+    ).strip()
+    job = root / job_id
+    log = lambda: (job / "log").read_text()
+    for name in ("first", "second"):
+        interrupt(executable, job, root / name)
+    subprocess.run([executable, "queue-drain"], check=True, timeout=60)
+    assert (job / "result").read_text() == "completed", log()
+    numbers = (job / "work/numbers").read_text().split()
+    assert numbers == [str(i // 3) for i in range(90)], (numbers, log())
+
+
 def test_lost_child_image(executable, root):
     """A job whose child dies writing its image resumes from its last complete pair."""
     os.environ.update(COMPUTE_QUEUE_DIR=str(root), COMPUTE_SNAPSHOT_WORK="1", COMPUTE_CAPACITY="")
@@ -1048,6 +1110,7 @@ TESTS = [
     test_join,
     test_deleted_file,
     test_never_named,
+    test_listening,
     test_lost_deleted_file,
     test_lost_child_image,
     test_full_pause_after_gpu_pause,
