@@ -1,0 +1,25 @@
+Let a thread be joined after a restart.
+
+The kernel clears a word in memory when a thread ends, and pthread_join() waits
+for that. Recent versions of glibc no longer use the thread's ID for this, so
+the kernel now cleared the wrong word for threads that a restart had created
+again, and the program waited without end. DMTCP now asks the kernel which word
+it is.
+
+diff --git a/src/threadlist.cpp b/src/threadlist.cpp
+index d53da48..d130e89 100644
+--- a/src/threadlist.cpp
++++ b/src/threadlist.cpp
+@@ -290,7 +290,11 @@ ThreadList::initThread(Thread *th)
+               | 0);
+ 
+   th->ptid = (pid_t*)((char*) pthread_self() + TLSInfo_GetTidOffset());
+-  th->ctid = th->ptid;
++  // The kernel clears this word when the thread ends, and pthread_join() waits
++  // for that. In recent versions of glibc, it is not the thread's ID.
++  if (prctl(PR_GET_TID_ADDRESS, &th->ctid) != 0) {
++    th->ctid = th->ptid;
++  }
+ 
+   JTRACE("starting thread") (th->tid);
+ 
