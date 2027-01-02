@@ -383,10 +383,12 @@ If its main process has exited, the job ends once the pause does.
 `--disk 30G --memory 8G`, placement budgets 30 GiB, the inputs and three
 8 GiB images: the two newest checkpoints, which the worker keeps, and one
 being written. Checkpoint estimates use requested RAM plus VRAM, and
-before each dump the worker also checks the last image's size. A checkpoint
-that has been saved no longer counts, since its space is not free any more.
-Actual use depends on compression, the job's writes and changed snapshot
-extents.
+before each dump the worker also checks the last checkpoint's size. That
+includes the files that DMTCP saves with an image: those that the job has
+deleted but still has open, and those that it maps to share changes. A
+checkpoint that has been saved no longer counts, since its space is not free
+any more. Actual use depends on compression, the job's writes and changed
+snapshot extents.
 `--disk` is an admission request, not an enforced limit.
 
 For a job without `--disk`, compute expects what [earlier

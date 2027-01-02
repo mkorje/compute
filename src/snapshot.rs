@@ -879,11 +879,29 @@ pub fn tidy(dir: &Path, keep: &Path) -> io::Result<()> {
 }
 
 /// Where DMTCP saves, beside IMAGE, the contents of files that its process has
-/// deleted and still has open. Usually there are none.
-fn deleted_files(image: &Path) -> io::Result<Option<(PathBuf, Vec<PathBuf>)>> {
+/// deleted and still has open.
+fn saved_files(image: &Path) -> PathBuf {
     let mut name = image.file_stem().unwrap_or_default().to_owned();
     name.push("_files");
-    let saved = image.with_file_name(name);
+    image.with_file_name(name)
+}
+
+/// The size of IMAGES in DIR, with the files that DMTCP saved with them. A pair
+/// keeps those files apart.
+pub fn bytes(dir: &Path, images: &[PathBuf]) -> u64 {
+    let mut bytes = crate::jobs::size(&dir.join(DELETED));
+    for image in images {
+        for part in [image, &saved_files(image)] {
+            bytes = bytes.saturating_add(crate::jobs::size(part));
+        }
+    }
+    bytes
+}
+
+/// The files that DMTCP saved beside IMAGE, and their directory. Usually there
+/// are none.
+fn deleted_files(image: &Path) -> io::Result<Option<(PathBuf, Vec<PathBuf>)>> {
+    let saved = saved_files(image);
     match saved.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => {}
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),

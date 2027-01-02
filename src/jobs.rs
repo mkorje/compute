@@ -529,7 +529,7 @@ impl<'a> Usage<'a> {
     /// Once the job has a new image, record what the job had to save, given
     /// what it HOLDS. A job that is still being restored holds less.
     fn follow_images(&mut self, holds: u64) {
-        let written = checkpoint(self.dir).1;
+        let written = checkpoint_time(self.dir);
         if written == self.image || crate::snapshot::restoring(&self.dir.join("compute/jobs/task"))
         {
             return;
@@ -828,15 +828,16 @@ fn json_oom(dir: &Path) -> String {
         _ => "null".into(),
     }
 }
-/// The size of a job's last complete checkpoint and when it was written.
-pub fn checkpoint(dir: &Path) -> (u64, Option<SystemTime>) {
+
+/// The images of a job's last complete checkpoint, and their directory.
+fn last_images(dir: &Path) -> (PathBuf, Vec<PathBuf>) {
     let task = dir.join("compute/jobs/task");
     let current = task.join("current");
-    let images = if current.exists() { current } else { task };
-    let files: Vec<PathBuf> = if crate::snapshot::generational(&images).unwrap_or(false) {
-        crate::snapshot::newest(&images).unwrap_or_default()
+    let saved = if current.exists() { current } else { task };
+    let images = if crate::snapshot::generational(&saved).unwrap_or(false) {
+        crate::snapshot::newest(&saved).unwrap_or_default()
     } else {
-        fs::read_dir(images)
+        fs::read_dir(&saved)
             .into_iter()
             .flatten()
             .flatten()
@@ -844,22 +845,32 @@ pub fn checkpoint(dir: &Path) -> (u64, Option<SystemTime>) {
             .filter(|path| path.extension().is_some_and(|e| e == "dmtcp" || e == "img"))
             .collect()
     };
-    let mut bytes = 0;
-    let mut newest = None;
-    for path in files {
-        bytes = u64::saturating_add(bytes, size(&path));
-        if let Ok(m) = path.symlink_metadata().and_then(|m| m.modified()) {
-            newest = newest.max(Some(m));
-        }
-    }
-    (bytes, newest)
+    (saved, images)
+}
+
+fn written(images: &[PathBuf]) -> Option<SystemTime> {
+    let modified = |path: &PathBuf| path.symlink_metadata().and_then(|m| m.modified()).ok();
+    images.iter().filter_map(modified).max()
+}
+
+/// When a job's last complete checkpoint was written.
+pub fn checkpoint_time(dir: &Path) -> Option<SystemTime> {
+    written(&last_images(dir).1)
+}
+
+/// The size of a job's last complete checkpoint and when it was written. The
+/// size includes the files that DMTCP saved with the images.
+pub fn checkpoint(dir: &Path) -> (u64, Option<SystemTime>) {
+    let (saved, images) = last_images(dir);
+    (crate::snapshot::bytes(&saved, &images), written(&images))
 }
 
 /// Whether a restore could use the job's last checkpoint. An image without the
 /// copy of the working tree that belongs to it cannot be used.
 pub fn restorable(dir: &Path) -> bool {
     let task = dir.join("compute/jobs/task");
-    (!task.join("paired").exists() || task.join("current").exists()) && checkpoint(dir).1.is_some()
+    (!task.join("paired").exists() || task.join("current").exists())
+        && checkpoint_time(dir).is_some()
 }
 
 pub fn inspect(id: &str, json: bool) -> Result<()> {
@@ -1369,6 +1380,34 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(taken, 3 << 20);
         assert!((3 << 20..(3 << 20) + 65536).contains(&took), "{took}");
+    }
+
+    #[test]
+    fn a_checkpoint_counts_the_deleted_files_that_it_saved() {
+        let dir = std::env::temp_dir().join(format!("compute-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let task = dir.join("compute/jobs/task");
+        let write = |name: &str, bytes: usize| {
+            let path = task.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![0; bytes]).unwrap();
+        };
+        write("generation-1/ckpt_x.dmtcp", 1);
+        write("generation-1/ckpt_x_files/open_1", 2);
+        write("generation-1/ckpt_y.dmtcp", 4);
+        let all = || {
+            let listed = crate::rollback::kept(&task);
+            (checkpoint(&dir).0, listed.last().unwrap().bytes)
+        };
+        let alone = all();
+        // A pair has links to all of them.
+        write("a/ckpt_x.dmtcp", 1);
+        write("a/ckpt_y.dmtcp", 4);
+        write("a/deleted/generation-1/ckpt_x_files/open_1", 2);
+        std::os::unix::fs::symlink("a", task.join("current")).unwrap();
+        let paired = all();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((alone, paired), ((7, 7), (7, 7)));
     }
 
     #[test]
